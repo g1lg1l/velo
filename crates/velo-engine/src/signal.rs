@@ -51,9 +51,9 @@ pub fn params(kind: &str) -> Option<Vec<Param>> {
         // the defaults are velo_audio::Settings::default()'s (the app's tests check)
         AUDIO => [Param { default: [1.0, 0.0, 0.0, 0.0], ..named("mode", &DETECT_MODES) }, p("gate", float, -60.0, -90.0, -20.0)]
             .into_iter()
-            .chain(hit("kick", 3.0, 70.0, 300.0, 100.0, 0.45))
-            .chain(hit("snare", 8.0, 1000.0, 8000.0, 80.0, 0.35))
-            .chain(hit("hat", 4.0, 8000.0, 20_000.0, 50.0, 0.55))
+            .chain(hit("kick", 1.8, 140.0, 300.0, 60.0, 0.3))
+            .chain(hit("snare", 8.0, 1000.0, 8000.0, 80.0, 0.5))
+            .chain(hit("hat", 4.0, 8000.0, 20_000.0, 50.0, 0.4))
             .collect(),
         // no kick while the bass is under a third; a quarter second to fall
         BEAT_KICK => vec![p("threshold", float, 0.3, 0.0, 1.0), p("release_ms", float, 250.0, 20.0, 2000.0)],
