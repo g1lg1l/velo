@@ -1032,7 +1032,7 @@ mod tests {
         let gone = |name: &str| format!("{}/{name}", if cfg!(windows) { "C:/gone" } else { "/gone" });
         let mut session = Session::default();
         session.run("scene.add", json!({})).unwrap();
-        let here = dir.join("one/clip.mov").to_string_lossy().into_owned();
+        let here = dir.join("one").join("clip.mov").to_string_lossy().into_owned();
         for (kind, media) in [("velo.video", gone("clip.mov")), ("velo.image", gone("frames")), ("velo.medialist", format!("{}\n{here}\n{}", gone("logo.png"), gone("clip.mov"))), ("velo.mesh", "shape:torus".into())] {
             session.run("node.add", json!({ "kind": kind, "pos": [0, 0], "media": media })).unwrap();
         }
