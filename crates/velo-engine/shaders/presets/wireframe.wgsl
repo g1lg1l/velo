@@ -104,23 +104,32 @@ fn buffer_nearby(uv: vec2f, px: vec2f) -> vec4f {
     var ids = vec4f(-1.0);
     var ds = vec4f(100.0);
     // Keep the four closest rods per small patch, then draw their edges at canvas resolution.
+    // No indexing by a variable: Windows' FXC can't unroll that inside a loop.
     for (var i = 0; i < 90; i++) {
         if (i >= count) { break; }
-        let rod = wireframe_load(i * 2);
-        let d = wireframe_distance(p, rod).x;
+        let d = wireframe_distance(p, wireframe_load(i * 2)).x;
         if (d < ds.w) {
-            var j = 3;
-            for (var k = 0; k < 3; k++) {
-                if (d >= ds[j - 1]) { break; }
-                ds[j] = ds[j - 1];
-                ids[j] = ids[j - 1];
-                j--;
-            }
-            ds[j] = d;
-            ids[j] = f32(i);
+            ds.w = d;
+            ids.w = f32(i);
+            if (ds.w < ds.z) { ds = ds.xywz; ids = ids.xywz; }
+            if (ds.z < ds.y) { ds = ds.xzyw; ids = ids.xzyw; }
+            if (ds.y < ds.x) { ds = ds.yxzw; ids = ids.yxzw; }
         }
     }
     return ids;
+}
+
+fn wireframe_wire(p: vec2f, id: i32, pixel: f32) -> vec3f {
+    if (id < 0) { return vec3f(0.0); }
+    let hit = wireframe_distance(p, wireframe_load(id * 2));
+    let z = wireframe_load(id * 2 + 1);
+    let front = clamp(0.58 - 0.53 * mix(z.x, z.y, hit.y), 0.15, 1.0);
+    let d = sqrt(hit.x);
+    let core = 1.0 - smoothstep(0.0016 + 0.0017 * front, 0.003 + 0.0017 * front + pixel, d);
+    let halo = 1.0 / (1.0 + hit.x * 4500.0);
+    let hue = mix(tint.rgb, tint.gbr, z.z * 0.37);
+    let light = mix(hue, vec3f(1.0), front * 0.55) * core + hue * glow * 0.64 * halo;
+    return light * (0.15 + 1.14 * front * front);
 }
 
 fn main_image(uv: vec2f, px: vec2f) -> vec4f {
@@ -128,20 +137,8 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
     let tile = vec2i(uv * vec2f(textureDimensions(nearby)));
     let ids = vec4i(textureLoad(nearby, tile, 0));
     let pixel = 2.0 / g.resolution.y;
-    var wires = vec3f(0.0);
-    for (var j = 0; j < 4; j++) {
-        if (ids[j] < 0) { break; }
-        let slot = ids[j] * 2;
-        let hit = wireframe_distance(p, wireframe_load(slot));
-        let z = wireframe_load(slot + 1);
-        let front = clamp(0.58 - 0.53 * mix(z.x, z.y, hit.y), 0.15, 1.0);
-        let d = sqrt(hit.x);
-        let core = 1.0 - smoothstep(0.0016 + 0.0017 * front, 0.003 + 0.0017 * front + pixel, d);
-        let halo = 1.0 / (1.0 + hit.x * 4500.0);
-        let hue = mix(tint.rgb, tint.gbr, z.z * 0.37);
-        let light = mix(hue, vec3f(1.0), front * 0.55) * core + hue * glow * 0.64 * halo;
-        wires = max(wires, light * (0.15 + 1.14 * front * front));
-    }
+    let wires = max(max(wireframe_wire(p, ids.x, pixel), wireframe_wire(p, ids.y, pixel)),
+                    max(wireframe_wire(p, ids.z, pixel), wireframe_wire(p, ids.w, pixel)));
     let air = vec3f(0.042, 0.041, 0.088) + tint.rgb * 0.13 * exp(-2.7 * dot(p, p));
     return vec4f(air + wires, 1.0);
 }
