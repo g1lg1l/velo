@@ -22,6 +22,10 @@ The first time Velo listens to the computer's audio, macOS asks for permission t
 
 Velo can check GitHub for a newer release once at start (it sends nothing else). When one is out, **Preferences → Updates** installs it: a copy from the releases replaces itself in place, and a copy built from the sources gets a link to the release page.
 
+## If Velo crashes
+
+The next start offers the work you hadn't saved. What went wrong is written to `crash.log` in Velo's data folder: **Preferences → About → Open the crash log folder** shows it. Attach it when you [report the bug](https://github.com/g1lg1l/velo/issues).
+
 ## Build from the sources
 
 You need [Rust](https://rustup.rs), CMake and a C++ compiler (for Ableton Link), and on Windows also LLVM.

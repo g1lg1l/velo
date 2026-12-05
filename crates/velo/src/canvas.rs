@@ -63,7 +63,7 @@ const TEXT_ZOOM: f32 = 0.5;
 /// note's size at 1 (all canvas units).
 const GROUP_PAD: f32 = 18.0;
 const GROUP_TITLE: f32 = 26.0;
-const NOTE_SIZE: f32 = 26.0;
+pub(crate) const NOTE_SIZE: f32 = 26.0;
 /// Below this, ports would be specks: only the one under the pointer shows (wires still end
 /// where they plug in).
 const PORT_ZOOM: f32 = 0.4;
@@ -144,6 +144,8 @@ enum Act {
     Props(String),
     /// Turn a node into another kind: the node menu opens at the pointer to pick it.
     Replace(String, Pos2),
+    /// Turn a built-in node into a Shader or Shader FX running the built-in's code.
+    AsShader(String),
     Rename(String, String),
     Duplicate,
     Toggle(bool),
@@ -295,6 +297,10 @@ pub struct State {
     /// Where a wheel or pinch zoom is headed, and the screen point it zooms about.
     goal: Option<(f32, Pos2)>,
     pub selected: Vec<String>,
+    /// A note chosen with a click: outlined, how its words are set in the inspector.
+    pub note: Option<String>,
+    /// The mouse held a Mapping's corner on an output when last looked.
+    pub corner_drag: bool,
     /// A selected wire, by the input it ends at.
     pub wire: Option<(String, u8)>,
     /// A selected signal's line: the node it moves (one value or several), the source.
@@ -337,9 +343,14 @@ pub struct State {
     context_cable: Option<String>,
     /// The Grid cell its inspector edits (from 0).
     pub grid_cell: usize,
-    /// The Mapping surface its inspector edits (from 0), and the corner picked on it (top-left,
-    /// top-right, bottom-right, bottom-left): the arrows move that one.
+    /// The Mapping surface its editors have picked (from 0), and the corner picked on it (a
+    /// quad's top-left, top-right, bottom-right, bottom-left; a triangle's top, bottom-right,
+    /// bottom-left): the arrows move that one.
     pub mapping: (usize, Option<usize>),
+    /// The Mapping node whose editor is open, a window of its own, and whether its corners are
+    /// on the outputs too, to be dragged there.
+    pub mapping_editor: Option<String>,
+    pub mapping_outputs: bool,
     /// A signal dropped on a card: its output ("n_ab12/4"), the card's node, where: the
     /// parameter it'll move is picked from a menu there.
     pick: Option<(String, String, Pos2)>,
@@ -351,6 +362,14 @@ pub struct State {
     pub covered: Option<Rect>,
     /// Asked for by the toolbar or the menu: the nodes arranged, done where the canvas runs.
     pub arrange: bool,
+    /// The nodes copied last (Cmd+C or X) and the wires among them: Velo's own clipboard, for
+    /// any scene, not the system's.
+    clip: Option<(Vec<velo_core::Node>, Vec<velo_core::Edge>)>,
+    /// Their names, a line each, for the system's clipboard next frame: egui sends Cmd+V only
+    /// while it holds something.
+    pub copied: Option<String>,
+    /// Asked for by a key: the copied nodes pasted where the canvas knows the pointer.
+    pub paste: bool,
     /// Nodes just arranged: where each was and when, it slides to its place.
     glides: HashMap<String, ([f32; 2], f64)>,
     /// Signals just plugged into a card (its node, the source) and when: a ring leaves its jack.
@@ -1090,6 +1109,11 @@ fn font(size: f32) -> FontId {
     FontId::proportional((size * 2.0).round() / 2.0)
 }
 
+/// A note's face at a size on screen: Inter, or the monospace.
+fn note_font(note: &velo_core::Note, size: f32) -> FontId {
+    FontId::new(font(size).size, if note.mono { egui::FontFamily::Monospace } else { egui::FontFamily::Proportional })
+}
+
 /// The same for numbers and the like.
 fn mono(size: f32) -> FontId {
     Theme::mono((size * 2.0).round() / 2.0)
@@ -1321,17 +1345,7 @@ fn paint_trail(painter: &Painter, area: Rect, zoom: f32, trail: &VecDeque<f32>, 
     let start = area.right() - step * (trail.len() - 1) as f32;
     let line: Vec<Pos2> = trail.iter().enumerate().map(|(i, x)| pos2(start + step * i as f32, area.bottom() - x.clamp(0.0, 1.0) * area.height())).collect();
     if filled {
-        let mut fill = Mesh::default();
-        for (i, p) in line.iter().enumerate() {
-            fill.colored_vertex(*p, color.gamma_multiply(0.3));
-            fill.colored_vertex(pos2(p.x, area.bottom()), color.gamma_multiply(0.03));
-            if i > 0 {
-                let b = 2 * i as u32;
-                fill.add_triangle(b - 2, b - 1, b);
-                fill.add_triangle(b - 1, b + 1, b);
-            }
-        }
-        painter.add(fill);
+        widgets::fill_under(painter, &line, area.bottom(), color.gamma_multiply(0.3), color.gamma_multiply(0.03));
     }
     painter.add(Shape::line(line, Stroke::new(if filled { 1.3 } else { 1.0 } * zoom.sqrt(), color)));
 }
@@ -1731,6 +1745,7 @@ impl Settings<'_> {
             velo_core::MATH => ["a + b", "a − b", "a × b", "min(a, b)", "max(a, b)", "(a + b) / 2", "|a − b|"].get(v("operation").round().max(0.0) as usize).map(|e| e.replace('b', &b)).unwrap_or_default(),
             velo_core::GAIN => tr!("in × {}", format!("{:.1}", v("gain"))),
             velo_core::COMPARE => tr!("1 while a is {} {}", named("operation").to_lowercase(), b),
+            velo_core::ENVELOPE if v("mode") >= 0.5 => tr!("While over {}: up in {}, held at {}, down in {}", two(v("threshold")), time(v("attack_ms")), two(v("sustain")), time(v("release_ms"))),
             velo_core::ENVELOPE => tr!("On a hit over {}: up in {}, down in {}", two(v("threshold")), time(v("attack_ms")), time(v("release_ms"))),
             velo_core::COUNTER => tr!("A step on each hit, through {} · {}", v("steps"), named("mode")),
             velo_core::SEQUENCER => tr!("{} steps · {} each", v("steps"), named("rate").to_lowercase()),
@@ -2273,15 +2288,20 @@ impl App {
                 st.on_label = true;
             }
         }
-        // each note's words on screen (said so while it has none)
+        // the note chosen is one of this scene's, and nothing else is chosen with it
+        if !st.selected.is_empty() || st.note.as_ref().is_some_and(|id| !scene.notes.iter().any(|n| &n.id == id)) {
+            st.note = None;
+        }
+        // each note's words on screen (said so while it has none), set as it says
         let noted: Vec<(usize, Pos2, std::sync::Arc<egui::Galley>)> = scene
             .notes
             .iter()
             .enumerate()
             .map(|(k, note)| {
-                let font = font((NOTE_SIZE * note.size * cam.zoom).clamp(5.0, 240.0));
-                let (words, ink) = if note.text.is_empty() { (tr!("Note").to_string(), t.fg_muted.gamma_multiply(0.6)) } else { (note.text.clone(), t.fg_text.gamma_multiply(0.92)) };
-                (k, cam.screen(center, pos2(note.pos[0], note.pos[1])), ui.painter().layout_no_wrap(words, font, ink))
+                let font_id = note_font(note, (NOTE_SIZE * note.size * cam.zoom).clamp(5.0, 240.0));
+                let (words, color) = if note.text.is_empty() { (tr!("Note").to_string(), t.fg_muted.gamma_multiply(0.6)) } else { (note.text.clone(), t.fg_text.gamma_multiply(0.92)) };
+                let job = egui::text::LayoutJob::single_section(words, egui::TextFormat { font_id, color, italics: note.italic, ..Default::default() });
+                (k, cam.screen(center, pos2(note.pos[0], note.pos[1])), ui.painter().layout_job(job))
             })
             .collect();
         for (k, at, galley) in &noted {
@@ -2291,6 +2311,11 @@ impl App {
                 continue;
             }
             let r = ui.interact(on, id().with(("note", note.id.as_str())), Sense::click_and_drag());
+            // a click chooses it, as one on a node chooses the node
+            if r.clicked() || r.drag_started() {
+                st.note = Some(note.id.clone());
+                (st.selected, st.wire, st.map, st.tie) = (Vec::new(), None, None, None);
+            }
             if r.dragged() && r.drag_delta() != Vec2::ZERO {
                 let to = pos2(note.pos[0], note.pos[1]) + r.drag_delta() / cam.zoom;
                 ops.push(("note.set", json!({ "note": note.id, "pos": [to.x, to.y] }), Some("note.move")));
@@ -2604,6 +2629,7 @@ impl App {
             }
         }
         if bg.clicked() {
+            st.note = None;
             bg.request_focus();
             let on_chevron = bg.interact_pointer_pos().and_then(|p| (0..nodes.len()).rev().find(|&i| chevron(i).is_some_and(|b| b.contains(p))));
             let on_power = bg.interact_pointer_pos().and_then(|p| match hit(p) {
@@ -2694,6 +2720,7 @@ impl App {
             }
         }
         if keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            st.note = None;
             st.selected.clear();
             (st.wire, st.map) = (None, None);
         }
@@ -2710,6 +2737,8 @@ impl App {
             let at = pointer.filter(|_| st.hovered).or(beside).unwrap_or(view.center());
             menu = Some((at, None));
         }
+        // at the pointer, else in the middle of the view
+        let paste = std::mem::take(&mut st.paste).then(|| cam.graph(center, pointer.filter(|_| st.hovered).unwrap_or(view.center())));
         if let Some((at, from)) = menu {
             st.menu = Some(Menu::new(cam.graph(center, at), from, None, None));
         }
@@ -2734,8 +2763,16 @@ impl App {
         }
         // the notes: words straight on the canvas
         for (k, at, galley) in &noted {
-            if st.typing.as_ref().is_none_or(|w| w.id != scene.notes[*k].id) {
+            let note = &scene.notes[*k];
+            if st.typing.as_ref().is_none_or(|w| w.id != note.id) {
                 painter.galley(*at, galley.clone(), t.fg_text);
+                if note.bold {
+                    // shortcut: the one weight bundled, drawn again a hair to the right; a bold face once Velo bundles one
+                    painter.galley(*at + vec2((NOTE_SIZE * note.size * cam.zoom / 22.0).clamp(0.5, 6.0), 0.0), galley.clone(), t.fg_text);
+                }
+            }
+            if st.note.as_deref() == Some(note.id.as_str()) {
+                painter.rect_stroke(Rect::from_min_size(*at, galley.size()).expand(6.0), CornerRadius::same(4), Stroke::new(1.5, t.accent), StrokeKind::Outside);
             }
         }
         // what's being typed: a group's name on its strip, a note's words where they are.
@@ -2746,7 +2783,7 @@ impl App {
             let field = match (group, note) {
                 (Some((_, _, title)), _) => Some((title.shrink2(vec2(6.0, 2.0)), font((13.0 * cam.zoom).max(10.0)), false)),
                 (None, Some((k, at, galley))) => {
-                    let font = font((NOTE_SIZE * scene.notes[*k].size * cam.zoom).clamp(5.0, 240.0));
+                    let font = note_font(&scene.notes[*k], (NOTE_SIZE * scene.notes[*k].size * cam.zoom).clamp(5.0, 240.0));
                     Some((Rect::from_min_size(*at, vec2(galley.size().x.max(220.0) + 40.0, galley.size().y.max(font.size * 1.3))), font, true))
                 }
                 (None, None) => None,
@@ -3332,24 +3369,18 @@ impl App {
                         ui.label(RichText::new(tr!("From")).font(t.body()).color(t.fg_muted));
                         let now = froms.iter().position(|f| f.0 == edge.from);
                         let r = kit::select(ui, &t, None, now.map_or("", |i| froms[i].1.as_str()));
-                        kit::menu(&t, &r).show(|ui| {
-                            let items: Vec<(&str, &str)> = froms.iter().map(|f| ("", f.1.as_str())).collect();
-                            if let Some(i) = kit::choose(ui, &t, &items, now).filter(|&i| Some(i) != now) {
-                                map_ops.push(("edge.connect", json!({ "from": [froms[i].0.0, froms[i].0.1], "to": [edge.to.0, edge.to.1] }), None));
-                            }
-                        });
+                        if let Some(i) = kit::choice_menu(&t, &r, now, || froms.iter().map(|f| f.1.as_str())).filter(|&i| Some(i) != now) {
+                            map_ops.push(("edge.connect", json!({ "from": [froms[i].0.0, froms[i].0.1], "to": [edge.to.0, edge.to.1] }), None));
+                        }
                         ui.add_space(t.gap);
                         ui.label(RichText::new(tr!("Into")).font(t.body()).color(t.fg_muted));
                         let r = kit::select(ui, &t, None, &intos[usize::from(edge.to.1).min(intos.len().saturating_sub(1))]);
-                        kit::menu(&t, &r).show(|ui| {
-                            let items: Vec<(&str, &str)> = intos.iter().map(|n| ("", n.as_str())).collect();
-                            if let Some(j) = kit::choose(ui, &t, &items, Some(usize::from(edge.to.1))).filter(|&j| j != usize::from(edge.to.1)) {
-                                let key = Some("wire".to_string());
-                                map_ops.push(("edge.connect", json!({ "from": [edge.from.0, edge.from.1], "to": [edge.to.0, j] }), key.clone()));
-                                map_ops.push(("edge.disconnect", json!({ "to": [edge.to.0, edge.to.1] }), key));
-                                close_merge = true;
-                            }
-                        });
+                        if let Some(j) = kit::choice_menu(&t, &r, Some(usize::from(edge.to.1)), || &intos).filter(|&j| j != usize::from(edge.to.1)) {
+                            let key = Some("wire".to_string());
+                            map_ops.push(("edge.connect", json!({ "from": [edge.from.0, edge.from.1], "to": [edge.to.0, j] }), key.clone()));
+                            map_ops.push(("edge.disconnect", json!({ "to": [edge.to.0, edge.to.1] }), key));
+                            close_merge = true;
+                        }
                     });
                     kit::menu_line(ui, &t);
                     egui::Frame::new().inner_margin(t.pad).show(ui, |ui| {
@@ -3398,9 +3429,8 @@ impl App {
                                         let r = kit::select(ui, &t, None, &crate::param_name(n, &m.param));
                                         kit::menu(&t, &r).show(|ui| {
                                             let options: Vec<&(String, String)> = all.iter().filter(|(key, _)| key == &m.param || more.iter().any(|o| &o.0 == key)).collect();
-                                            let items: Vec<(&str, &str)> = options.iter().map(|(_, label)| ("", label.as_str())).collect();
                                             let now = options.iter().position(|(key, _)| key == &m.param);
-                                            if let Some(i) = kit::choose(ui, &t, &items, now).filter(|&i| Some(i) != now) {
+                                            if let Some(i) = kit::choose_labels(ui, &t, options.iter().map(|(_, label)| label), now).filter(|&i| Some(i) != now) {
                                                 let (to, key) = (&options[i].0, Some("retarget".to_string()));
                                                 map_ops.push(("mapping.add", json!({ "node": n.id, "param": to, "source": m.source }), key.clone()));
                                                 let how = json!({ "node": n.id, "param": to, "source": m.source, "amount": m.amount, "attack_ms": m.attack_ms, "release_ms": m.release_ms, "invert": m.invert });
@@ -3443,12 +3473,9 @@ impl App {
                         // the same link moves another value: picked from what's left
                         ui.add_enabled_ui(!more.is_empty(), |ui| {
                             let r = kit::select(ui, &t, Some(icons::PLUS), tr!("Move another value too"));
-                            kit::menu(&t, &r).show(|ui| {
-                                let items: Vec<(&str, &str)> = more.iter().map(|(_, label)| ("", label.as_str())).collect();
-                                if let Some(i) = kit::choose(ui, &t, &items, None) {
-                                    map_ops.push(("mapping.add", json!({ "node": n.id, "param": more[i].0, "source": source }), None));
-                                }
-                            });
+                            if let Some(i) = kit::choice_menu(&t, &r, None, || more.iter().map(|(_, label)| label)) {
+                                map_ops.push(("mapping.add", json!({ "node": n.id, "param": more[i].0, "source": source }), None));
+                            }
                         });
                         if kit::actions(ui, &t, &[(kit::Variant::Outline, Some(icons::TRASH), tr!("Remove all"))])[0].clicked() {
                             for m in &moved {
@@ -3559,6 +3586,10 @@ impl App {
                 if ui.button(format!("{}  {}", icons::ARROWS_LEFT_RIGHT, tr!("Replace with…"))).clicked() {
                     act = target.as_ref().map(|(_, p)| Act::Replace(id.clone(), *p));
                 }
+                // a built-in as a Shader running its own code, to change from there
+                if node.is_some_and(|n| velo_engine::as_shader(&n.kind).is_some()) && ui.button(format!("{}  {}", icons::CODE, tr!("Edit as shader"))).clicked() {
+                    act = Some(Act::AsShader(id.clone()));
+                }
                 let wired = scene.edges.iter().any(|e| &e.from.0 == id || &e.to.0 == id);
                 if ui.add_enabled(wired, egui::Button::new(format!("{}  {}", icons::LINK_BREAK, tr!("Disconnect")))).clicked() {
                     act = Some(Act::Disconnect(id.clone()));
@@ -3603,6 +3634,14 @@ impl App {
             }
             Some(Act::Add(p)) => st.menu = Some(Menu::new(cam.graph(center, p), None, None, None)),
             Some(Act::Replace(id, p)) => st.menu = Some(Menu::new(cam.graph(center, p), None, None, Some(id))),
+            Some(Act::AsShader(id)) => {
+                // its values, mappings and id stay, so macros and bindings still reach it
+                if let Some(n) = scene.node(&id)
+                    && let Some((kind, code)) = velo_engine::as_shader(&n.kind)
+                {
+                    ops.push(("node.replace", json!({ "node": id, "kind": kind, "params": n.params, "mappings": n.mappings, "code": code, "keep_name": true }), None));
+                }
+            }
             Some(Act::Fit) => st.zoom_to = Some(ZoomTo::Fit),
             Some(Act::Arrange) => st.arrange = true,
             Some(Act::Group) => ops.push(("group.add", json!({ "nodes": st.selected }), None)),
@@ -3770,6 +3809,9 @@ impl App {
         if duplicate {
             self.duplicate_nodes();
         }
+        if let Some(at) = paste {
+            self.paste_nodes(at);
+        }
         if delete {
             self.delete_selection();
         }
@@ -3791,8 +3833,7 @@ impl App {
             Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(240.0);
                 kit::menu_title(ui, t, tr!("MOVE WITH THIS SIGNAL"));
-                let items: Vec<(&str, &str)> = keys.iter().map(|(_, label)| ("", label.as_str())).collect();
-                picked = kit::choose(ui, t, &items, None).map(|i| keys[i].0.clone());
+                picked = kit::choose_labels(ui, t, keys.iter().map(|(_, label)| label), None).map(|i| keys[i].0.clone());
                 if keys.is_empty() {
                     kit::menu_title(ui, t, tr!("Nothing here moves with a signal"));
                 }
@@ -3990,10 +4031,11 @@ impl App {
                     let color = t.category(k.category);
                     let tile = Rect::from_center_size(pos2(r.rect.left() + t.pad + 15.0, r.rect.center().y), vec2(30.0, 30.0));
                     painter.rect_filled(tile, t.radius_sm, color.gamma_multiply(0.16));
-                    kit::icon_at(&painter, tile.center(), node_icon(k.id), 17.0, color);
+                    let presentation = node_presentation(k.id);
+                    kit::icon_at(&painter, tile.center(), presentation.map_or(icons::SPARKLE, |(icon, _)| icon), 17.0, color);
                     let x = tile.right() + t.pad + 2.0;
                     kit::fit_text(&painter, pos2(x, r.rect.center().y), Align2::LEFT_BOTTOM, pick.link.as_ref().map_or(i18n::t(k.label), |l| l.1.as_str()), t.body(), t.fg_text, r.rect.right() - t.pad - x);
-                    if let Some(about) = node_about(k.id).map(crate::i18n::t) {
+                    if let Some(about) = presentation.map(|(_, about)| i18n::t(about)) {
                         kit::fit_text(&painter, pos2(x, r.rect.center().y + 2.0), Align2::LEFT_TOP, about, t.small(), t.fg_muted, r.rect.right() - t.pad - x);
                     }
                     if r.clicked() {
@@ -4081,7 +4123,10 @@ impl App {
         let code = velo_engine::template(kind.id);
         let name = code.and_then(|c| velo_engine::ShaderNode::parse(c).ok()).map_or_else(|| i18n::t(kind.label).to_string(), |n| i18n::t(&n.name).to_string());
         let (link, name) = link.map_or((None, name), |(key, name)| (Some(key), name));
-        self.run_merge("node.add", json!({ "kind": kind.id, "pos": [pos.x, pos.y], "name": name, "code": code, "link": link }), "node.add");
+        // a Mesh picked from the menu starts on a shape (model.rs) rather than on nothing; one
+        // duplicated, pasted or added by an agent keeps the media it was given, none included
+        let media = (kind.id == velo_core::MESH).then_some("shape:torus");
+        self.run_merge("node.add", json!({ "kind": kind.id, "pos": [pos.x, pos.y], "name": name, "code": code, "link": link, "media": media }), "node.add");
         let added = self.session.active().filter(|s| s.nodes.len() > before).and_then(|s| s.nodes.last()).map(|n| n.id.clone());
         if let (Some(new), Some((src, port))) = (&added, source) {
             self.run_merge("edge.connect", json!({ "from": [src, port], "to": [new, 0] }), "node.add");
@@ -4099,6 +4144,16 @@ impl App {
         }
     }
 
+    fn import_scene(&mut self) -> Option<(&Scene, [f32; 2])> {
+        if self.session.active().is_none() {
+            self.run("scene.add", json!({}));
+        }
+        let scene = self.session.active()?;
+        let right = scene.nodes.iter().map(|n| n.pos[0]).fold(f32::MIN, f32::max);
+        let x = if right == f32::MIN { 0.0 } else { right + NODE_W + SPACING };
+        Some((scene, [x, 0.0]))
+    }
+
     /// Imports an ISF shader file (`.fs`) as a Shader node, right of the others, selected; it
     /// says what it found, or why it won't run.
     pub fn import_isf(&mut self, path: &std::path::Path) {
@@ -4112,12 +4167,7 @@ impl App {
             Ok(_) => return self.say(Tone::Error, tr!("{} isn't an ISF shader (a GLSL file under a /*{{ \"INPUTS\" … }}*/ header)", path.display())),
             Err(e) => return self.say(Tone::Error, tr!("Can't read {}: {}", path.display(), e)),
         };
-        if self.session.active().is_none() {
-            self.run("scene.add", json!({}));
-        }
-        let Some(scene) = self.session.active() else { return };
-        let right = scene.nodes.iter().map(|n| n.pos[0]).fold(f32::MIN, f32::max);
-        let pos = if right == f32::MIN { [0.0, 0.0] } else { [right + NODE_W + SPACING, 0.0] };
+        let Some((_, pos)) = self.import_scene() else { return };
         let name = path.file_stem().map_or_else(|| "ISF".to_string(), |s| s.to_string_lossy().into_owned());
         // an image input makes it an effect
         let kind = if velo_engine::own(&code).is_ok_and(|n| !n.inputs.is_empty()) { velo_core::SHADER_FX } else { velo_core::SHADER };
@@ -4134,12 +4184,7 @@ impl App {
     /// A picture, a GIF or a folder of frames as a new Image node, a movie as a Video node, right of the scene's nodes
     /// (a new scene if there's none). It shows once the file's decoded.
     pub fn import_media(&mut self, path: &std::path::Path) {
-        if self.session.active().is_none() {
-            self.run("scene.add", json!({}));
-        }
-        let Some(scene) = self.session.active() else { return };
-        let right = scene.nodes.iter().map(|n| n.pos[0]).fold(f32::MIN, f32::max);
-        let pos = if right == f32::MIN { [0.0, 0.0] } else { [right + NODE_W + SPACING, 0.0] };
+        let Some((_, pos)) = self.import_scene() else { return };
         let name = path.file_stem().map_or_else(|| "Image".to_string(), |s| s.to_string_lossy().into_owned());
         // a movie makes a Video node, anything else an Image node
         let movie = path.extension().is_some_and(|e| velo_engine::media::MOVIES.iter().any(|m| e.eq_ignore_ascii_case(m)));
@@ -4153,52 +4198,38 @@ impl App {
     /// Several pictures or movies dropped at once: a Media List of them (up to its most), right
     /// of the scene's nodes, into an Output with nothing in yet, selected; one undo step.
     pub fn import_media_set(&mut self, paths: &[std::path::PathBuf]) {
-        const KEY: &str = "media set";
-        if self.session.active().is_none() {
-            self.run("scene.add", json!({}));
-        }
-        let Some(scene) = self.session.active() else { return };
-        let right = scene.nodes.iter().map(|n| n.pos[0]).fold(f32::MIN, f32::max);
-        let x = if right == f32::MIN { 0.0 } else { right + NODE_W + SPACING };
-        let output = scene.nodes.iter().find(|n| n.kind == velo_core::OUTPUT && scene.wire_into(&n.id, 0).is_none()).map(|n| n.id.clone());
         let paths = &paths[..paths.len().min(velo_core::MEDIA_LIST_FILES)];
         let media: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        self.run_merge("node.add", json!({ "kind": velo_core::MEDIA_LIST, "pos": [x, 0.0], "media": media.join("\n") }), KEY);
-        let Some(list) = self.session.active().and_then(|s| s.nodes.last()).map(|n| n.id.clone()) else { return };
-        if let Some(out) = output {
-            self.run_merge("edge.connect", json!({ "from": [list, 0], "to": [out, 0] }), KEY);
+        if self.add_imported_list("media set", |pos| json!({ "pos": pos, "kind": velo_core::MEDIA_LIST, "media": media.join("\n") })) {
+            self.say(Tone::Done, tr!("{} files in a Media List, a new one every 4 beats", paths.len()));
         }
-        self.session.close_merge();
-        self.canvas.selected = vec![list.clone()];
-        self.canvas.reveal = Some(list);
-        self.say(Tone::Done, tr!("{} files in a Media List, a new one every 4 beats", paths.len()));
     }
 
     /// A .txt, .csv or .tsv dropped: a Text List of its items, right of the scene's nodes, into
     /// an Output with nothing in yet, selected; one undo step.
     pub fn import_text_list(&mut self, path: &std::path::Path) {
-        const KEY: &str = "text list";
         let (items, said) = match read_items(path) {
             Ok(read) => read,
             Err(e) => return self.say(Tone::Error, tr!("Can't read {}: {}", path.display(), e)),
         };
-        if self.session.active().is_none() {
-            self.run("scene.add", json!({}));
-        }
-        let Some(scene) = self.session.active() else { return };
-        let right = scene.nodes.iter().map(|n| n.pos[0]).fold(f32::MIN, f32::max);
-        let x = if right == f32::MIN { 0.0 } else { right + NODE_W + SPACING };
-        let output = scene.nodes.iter().find(|n| n.kind == velo_core::OUTPUT && scene.wire_into(&n.id, 0).is_none()).map(|n| n.id.clone());
         let name = path.file_stem().map_or_else(|| "Text List".to_string(), |s| s.to_string_lossy().into_owned());
-        self.run_merge("node.add", json!({ "kind": velo_core::TEXT_LIST, "pos": [x, 0.0], "name": name, "text": velo_core::join_items(&items) }), KEY);
-        let Some(list) = self.session.active().and_then(|s| s.nodes.last()).map(|n| n.id.clone()) else { return };
+        if self.add_imported_list("text list", |pos| json!({ "pos": pos, "kind": velo_core::TEXT_LIST, "name": name, "text": velo_core::join_items(&items) })) {
+            self.say(Tone::Done, said);
+        }
+    }
+
+    fn add_imported_list(&mut self, key: &str, props: impl FnOnce([f32; 2]) -> Value) -> bool {
+        let Some((scene, pos)) = self.import_scene() else { return false };
+        let output = scene.nodes.iter().find(|n| n.kind == velo_core::OUTPUT && scene.wire_into(&n.id, 0).is_none()).map(|n| n.id.clone());
+        self.run_merge("node.add", props(pos), key);
+        let Some(list) = self.session.active().and_then(|s| s.nodes.last()).map(|n| n.id.clone()) else { return false };
         if let Some(out) = output {
-            self.run_merge("edge.connect", json!({ "from": [list, 0], "to": [out, 0] }), KEY);
+            self.run_merge("edge.connect", json!({ "from": [list, 0], "to": [out, 0] }), key);
         }
         self.session.close_merge();
         self.canvas.selected = vec![list.clone()];
         self.canvas.reveal = Some(list);
-        self.say(Tone::Done, said);
+        true
     }
 
     /// A Text List's items replaced by a file's, picked in a dialog; one undo step.
@@ -4252,8 +4283,47 @@ impl App {
         self.canvas.selected = copies.into_values().collect();
     }
 
+    /// Cmd+C: the selected nodes and the wires among them, kept for Cmd+V; whether any were.
+    pub fn copy_nodes(&mut self) -> bool {
+        let Some(scene) = self.session.active() else { return false };
+        let nodes: Vec<velo_core::Node> = scene.nodes.iter().filter(|n| self.canvas.selected.contains(&n.id)).cloned().collect();
+        if nodes.is_empty() {
+            return false;
+        }
+        let inner = |id: &String| nodes.iter().any(|n| n.id == *id);
+        let edges = scene.edges.iter().filter(|e| inner(&e.from.0) && inner(&e.to.0)).cloned().collect();
+        self.canvas.copied = Some(nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join("\n"));
+        self.canvas.clip = Some((nodes, edges));
+        true
+    }
+
+    /// Cmd+X: copied, then deleted (one undo step).
+    pub fn cut_nodes(&mut self) {
+        if self.copy_nodes() {
+            (self.canvas.tie, self.canvas.wire, self.canvas.map) = (None, None, None);
+            self.delete_selection();
+        }
+    }
+
+    /// Cmd+V: the copied nodes into the scene being edited, their top-left corner at `at` on
+    /// the plane, selected; one undo step.
+    fn paste_nodes(&mut self, at: Pos2) {
+        let Some((nodes, edges)) = &self.canvas.clip else { return };
+        let props = json!({ "nodes": nodes, "edges": edges, "pos": [at.x, at.y] });
+        let before = self.session.active().map_or(0, |s| s.nodes.len());
+        self.run("node.paste", props);
+        if let Some(scene) = self.session.active().filter(|s| s.nodes.len() > before) {
+            self.canvas.selected = scene.nodes[before..].iter().map(|n| n.id.clone()).collect();
+            self.canvas.wire = None;
+        }
+    }
+
     /// Delete / Backspace: the selected wire, else the selected nodes (one undo step).
     pub fn delete_selection(&mut self) {
+        if let Some(note) = self.canvas.note.take() {
+            self.run("note.remove", json!({ "note": note }));
+            return;
+        }
         if let Some(tie) = self.canvas.tie.take() {
             self.run("tie.remove", json!({ "tie": tie }));
             return;
@@ -4503,81 +4573,6 @@ pub fn demo_macros(session: &mut Session) -> Option<String> {
     Some(kaleido)
 }
 
-/// What a built-in node does, in a line, for the node menu (none for a kind it doesn't know).
-/// A node kind's icon in the node menu.
-fn node_icon(id: &str) -> &'static str {
-    use velo_core as v;
-    match id {
-        "velo.noise" => icons::CLOUD,
-        "velo.gradient" => icons::GRADIENT,
-        "velo.shapes" => icons::SHAPES,
-        "velo.waveform" => icons::WAVEFORM,
-        v::SHADER | v::SHADER_FX => icons::CODE,
-        v::IMAGE => icons::IMAGE,
-        v::VIDEO => icons::FILM_STRIP,
-        v::LIVE => icons::BROADCAST,
-        v::MEDIA_LIST => icons::IMAGES,
-        v::AI_IMAGE => icons::SPARKLE,
-        v::TEXT => icons::TEXT_T,
-        v::TEXT_LIST => icons::LIST_BULLETS,
-        v::PARTICLES => icons::CONFETTI,
-        v::MESH => icons::POLYGON,
-        "velo.transform" => icons::ARROWS_OUT_CARDINAL,
-        "velo.kaleido" => icons::FLOWER,
-        "velo.color" => icons::PALETTE,
-        "velo.blur" => icons::DROP,
-        v::FEEDBACK => icons::ARROWS_CLOCKWISE,
-        "velo.displace" => icons::WAVES,
-        "velo.opacity" => icons::CIRCLE_HALF,
-        "velo.levels" => icons::CHART_BAR,
-        "velo.threshold" => icons::CIRCLE_HALF_TILT,
-        "velo.edges" => icons::POLYGON,
-        "velo.channels" => icons::SWATCHES,
-        "velo.crop" => icons::CROP,
-        "velo.polar" => icons::TARGET,
-        "velo.uvmap" => icons::MAP_TRIFOLD,
-        "velo.lookup" => icons::EYEDROPPER,
-        "velo.freeze" => icons::SNOWFLAKE,
-        "velo.timemachine" => icons::HOURGLASS,
-        "velo.key" => icons::SCISSORS,
-        "velo.lumablur" => icons::DROP_HALF,
-        v::BLEND => icons::CIRCLES_THREE,
-        "velo.mask" => icons::SELECTION_INVERSE,
-        "velo.merge" => icons::GIT_MERGE,
-        v::SWITCH => icons::TOGGLE_RIGHT,
-        v::GRID => icons::GRID_FOUR,
-        v::MAPPING => icons::FRAME_CORNERS,
-        "velo.layers" => icons::STACK,
-        v::OUTPUT => icons::PROJECTOR_SCREEN,
-        v::AUDIO => icons::MICROPHONE,
-        v::CLOCK => icons::METRONOME,
-        v::BEAT_KICK => icons::LIGHTNING,
-        v::BAND => icons::CHART_BAR,
-        v::LFO => icons::WAVE_SINE,
-        v::TIME => icons::CLOCK,
-        v::RANDOM => icons::DICE_FIVE,
-        v::PROBE => icons::CROSSHAIR,
-        v::SHARED_IN => icons::LINK,
-        v::REMAP => icons::ARROWS_DOWN_UP,
-        v::MATH => icons::MATH_OPERATIONS,
-        v::GAIN => icons::GAUGE,
-        v::ENVELOPE => icons::WAVE_TRIANGLE,
-        v::COUNTER => icons::HASH,
-        v::SEQUENCER => icons::DOTS_NINE,
-        v::HOLD => icons::PUSH_PIN,
-        v::TOGGLE => icons::TOGGLE_LEFT,
-        v::COMPARE => icons::SCALES,
-        v::TIMER => icons::TIMER,
-        v::SMOOTH => icons::CHART_LINE_UP,
-        v::QUANTIZE => icons::STAIRS,
-        v::SPEED => icons::SPEEDOMETER,
-        v::DELAY => icons::CLOCK_COUNTER_CLOCKWISE,
-        v::SPRING => icons::SPIRAL,
-        v::SLOPE => icons::TREND_UP,
-        _ => icons::SPARKLE,
-    }
-}
-
 /// A node menu tab's icon: its group's (None is All).
 fn group_icon(group: Option<&str>) -> &'static str {
     match group {
@@ -4593,79 +4588,103 @@ fn group_icon(group: Option<&str>) -> &'static str {
     }
 }
 
+fn node_presentation(id: &str) -> Option<(&'static str, &'static str)> {
+    use velo_core as v;
+    Some(match id {
+        "velo.noise" => (icons::CLOUD, "Cloudy noise that drifts: textures, smoke, fog."),
+        "velo.gradient" => (icons::GRADIENT, "Two colors blended across the picture."),
+        "velo.shapes" => (icons::SHAPES, "Rings, polygons or stars, repeated and turning."),
+        "velo.waveform" => (icons::WAVEFORM, "The sound's wave or spectrum, drawn as a line."),
+        v::SHADER => (icons::CODE, "A picture in WGSL: one of its presets (Plasma, Fire, Lasers…) or your own code, its knobs from its header."),
+        v::IMAGE => (icons::IMAGE, "A picture, a GIF or a folder of frames from a file."),
+        v::VIDEO => (icons::FILM_STRIP, "A movie from a file, looping."),
+        v::LIVE => (icons::BROADCAST, "A live picture: an NDI source, a Spout sender or a camera, as it comes; or, in a layer on top, what plays under it."),
+        v::MEDIA_LIST => (icons::IMAGES, "Pictures and movies in turn, streamed from disk: in order, at random or back and forth, on the beat."),
+        v::AI_IMAGE => (icons::SPARKLE, "Pictures a model on this computer makes from your prompt, played in turn on the beat."),
+        v::TEXT => (icons::TEXT_T, "Words set in a font, colored, sized and placed."),
+        v::TEXT_LIST => (icons::LIST_BULLETS, "Lines of words one at a time: in order, at random or back and forth, on the beat."),
+        v::PARTICLES => (icons::CONFETTI, "Thousands of glowing points or pictures of your own, thrown, pulled and stirred: map Kick onto Emission for bursts."),
+        v::MESH => (icons::POLYGON, "A 3D model, a file or a built-in shape, drawn solid and lit, seen from a camera that turns round it; wire a picture into skin and the model wears it."),
+        "velo.transform" => (icons::ARROWS_OUT_CARDINAL, "Moves, scales and turns what comes in."),
+        "velo.kaleido" => (icons::FLOWER, "Mirrors what comes in into a kaleidoscope."),
+        "velo.color" => (icons::PALETTE, "Brightness, contrast, hue, tint and more."),
+        "velo.blur" => (icons::DROP, "Softens what comes in."),
+        v::FEEDBACK => (icons::ARROWS_CLOCKWISE, "Mixes in its own last frame: trails and echoes."),
+        "velo.displace" => (icons::WAVES, "Pushes the picture around by a second one, its map."),
+        "velo.opacity" => (icons::CIRCLE_HALF, "How much of what comes in shows: fades it out, over black or what's under it."),
+        "velo.levels" => (icons::CHART_BAR, "Black and white points, gamma and an S-curve, on every channel or one."),
+        "velo.threshold" => (icons::CIRCLE_HALF_TILT, "Two colors, split where the picture crosses a level: masks and stencils."),
+        "velo.edges" => (icons::POLYGON, "Lines where the picture changes, alone or over it."),
+        "velo.channels" => (icons::SWATCHES, "Swaps, copies or splits the red, green, blue and alpha."),
+        "velo.crop" => (icons::CROP, "Cuts the edges away: in place, stretched to fill or fitted."),
+        "velo.polar" => (icons::TARGET, "Wraps the picture round its middle, or unrolls a round one."),
+        "velo.uvmap" => (icons::MAP_TRIFOLD, "Shows the picture where a second one, its map, says: any warp."),
+        "velo.lookup" => (icons::EYEDROPPER, "Recolors the picture by its brightness from a second one, its palette."),
+        "velo.freeze" => (icons::SNOWFLAKE, "Holds the picture on a hit, or takes a frame every few beats."),
+        "velo.timemachine" => (icons::HOURGLASS, "The picture as it was a few frames ago; with a map, each part as far back as the map is bright."),
+        "velo.key" => (icons::SCISSORS, "Cuts a color, the dark or the bright out of the picture, to see through it."),
+        "velo.lumablur" => (icons::DROP_HALF, "Blurs the picture as much as a second one, its map, is bright there."),
+        v::SHADER_FX => (icons::CODE, "An effect in WGSL on what comes in: one of its presets (Glitch, VHS, LED Wall…) or your own code."),
+        v::BLEND => (icons::CIRCLES_THREE, "Up to sixteen pictures in one: a blend mode, its intensity, a key for dark backgrounds."),
+        "velo.layers" => (icons::STACK, "Up to eight pictures, each with its mode, opacity and order."),
+        "velo.mask" => (icons::SELECTION_INVERSE, "Shows the picture where the mask is bright."),
+        "velo.merge" => (icons::GIT_MERGE, "Up to four pictures as one's red, green, blue and alpha."),
+        v::GRID => (icons::GRID_FOUR, "Up to eight pictures in a grid of cells."),
+        v::MAPPING => (
+            icons::FRAME_CORNERS,
+            "Up to sixteen surfaces, quads and triangles, whose corners you place where the projector meets the thing: a box's faces, panels, windows. Each shows the picture wired into it, and they can chase and flash on the beat.",
+        ),
+        v::SWITCH => (icons::TOGGLE_RIGHT, "One of up to sixteen pictures at a time, picked by a value: cut, crossfaded, dissolved or wiped. Only the one it shows renders."),
+        v::OUTPUT => (icons::PROJECTOR_SCREEN, "Where the scene's picture leaves: the preview, a display."),
+        v::AUDIO => (icons::MICROPHONE, "The music as signals: its level, bands, hits and melody."),
+        v::CLOCK => (icons::METRONOME, "The tempo as signals: a hit on every beat, a ramp through the bar."),
+        v::BEAT_KICK => (icons::LIGHTNING, "A kick on every beat, as strong as the bass, none while the bass is low."),
+        v::BAND => (icons::CHART_BAR, "How loud the music is between two frequencies: the acid line, the sub, the vocals."),
+        v::SECTION => (icons::CONFETTI, "Where the music is in the track: 1 on drop, build, breakdown or chill while it lasts. Best in the shared signals."),
+        v::LFO => (icons::WAVE_SINE, "A shape that repeats over a number of beats."),
+        v::TIME => (icons::CLOCK, "A ramp or a wave over a number of seconds."),
+        v::REMAP => (icons::ARROWS_DOWN_UP, "Brings a signal into the range you want, smoothed."),
+        v::MATH => (icons::MATH_OPERATIONS, "Two signals made one: added, multiplied, the larger…"),
+        v::GAIN => (icons::GAUGE, "Makes what comes in stronger: up to 16 times, never past 1."),
+        v::ENVELOPE => (icons::WAVE_TRIANGLE, "A rise and a fall on each hit, or held while what comes in stays high."),
+        v::COUNTER => (icons::HASH, "Steps on each hit, up, down or at random."),
+        v::SEQUENCER => (icons::DOTS_NINE, "A value a step on each beat."),
+        v::HOLD => (icons::PUSH_PIN, "On each hit, holds what comes in, or a random value."),
+        v::TOGGLE => (icons::TOGGLE_LEFT, "Flips between 0 and 1 on each hit."),
+        v::COMPARE => (icons::SCALES, "1 while what comes in is above (or below) a level."),
+        v::TIMER => (icons::TIMER, "A hit every so many seconds, again and again."),
+        v::RANDOM => (icons::DICE_FIVE, "A new random value every few beats or on each hit, gliding or not."),
+        v::SMOOTH => (icons::CHART_LINE_UP, "Follows what comes in slowly: a glide or a lag, up and down apart."),
+        v::QUANTIZE => (icons::STAIRS, "Snaps what comes in to a few even steps."),
+        v::SPEED => (icons::SPEEDOMETER, "Goes round as fast as what comes in says: motion that speeds up and slows down, never jumps."),
+        v::DELAY => (icons::CLOCK_COUNTER_CLOCKWISE, "What comes in, played back a few beats later."),
+        v::SPRING => (icons::SPIRAL, "Follows what comes in on a spring: it overshoots and swings back."),
+        v::SLOPE => (icons::TREND_UP, "How fast what comes in rises or falls: 1 for a sudden jump."),
+        v::PROBE => (icons::CROSSHAIR, "A picture read as a number: its brightness or a channel, over all of it, a part or a point."),
+        v::SHARED_IN => (icons::LINK, "A shared signal on this scene's canvas, wired to what it moves: the same in every scene, changed in one place."),
+        _ => return None,
+    })
+}
+
 /// What a node kind does, in a line, in English: the node menu shows it translated, agents read it
 /// as it is.
 pub fn node_about(id: &str) -> Option<&'static str> {
-    Some(match id {
-        "velo.noise" => "Cloudy noise that drifts: textures, smoke, fog.",
-        "velo.gradient" => "Two colors blended across the picture.",
-        "velo.shapes" => "Rings, polygons or stars, repeated and turning.",
-        "velo.waveform" => "The sound's wave or spectrum, drawn as a line.",
-        velo_core::SHADER => "A picture in WGSL: one of its presets (Plasma, Fire, Lasers…) or your own code, its knobs from its header.",
-        velo_core::IMAGE => "A picture, a GIF or a folder of frames from a file.",
-        velo_core::VIDEO => "A movie from a file, looping.",
-        velo_core::LIVE => "A live picture: an NDI source, a Spout sender or a camera, as it comes; or, in a layer on top, what plays under it.",
-        velo_core::MEDIA_LIST => "Pictures and movies in turn, streamed from disk: in order, at random or back and forth, on the beat.",
-        velo_core::AI_IMAGE => "Pictures a model on this computer makes from your prompt, played in turn on the beat.",
-        velo_core::TEXT => "Words set in a font, colored, sized and placed.",
-        velo_core::TEXT_LIST => "Lines of words one at a time: in order, at random or back and forth, on the beat.",
-        velo_core::PARTICLES => "Thousands of glowing points or pictures of your own, thrown, pulled and stirred: map Kick onto Emission for bursts.",
-        velo_core::MESH => "A 3D model drawn solid and lit, seen from a camera that turns round it; wire a picture into skin and the model wears it.",
-        "velo.transform" => "Moves, scales and turns what comes in.",
-        "velo.kaleido" => "Mirrors what comes in into a kaleidoscope.",
-        "velo.color" => "Brightness, contrast, hue, tint and more.",
-        "velo.blur" => "Softens what comes in.",
-        velo_core::FEEDBACK => "Mixes in its own last frame: trails and echoes.",
-        "velo.displace" => "Pushes the picture around by a second one, its map.",
-        "velo.opacity" => "How much of what comes in shows: fades it out, over black or what's under it.",
-        "velo.levels" => "Black and white points, gamma and an S-curve, on every channel or one.",
-        "velo.threshold" => "Two colors, split where the picture crosses a level: masks and stencils.",
-        "velo.edges" => "Lines where the picture changes, alone or over it.",
-        "velo.channels" => "Swaps, copies or splits the red, green, blue and alpha.",
-        "velo.crop" => "Cuts the edges away: in place, stretched to fill or fitted.",
-        "velo.polar" => "Wraps the picture round its middle, or unrolls a round one.",
-        "velo.uvmap" => "Shows the picture where a second one, its map, says: any warp.",
-        "velo.lookup" => "Recolors the picture by its brightness from a second one, its palette.",
-        "velo.freeze" => "Holds the picture on a hit, or takes a frame every few beats.",
-        "velo.timemachine" => "The picture as it was a few frames ago; with a map, each part as far back as the map is bright.",
-        "velo.key" => "Cuts a color, the dark or the bright out of the picture, to see through it.",
-        "velo.lumablur" => "Blurs the picture as much as a second one, its map, is bright there.",
-        velo_core::SHADER_FX => "An effect in WGSL on what comes in: one of its presets (Glitch, VHS, LED Wall…) or your own code.",
-        velo_core::BLEND => "Up to sixteen pictures in one: a blend mode, its intensity, a key for dark backgrounds.",
-        "velo.layers" => "Up to eight pictures, each with its mode, opacity and order.",
-        "velo.mask" => "Shows the picture where the mask is bright.",
-        "velo.merge" => "Up to four pictures as one's red, green, blue and alpha.",
-        velo_core::GRID => "Up to eight pictures in a grid of cells.",
-        velo_core::MAPPING => "Up to eight pictures, each on a surface whose corners you place where the projector meets the thing: a box's faces, panels, windows.",
-        velo_core::SWITCH => "One of up to sixteen pictures at a time, picked by a value: cut, crossfaded, dissolved or wiped. Only the one it shows renders.",
-        velo_core::OUTPUT => "Where the scene's picture leaves: the preview, a display.",
-        velo_core::AUDIO => "The music as signals: its level, bands, hits and melody.",
-        velo_core::CLOCK => "The tempo as signals: a hit on every beat, a ramp through the bar.",
-        velo_core::BEAT_KICK => "A kick on every beat, as strong as the bass, none while the bass is low.",
-        velo_core::BAND => "How loud the music is between two frequencies: the acid line, the sub, the vocals.",
-        velo_core::LFO => "A shape that repeats over a number of beats.",
-        velo_core::TIME => "A ramp or a wave over a number of seconds.",
-        velo_core::REMAP => "Brings a signal into the range you want, smoothed.",
-        velo_core::MATH => "Two signals made one: added, multiplied, the larger…",
-        velo_core::GAIN => "Makes what comes in stronger: up to 16 times, never past 1.",
-        velo_core::ENVELOPE => "A rise and a fall on each hit.",
-        velo_core::COUNTER => "Steps on each hit, up, down or at random.",
-        velo_core::SEQUENCER => "A value a step on each beat.",
-        velo_core::HOLD => "On each hit, holds what comes in, or a random value.",
-        velo_core::TOGGLE => "Flips between 0 and 1 on each hit.",
-        velo_core::COMPARE => "1 while what comes in is above (or below) a level.",
-        velo_core::TIMER => "A hit every so many seconds, again and again.",
-        velo_core::RANDOM => "A new random value every few beats or on each hit, gliding or not.",
-        velo_core::SMOOTH => "Follows what comes in slowly: a glide or a lag, up and down apart.",
-        velo_core::QUANTIZE => "Snaps what comes in to a few even steps.",
-        velo_core::SPEED => "Goes round as fast as what comes in says: motion that speeds up and slows down, never jumps.",
-        velo_core::DELAY => "What comes in, played back a few beats later.",
-        velo_core::SPRING => "Follows what comes in on a spring: it overshoots and swings back.",
-        velo_core::SLOPE => "How fast what comes in rises or falls: 1 for a sudden jump.",
-        velo_core::PROBE => "A picture read as a number: its brightness or a channel, over all of it, a part or a point.",
-        velo_core::SHARED_IN => "A shared signal on this scene's canvas, wired to what it moves: the same in every scene, changed in one place.",
-        _ => return None,
-    })
+    node_presentation(id).map(|(_, about)| about)
+}
+
+#[cfg(test)]
+fn test_engine() -> Option<velo_engine::Engine> {
+    velo_engine::Engine::start(None).inspect_err(|_| eprintln!("no GPU adapter here: skipped")).ok()
+}
+
+#[cfg(test)]
+fn until_scene<H>(h: &mut H, what: &str, scene: &str, app: fn(&H) -> &App, frame: fn(&mut H, Vec<egui::Event>)) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app(h).live.as_ref().unwrap().live_scene() != Some(scene) {
+        assert!(std::time::Instant::now() < deadline, "{what} within 10 s");
+        frame(h, Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 #[cfg(test)]
@@ -5390,6 +5409,56 @@ mod tests {
     }
 
     #[test]
+    fn a_mappings_editor_adds_moves_and_removes_its_surfaces_each_in_an_undo_step() {
+        use velo_core::Surface::{Quad, Triangle};
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.run("node.add", json!({ "kind": velo_core::MAPPING, "pos": [140.0, 100.0] }));
+        let map = h.id(3);
+        h.app.canvas.mapping_editor = Some(map.clone());
+        let settle = |h: &mut Harness| (0..3).for_each(|_| h.frame(Vec::new()));
+        settle(&mut h);
+        let there = |h: &Harness| (0..velo_core::SURFACES).filter_map(|n| velo_core::surface(h.scene(), h.scene().node(&map).unwrap(), n)).collect::<Vec<_>>();
+        let top = |h: &Harness, n: usize| h.scene().node(&map).unwrap().params.get(&format!("top_{n}")).copied();
+        assert!(there(&h).is_empty(), "nothing wired, nothing added");
+        // added in the editor: a quad, then a triangle, its top in the middle of a quad's top edge
+        for button in ["New quad", "New triangle"] {
+            h.click(h.widget(button).expect("the editor's buttons").center());
+            settle(&mut h);
+        }
+        assert_eq!(there(&h), [Quad, Triangle]);
+        assert_eq!(top(&h, 2).map(|v| [v[0], v[1]]), Some([0.375, 0.04]));
+        assert_eq!(h.app.canvas.mapping, (1, None), "the new one is picked");
+        // one step takes the triangle away whole, and brings it back
+        h.app.run("edit.undo", json!({}));
+        assert_eq!((there(&h), top(&h, 2)), (vec![Quad], None));
+        h.app.run("edit.redo", json!({}));
+        settle(&mut h);
+        // a corner dragged on the map: surface 1's top-left, the whole drag one step
+        let m = h.widget("Surfaces").expect("the editor's map");
+        let at = |q: [f32; 2]| m.min + vec2(q[0], q[1]) * m.size();
+        h.drag(at([0.02, 0.04]), at([0.1, 0.3]));
+        let v = top(&h, 1).expect("moved");
+        assert!((v[0] - 0.1).abs() < 0.02 && (v[1] - 0.3).abs() < 0.02 && v[2..] == [0.23, 0.04], "{v:?}");
+        assert_eq!(h.app.canvas.mapping, (0, Some(0)));
+        h.app.run("edit.undo", json!({}));
+        assert_eq!(top(&h, 1), None, "back where it started");
+        settle(&mut h);
+        // removed by its row's button, and back with one undo
+        h.click(h.widget("Remove surface 2").expect("its row's button").center());
+        settle(&mut h);
+        assert_eq!(there(&h), [Quad]);
+        h.app.run("edit.undo", json!({}));
+        assert_eq!(there(&h), [Quad, Triangle]);
+        // selected, its inspector has what its surfaces do on the beat as sliders, and none for
+        // the parameters its own sections and its editor set
+        h.app.canvas.selected = vec![map.clone()];
+        settle(&mut h);
+        assert!(h.widget("Open the editor").is_some() && h.widget("Chase").is_some() && h.widget("Trace beats").is_some());
+        assert!(h.widget("Shape 1").is_none() && h.widget("Picked").is_none());
+    }
+
+    #[test]
     fn a_mapping_chip_opens_its_settings_in_the_inspector_and_on_its_link() {
         for on_link in [false, true] {
             let mut h = Harness::new();
@@ -5447,6 +5516,29 @@ mod tests {
         let said = h.app.gens.failed(&ai).unwrap_or_default().to_string();
         assert!(said.contains("Nothing answers at 127.0.0.1:9"), "why it made nothing: {said:?}");
         assert!(velo_core::media_list(&h.scene().nodes[3]).is_empty(), "and nothing was added");
+    }
+
+    #[test]
+    fn a_mesh_starts_on_a_torus_and_takes_a_shape_from_its_menu() {
+        let mut h = Harness::new();
+        // added as an agent or a duplicate does it: the media it was given, none
+        h.app.run("node.add", json!({ "kind": velo_core::MESH, "pos": [-340.0, 400.0] }));
+        assert_eq!(h.scene().nodes[3].media, None, "an empty Mesh stays empty");
+        h.app.run("edit.undo", json!({}));
+        // picked from the node menu
+        h.app.add_node(velo_core::node_kind(velo_core::MESH).unwrap(), egui::pos2(-340.0, 200.0), None, None, None);
+        assert_eq!(h.scene().nodes[3].media.as_deref(), Some("shape:torus"), "something to see at once");
+        h.app.canvas.selected = vec![h.id(3)];
+        h.ctx.enable_accesskit();
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        h.click(h.widget("Shape").expect("the shapes' menu beside Replace…").center());
+        h.frame(Vec::new());
+        h.click(h.widget("Cube").expect("the cube in it").center());
+        h.frame(Vec::new());
+        assert_eq!(h.scene().nodes[3].media.as_deref(), Some("shape:cube"));
+        h.app.run("edit.undo", json!({}));
+        assert_eq!(h.scene().nodes[3].media.as_deref(), Some("shape:torus"), "one undo step");
     }
 
     /// The whole way, against a real server: `VELO_IMAGEGEN_ENDPOINT=http://127.0.0.1:1234/v1
@@ -5552,6 +5644,74 @@ mod tests {
     }
 
     #[test]
+    fn quitting_while_an_output_shows_asks_once_even_with_work_unsaved() {
+        let Some(engine) = super::test_engine() else { return };
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
+        let shared = h.app.live.as_ref().expect("live").shared.clone();
+        shared.borrow_mut().outputs.push(crate::host::Target::Window);
+        // the work saved, an output showing: the close waits, and only that is asked
+        h.app.saved = h.app.session.project.clone();
+        assert!(h.close_window().contains(&egui::ViewportCommand::CancelClose));
+        h.frame(Vec::new());
+        assert!(h.widget("Quit").is_some() && h.widget("Save").is_none());
+        // work unsaved too: one question, Save changes?, that says the outputs go dark too
+        h.app.pending = None;
+        h.app.saved = velo_core::Project::default();
+        assert!(h.close_window().contains(&egui::ViewportCommand::CancelClose));
+        h.frame(Vec::new());
+        assert!(h.widget("Save").is_some() && h.widget("Quit").is_none());
+        // the output closed and the work saved: it just goes
+        h.app.pending = None;
+        h.app.saved = h.app.session.project.clone();
+        shared.borrow_mut().outputs.clear();
+        assert!(!h.close_window().contains(&egui::ViewportCommand::CancelClose));
+    }
+
+    #[test]
+    fn a_click_chooses_a_note_and_delete_takes_it_off() {
+        let mut h = Harness::new();
+        h.app.run("note.add", json!({ "pos": [0.0, -300.0], "text": "SMOKE" }));
+        h.frame(Vec::new());
+        let on = h.cam().screen(Harness::center(), pos2(0.0, -300.0)) + vec2(12.0, 8.0);
+        h.click(on);
+        let note = h.scene().notes[0].id.clone();
+        assert_eq!(h.app.canvas.note.as_deref(), Some(note.as_str()), "chosen, for the inspector to set its words");
+        assert!(h.app.canvas.selected.is_empty());
+        // a node chosen takes its place; chosen again, Delete takes the note off, in one undo step
+        h.click(h.node_at(0).center_top() + vec2(0.0, 8.0));
+        assert!(h.app.canvas.note.is_none() && h.app.canvas.selected.len() == 1);
+        h.click(on);
+        h.app.delete_selection();
+        assert!(h.scene().notes.is_empty() && h.app.canvas.note.is_none());
+        assert_eq!(h.scene().nodes.len(), 3, "the nodes stay");
+    }
+
+    #[test]
+    fn an_output_is_kept_for_the_next_start_until_closed_by_hand() {
+        let Some(engine) = super::test_engine() else { return };
+        let mut h = Harness::new();
+        h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
+        let shared = h.app.live.as_ref().expect("live").shared.clone();
+        let projector = crate::host::Target::Display("EPSON PJ".into());
+        shared.borrow_mut().outputs.extend([crate::host::Target::Window, projector]);
+        h.app.keep_outputs();
+        assert_eq!(h.app.settings.outputs, ["", "EPSON PJ"]);
+        // the projector unplugged: its output closes, and it opens again at the next start
+        shared.borrow_mut().outputs.pop();
+        h.app.keep_outputs();
+        assert_eq!(h.app.settings.outputs, ["", "EPSON PJ"]);
+        // the window closed by hand: forgotten
+        let mut s = shared.borrow_mut();
+        s.outputs.clear();
+        s.closed.push(String::new());
+        drop(s);
+        h.app.keep_outputs();
+        assert_eq!(h.app.settings.outputs, ["EPSON PJ"]);
+    }
+
+    #[test]
     fn a_new_wire_dropped_on_empty_canvas_asks_what_to_feed() {
         let mut h = Harness::new();
         let noise = h.id(0);
@@ -5630,6 +5790,41 @@ mod tests {
         h.key(Key::D, CMD);
         assert_eq!(h.scene().nodes.len(), 6);
         assert_eq!(h.app.session.undo_label(), Some("Add Node"), "a duplicate is one step");
+    }
+
+    #[test]
+    fn copied_nodes_paste_at_the_pointer_with_the_wires_among_them_into_any_scene() {
+        let mut h = Harness::new();
+        let (noise, blur, output) = (h.id(0), h.id(1), h.id(2));
+        h.app.run("edge.connect", json!({ "from": [noise, 0], "to": [blur, 0] }));
+        h.app.run("edge.connect", json!({ "from": [blur, 0], "to": [output, 0] }));
+        h.click(h.node_at(0).center());
+        h.click_with(h.node_at(1).center(), Modifiers::SHIFT);
+        // egui sends Cmd+C and Cmd+V as the clipboard's events, not keys
+        h.frame(vec![Event::Copy]);
+        assert_eq!(h.scene().nodes.len(), 3, "a copy changes nothing");
+        h.move_to(Harness::center() + vec2(0.0, 200.0));
+        h.frame(vec![Event::Paste("Noise\nBlur".into())]);
+        assert_eq!(h.app.session.undo_label(), Some("Paste Nodes"));
+        let scene = h.scene();
+        let new: Vec<String> = scene.nodes[3..].iter().map(|n| n.id.clone()).collect();
+        let [x, y] = scene.nodes[3].pos;
+        assert!(x.abs() <= 1.0 && (y - 200.0).abs() <= 1.0, "their top-left corner at the pointer: {x} {y}");
+        assert_eq!(scene.nodes[4].pos, [x + 240.0, y], "as they stood");
+        assert_eq!(h.app.canvas.selected, new, "selected");
+        assert_eq!(h.wires().len(), 3, "the wire between them, not the one to the Output");
+        assert!(h.wires().contains(&(new[0].clone(), new[1].clone(), 0)));
+        // Cmd+X: kept, and gone in one undo step
+        h.frame(vec![Event::Cut]);
+        assert_eq!((h.scene().nodes.len(), h.wires().len()), (3, 2));
+        h.app.run("edit.undo", json!({}));
+        assert_eq!(h.scene().nodes.len(), 5);
+        // into another scene, from a menu or a key the same
+        h.app.run("scene.add", json!({}));
+        h.frame(Vec::new());
+        h.app.command("canvas.paste");
+        h.frame(Vec::new());
+        assert_eq!((h.scene().nodes.len(), h.wires().len()), (2, 1));
     }
 
     #[test]
@@ -5718,27 +5913,13 @@ mod tests {
         assert!(h.app.settings.panels.inspector && !h.app.settings.panels.scenes, "focus mode restores what was open");
     }
 
-    /// The scene the engine has on the output, once `ok` holds (real time: the engine runs on
-    /// its own thread), within 10 s of frames.
-    fn until(h: &mut Harness, what: &str, ok: impl Fn(&crate::live::Live) -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !ok(h.app.live.as_ref().unwrap()) {
-            assert!(std::time::Instant::now() < deadline, "{what} within 10 s");
-            h.frame(Vec::new());
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-
     #[test]
     fn the_ai_panel_may_change_the_live_scene_outside_agents_may_not() {
-        let Ok(engine) = velo_engine::Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        let Some(engine) = super::test_engine() else { return };
         let mut h = Harness::new();
         let first = h.scene().id.clone();
         h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
-        until(&mut h, "the first scene live", |l| l.live_scene() == Some(first.as_str()));
+        until_scene(&mut h, "the first scene live", &first, |h| &h.app, Harness::frame);
         let add = json!({ "id": "node.add", "props": { "kind": "velo.blur" } });
         let nodes = h.scene().nodes.len();
         assert!(h.app.agent_call("run_operator", &add, false).unwrap_err().contains("live"), "an outside agent is kept off it");
@@ -5749,10 +5930,7 @@ mod tests {
 
     #[test]
     fn number_keys_and_a_space_tap_launch_scenes_on_the_engine() {
-        let Ok(engine) = velo_engine::Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        let Some(engine) = super::test_engine() else { return };
         let mut h = Harness::new();
         let first = h.scene().id.clone();
         // a second scene that goes out at once, never built before its key is pressed
@@ -5763,15 +5941,15 @@ mod tests {
         h.app.run("scene.select", json!({ "scene": first }));
         h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
         // at start the selected scene goes live; the other isn't built (a launch builds it first)
-        until(&mut h, "the first scene live", |l| l.live_scene() == Some(first.as_str()));
+        until_scene(&mut h, "the first scene live", &first, |h| &h.app, Harness::frame);
         h.key(Key::Num2, NONE);
-        until(&mut h, "scene 2 launched by its key", |l| l.live_scene() == Some(second.as_str()));
+        until_scene(&mut h, "scene 2 launched by its key", &second, |h| &h.app, Harness::frame);
         // the first scene, selected and not live: its preview, and Space launches it…
         h.app.run("scene.set_launch", json!({ "scene": first, "transition": "Cut", "quantize": "Off" }));
         h.frame(Vec::new());
         assert_eq!(h.app.session.active_scene.as_deref(), Some(first.as_str()));
         h.key(Key::Space, NONE);
-        until(&mut h, "a Space tap launching the selected scene", |l| l.live_scene() == Some(first.as_str()));
+        until_scene(&mut h, "a Space tap launching the selected scene", &first, |h| &h.app, Harness::frame);
         // …but not when it's held to pan the canvas
         h.app.run("scene.select", json!({ "scene": second }));
         let at = Harness::center();
@@ -6135,10 +6313,7 @@ mod midi_tests {
 
     #[test]
     fn a_key_bound_to_a_scene_launches_it_where_the_keymap_would_launch_another() {
-        let Ok(engine) = velo_engine::Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        let Some(engine) = super::test_engine() else { return };
         let mut h = Ui::new();
         let first = h.app.session.active().unwrap().id.clone();
         h.app.run("node.add", json!({ "kind": "velo.output" }));
@@ -6149,15 +6324,7 @@ mod midi_tests {
         let second = h.app.session.active().unwrap().id.clone();
         h.app.run("scene.select", json!({ "scene": first }));
         h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
-        let until = |h: &mut Ui, what: &str, scene: &str| {
-            let deadline = Instant::now() + std::time::Duration::from_secs(10);
-            while h.app.live.as_ref().unwrap().live_scene() != Some(scene) {
-                assert!(Instant::now() < deadline, "{what} within 10 s");
-                h.frame(Vec::new());
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        until(&mut h, "the first scene live", &first);
+        super::until_scene(&mut h, "the first scene live", &first, |h| &h.app, Ui::frame);
         // the first scene's pad, lit while it plays
         h.app.run("binding.add", json!({ "control": { "Midi": { "port": null, "channel": 0, "msg": { "Note": 36 } } }, "target": { "LaunchScene": 0 }, "behavior": "Trigger" }));
         h.app.settings.midi_feedback = true;
@@ -6167,7 +6334,7 @@ mod midi_tests {
         // 1 is the keymap's "launch scene 1"; this project makes it launch scene 2
         h.app.run("binding.add", json!({ "control": { "Key": "1" }, "target": { "LaunchScene": 1 }, "behavior": "Trigger" }));
         h.key(Key::Num1);
-        until(&mut h, "scene 2 launched by the project's key", &second);
+        super::until_scene(&mut h, "scene 2 launched by the project's key", &second, |h| &h.app, Ui::frame);
         h.frame(Vec::new());
         assert_eq!(h.app.midi.sent(), [[0x90, 36, 0]], "dark once another plays");
         // the keymap's 1 would have left the first scene on; and B, bound to nothing, is still Blackout
@@ -6177,5 +6344,30 @@ mod midi_tests {
         h.app.run("binding.add", json!({ "control": { "Key": "X" }, "target": "Blackout", "behavior": "Toggle" }));
         h.key(Key::X);
         assert!(!h.app.live.as_ref().unwrap().blackout);
+    }
+
+    #[test]
+    fn a_knob_osc_and_the_tempo_menu_set_the_master_speed() {
+        use crate::osc::{Arg, Message};
+        let Some(engine) = super::test_engine() else { return };
+        let mut h = Ui::new();
+        h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
+        let speed = |h: &Ui| h.app.live.as_ref().unwrap().speed;
+        // a knob's top is the most, its middle about 1x
+        h.app.run("binding.add", json!({ "control": { "Midi": { "port": null, "channel": 0, "msg": { "Cc": 22 } } }, "target": "Speed", "behavior": { "Absolute": { "takeover": "Jump" } } }));
+        h.midi(0, MidiMsg::Cc(22), 127);
+        assert_eq!(speed(&h), velo_core::MAX_SPEED);
+        h.midi(0, MidiMsg::Cc(22), 64);
+        assert!((speed(&h) - 1.0).abs() < 0.05, "{}", speed(&h));
+        // OSC sets it as it is
+        assert!(h.app.apply_osc(&Message { address: "/velo/speed".into(), args: vec![Arg::Float(0.5)], at: Instant::now() }, 1.0));
+        assert_eq!(speed(&h), 0.5);
+        // the tempo chip's menu puts it back to 1x
+        h.frame(Vec::new());
+        let chip = h.access.as_ref().and_then(|a| a.nodes.iter().find(|(_, n)| n.label().is_some_and(|l| l.contains(" BPM")))).and_then(|(_, n)| n.bounds()).expect("the tempo chip");
+        h.click(pos2(((chip.x0 + chip.x1) / 2.0) as f32, ((chip.y0 + chip.y1) / 2.0) as f32));
+        h.frame(Vec::new());
+        h.click(h.widget("Back to 1×").center());
+        assert_eq!(speed(&h), 1.0);
     }
 }

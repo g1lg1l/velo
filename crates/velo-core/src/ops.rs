@@ -85,6 +85,17 @@ struct AddNode {
     scene: Option<String>,
 }
 
+/// Props of `node.paste`.
+#[derive(Deserialize)]
+struct Paste {
+    nodes: Vec<Node>,
+    #[serde(default)]
+    edges: Vec<Edge>,
+    pos: [f32; 2],
+    #[serde(default)]
+    scene: Option<String>,
+}
+
 /// Props of `node.set_text`.
 #[derive(Deserialize)]
 struct SetText {
@@ -169,6 +180,12 @@ struct NoteProps {
     #[serde(default)]
     size: Option<f32>,
     #[serde(default)]
+    mono: Option<bool>,
+    #[serde(default)]
+    bold: Option<bool>,
+    #[serde(default)]
+    italic: Option<bool>,
+    #[serde(default)]
     scene: Option<String>,
 }
 
@@ -184,6 +201,9 @@ struct ReplaceNode {
     /// A Shader node's WGSL (its old code, if it was one, by default).
     #[serde(default)]
     code: Option<String>,
+    /// Its name as it is, even one that only said the old kind (a built-in edited as a shader).
+    #[serde(default)]
+    keep_name: bool,
     #[serde(default)]
     scene: Option<String>,
 }
@@ -239,6 +259,19 @@ struct SetParam {
     node: String,
     param: String,
     value: ParamValue,
+    #[serde(default)]
+    scene: Option<String>,
+}
+
+/// A Mapping node's surface: the one to remove (from 1, as its input and its parameters are
+/// numbered), or the shape of the one to add.
+#[derive(Deserialize)]
+struct SurfaceRef {
+    node: String,
+    #[serde(default)]
+    surface: Option<usize>,
+    #[serde(default)]
+    triangle: bool,
     #[serde(default)]
     scene: Option<String>,
 }
@@ -520,7 +553,7 @@ pub static OPERATORS: &[Operator] = &[
     Operator {
         id: "scene.set_launch",
         label: "Set Launch",
-        description: "How a scene goes out when launched (the selected one unless scene has an id): transition Cut, Crossfade, Wipe, Zoom, Glitch or Flash, duration in beats (1 to 32, every transition but Cut takes it), quantize Off, Beat, Bar or Bars4 (the boundary it waits for).",
+        description: "How a scene goes out when launched (the selected one unless scene has an id): transition Cut, Crossfade, Wipe, Zoom, Glitch, Flash, Luma or Dissolve, duration in beats (1 to 32, every transition but Cut takes it), quantize Off, Beat, Bar or Bars4 (the boundary it waits for).",
         example: r#"{"transition": "Crossfade", "duration": 8, "quantize": "Bar"}"#,
         undo: true,
         poll: has_scenes,
@@ -625,7 +658,7 @@ pub static OPERATORS: &[Operator] = &[
             let scene = s.graph_mut(scene_id.as_deref())?;
             let base = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).or(linked).unwrap_or_else(|| info.label.to_string());
             let taken = |name: &str| scene.nodes.iter().any(|n| n.name == name);
-            let name = if taken(&base) { (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or(base) } else { base };
+            let name = free_name(&base, taken);
             // an ISF shader (GLSL) keeps ISF's extension, so editors know it
             let isf = code.as_deref().is_some_and(|c| c.contains("void main") && !c.contains("fn main_image"));
             let file = is_shader(&kind).then(|| shader_file(&s.project, &name, if isf { "fs" } else { "wgsl" }));
@@ -712,12 +745,7 @@ pub static OPERATORS: &[Operator] = &[
         exec: |s, v| {
             let TieRef { tie, scene, .. } = props(v)?;
             let scene = s.graph_mut(scene.as_deref())?;
-            let before = scene.ties.len();
-            scene.ties.retain(|t| t.id != tie);
-            if scene.ties.len() == before {
-                return Err(format!("no tie {tie}"));
-            }
-            Ok(())
+            remove(&mut scene.ties, "tie", &tie, |t| t.id == tie)
         },
     },
     Operator {
@@ -734,10 +762,7 @@ pub static OPERATORS: &[Operator] = &[
             if nodes.is_empty() {
                 return Err("nodes of this scene are required".into());
             }
-            for g in &mut scene.groups {
-                g.nodes.retain(|n| !nodes.contains(n));
-            }
-            scene.groups.retain(|g| !g.nodes.is_empty());
+            ungroup(&mut scene.groups, |n| nodes.contains(n));
             let id = new_id("g_", |id| scene.groups.iter().any(|g| g.id == id));
             let name = name.unwrap_or_else(|| format!("Group {}", scene.groups.len() + 1));
             scene.groups.push(Group { id, name, nodes });
@@ -770,39 +795,35 @@ pub static OPERATORS: &[Operator] = &[
             let GroupProps { group, scene, .. } = props(v)?;
             let group = group.ok_or("group is required")?;
             let scene = s.graph_mut(scene.as_deref())?;
-            let before = scene.groups.len();
-            scene.groups.retain(|g| g.id != group);
-            if scene.groups.len() == before {
-                return Err(format!("no group {group}"));
-            }
-            Ok(())
+            remove(&mut scene.groups, "group", &group, |g| g.id == group)
         },
     },
     Operator {
         id: "note.add",
         label: "Add Note",
-        description: "Write words on the canvas at a point (canvas units): a title over a part of the graph, a note to self. size scales them (1 is a heading, 0.6 a label, up to 8 for a title read from far out).",
+        description: "Write words on the canvas at a point (canvas units): a title over a part of the graph, a note to self. size scales them (1 is a heading, 0.6 a label, up to 8 for a title read from far out); mono, bold and italic set them in the monospace face, heavier, slanted.",
         example: r#"{"pos": [-400, -120], "text": "SMOKE", "size": 1}"#,
         undo: true,
         poll: has_scenes,
         exec: |s, v| {
-            let NoteProps { pos, text, size, scene, .. } = props(v)?;
+            let NoteProps { pos, text, size, mono, bold, italic, scene, .. } = props(v)?;
             let pos = pos.ok_or("pos is required")?;
             let scene = s.graph_mut(scene.as_deref())?;
             let id = new_id("x_", |id| scene.notes.iter().any(|n| n.id == id));
-            scene.notes.push(Note { id, pos, text: text.unwrap_or_default(), size: size.unwrap_or(1.0).clamp(0.3, 8.0) });
+            let [mono, bold, italic] = [mono, bold, italic].map(Option::unwrap_or_default);
+            scene.notes.push(Note { id, pos, text: text.unwrap_or_default(), size: size.unwrap_or(1.0).clamp(0.3, 8.0), mono, bold, italic });
             Ok(())
         },
     },
     Operator {
         id: "note.set",
         label: "Change Note",
-        description: "Change a note on the canvas: its words, where it is, how large.",
+        description: "Change a note on the canvas: its words, where it is, how large, and how they are set (mono, bold, italic).",
         example: r#"{"note": "x_ab12", "text": "SMOKE", "pos": [-400, -120]}"#,
         undo: true,
         poll: has_scenes,
         exec: |s, v| {
-            let NoteProps { note, pos, text, size, scene } = props(v)?;
+            let NoteProps { note, pos, text, size, mono, bold, italic, scene } = props(v)?;
             let note = note.ok_or("note is required")?;
             let scene = s.graph_mut(scene.as_deref())?;
             let n = scene.notes.iter_mut().find(|n| n.id == note).ok_or_else(|| format!("no note {note}"))?;
@@ -815,6 +836,7 @@ pub static OPERATORS: &[Operator] = &[
             if let Some(size) = size {
                 n.size = size.clamp(0.3, 8.0);
             }
+            (n.mono, n.bold, n.italic) = (mono.unwrap_or(n.mono), bold.unwrap_or(n.bold), italic.unwrap_or(n.italic));
             Ok(())
         },
     },
@@ -829,12 +851,7 @@ pub static OPERATORS: &[Operator] = &[
             let NoteProps { note, scene, .. } = props(v)?;
             let note = note.ok_or("note is required")?;
             let scene = s.graph_mut(scene.as_deref())?;
-            let before = scene.notes.len();
-            scene.notes.retain(|n| n.id != note);
-            if scene.notes.len() == before {
-                return Err(format!("no note {note}"));
-            }
-            Ok(())
+            remove(&mut scene.notes, "note", &note, |n| n.id == note)
         },
     },
     Operator {
@@ -909,11 +926,58 @@ pub static OPERATORS: &[Operator] = &[
                 m.targets.retain(|t| t.node != node);
             }
             // out of its group too, the group with it once it's empty
-            for g in &mut scene.groups {
-                g.nodes.retain(|n| *n != node);
-            }
-            scene.groups.retain(|g| !g.nodes.is_empty());
+            ungroup(&mut scene.groups, |n| *n == node);
             s.project.bindings.retain(|b| !matches!(&b.target, Target::Param { node: n, .. } if *n == node));
+            Ok(())
+        },
+    },
+    Operator {
+        id: "node.paste",
+        label: "Paste Nodes",
+        description: "Add copies of nodes, given whole as a scene holds them, with the wires among them, their top-left corner at pos (canvas units), in the selected scene unless scene has an id: each gets a new id, a free name and its own shader file. A wire or a mapping from a node that isn't in that scene is left out.",
+        example: r#"{"nodes": [{"id": "n_ab12", "kind": "velo.blur", "name": "Blur", "pos": [0, 0]}], "pos": [240, 0]}"#,
+        undo: true,
+        poll: has_scenes,
+        exec: |s, v| {
+            let Paste { nodes, edges, pos, scene } = props(v)?;
+            if nodes.is_empty() {
+                return Err("nodes are required".into());
+            }
+            let [left, top] = nodes.iter().fold([f32::INFINITY; 2], |[x, y], n| [x.min(n.pos[0]), y.min(n.pos[1])]);
+            // new ids and shader files, the wires and mappings among them following, as an imported scene's
+            let mut copy = adopt(&s.project, Scene { nodes, edges, ..Default::default() }, None);
+            // a Shared node only while its shared output is there (copied from another project, or deleted since)
+            let shared = &s.project.shared;
+            copy.nodes.retain(|n| n.kind != SHARED_IN || n.link.as_deref().and_then(shared_output).is_some_and(|(to, port)| shared.node(to).and_then(|x| node_kind(&x.kind)).is_some_and(|k| usize::from(port) < k.outputs.len())));
+            if copy.nodes.is_empty() {
+                return Err("the Shared nodes copied link to shared signals this project doesn't have".into());
+            }
+            let graph = s.graph_mut(scene.as_deref())?;
+            for n in &copy.nodes {
+                let info = node_kind(&n.kind).ok_or_else(|| format!("unknown node kind {}", n.kind))?;
+                if graph.id == SHARED && !shareable(&n.kind) {
+                    return Err(format!("the shared signals take signal nodes only (no Probe: there's no picture to read), not {}", info.label));
+                }
+            }
+            let first = graph.nodes.len();
+            for mut n in copy.nodes {
+                let taken = |name: &str| graph.nodes.iter().any(|n| n.name == name);
+                n.name = free_name(&n.name, taken);
+                n.pos = [n.pos[0] - left + pos[0], n.pos[1] - top + pos[1]];
+                graph.nodes.push(n);
+            }
+            // what reads a node that isn't here is left out
+            let pasted = |id: &str| graph.nodes[first..].iter().any(|n| n.id == id);
+            let edges: Vec<Edge> = copy.edges.into_iter().filter(|e| pasted(&e.from.0) && pasted(&e.to.0)).collect();
+            for e in edges {
+                if graph.wire_into(&e.to.0, e.to.1).is_none() && graph.can_connect((&e.from.0, e.from.1), (&e.to.0, e.to.1)).is_ok() {
+                    graph.edges.push(e);
+                }
+            }
+            let here: Vec<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
+            for n in &mut graph.nodes[first..] {
+                n.mappings.retain(|m| signal_output(&m.source).is_none_or(|(id, _)| here.iter().any(|h| h == id)));
+            }
             Ok(())
         },
     },
@@ -986,24 +1050,10 @@ pub static OPERATORS: &[Operator] = &[
                     _ => n.name.clone(),
                 };
                 let taken = |name: &str| graph.nodes.iter().filter(|n| !goes(&n.id)).chain(&links).any(|n| n.name == name);
-                let name = if taken(&base) { (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or(base) } else { base };
+                let name = free_name(&base, taken);
                 // where the node stood, one under another when it had several outputs in use
                 let under = used[..k].iter().filter(|(u, _)| u == id).count() as f32;
-                let link = Node {
-                    id: fresh[k].clone(),
-                    kind: SHARED_IN.into(),
-                    name,
-                    off: false,
-                    pos: [n.pos[0], n.pos[1] + under * 160.0],
-                    params: BTreeMap::new(),
-                    mappings: Vec::new(),
-                    code: None,
-                    file: None,
-                    media: None,
-                    text: None,
-                    icon: String::new(),
-                    link: Some(shared_key(id, *port)),
-                };
+                let link = Node { id: fresh[k].clone(), kind: SHARED_IN.into(), name, pos: [n.pos[0], n.pos[1] + under * 160.0], link: Some(shared_key(id, *port)), ..Default::default() };
                 links.push(link);
             }
             let reads = |source: &str| signal_output(source).and_then(|(id, port)| used.iter().position(|u| u.0 == id && u.1 == port)).map(|k| format!("{}/0", links[k].id));
@@ -1015,19 +1065,12 @@ pub static OPERATORS: &[Operator] = &[
             for n in graph.nodes.iter_mut().filter(|n| !goes(&n.id)) {
                 for m in &mut n.mappings {
                     if let Some(new) = reads(&m.source) {
-                        // its tie holds the cable where it now starts
-                        let (was, now) = (Tie::line(&n.id, &m.source), Tie::line(&n.id, &new));
-                        for cable in graph.ties.iter_mut().flat_map(|t| &mut t.cables).filter(|c| **c == was) {
-                            cable.clone_from(&now);
-                        }
+                        retie(&mut graph.ties, &n.id, &m.source, &new);
                         m.source = new;
                     }
                 }
             }
-            for g in &mut graph.groups {
-                g.nodes.retain(|n| !goes(n));
-            }
-            graph.groups.retain(|g| !g.nodes.is_empty());
+            ungroup(&mut graph.groups, |n| goes(n));
             for m in &mut graph.macros {
                 m.targets.retain(|t| !goes(&t.node));
             }
@@ -1039,9 +1082,7 @@ pub static OPERATORS: &[Operator] = &[
             shared.edges.extend(inner.into_iter().filter(|e| goes(&e.to.0)));
             for mut n in moved {
                 let taken = |name: &str| shared.nodes.iter().any(|n| n.name == name);
-                if taken(&n.name) {
-                    n.name = (2..).map(|k| format!("{} {k}", n.name)).find(|x| !taken(x)).unwrap_or(n.name);
-                }
+                n.name = free_name(&n.name, taken);
                 n.pos[1] += dy;
                 shared.nodes.push(n);
             }
@@ -1092,7 +1133,7 @@ pub static OPERATORS: &[Operator] = &[
             // as they stand in the shared signals, the linked one where the Shared node was
             for n in shared.nodes.iter().filter(|n| chain.contains(&n.id)) {
                 let taken = |name: &str| graph.nodes.iter().any(|n| n.name == name);
-                let name = if taken(&n.name) { (2..).map(|k| format!("{} {k}", n.name)).find(|x| !taken(x)).unwrap_or_else(|| n.name.clone()) } else { n.name.clone() };
+                let name = free_name(&n.name, taken);
                 graph.nodes.push(Node { id: ids[&n.id].clone(), name, pos: [n.pos[0] - end[0] + link.pos[0], n.pos[1] - end[1] + link.pos[1]], ..n.clone() });
             }
             for e in shared.edges.iter().filter(|e| chain.contains(&e.from.0) && chain.contains(&e.to.0)) {
@@ -1105,10 +1146,7 @@ pub static OPERATORS: &[Operator] = &[
             let now = format!("{}/{port}", ids[&to]);
             for n in &mut graph.nodes {
                 for m in n.mappings.iter_mut().filter(|m| signal_output(&m.source).is_some_and(|(id, _)| id == node)) {
-                    let (was, new) = (Tie::line(&n.id, &m.source), Tie::line(&n.id, &now));
-                    for cable in graph.ties.iter_mut().flat_map(|t| &mut t.cables).filter(|c| **c == was) {
-                        cable.clone_from(&new);
-                    }
+                    retie(&mut graph.ties, &n.id, &m.source, &now);
                     m.source.clone_from(&now);
                 }
             }
@@ -1152,23 +1190,9 @@ pub static OPERATORS: &[Operator] = &[
                     _ => n.name.clone(),
                 };
                 let taken = |name: &str| graph.nodes.iter().chain(&links).any(|n| n.name == name);
-                let name = if taken(&base) { (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or(base) } else { base };
+                let name = free_name(&base, taken);
                 let new = new_id("n_", |new| s.project.graphs().any(|c| c.node(new).is_some()) || links.iter().any(|l| l.id == new));
-                links.push(Node {
-                    id: new,
-                    kind: SHARED_IN.into(),
-                    name,
-                    off: false,
-                    pos: [x - 300.0, y + k as f32 * 200.0],
-                    params: BTreeMap::new(),
-                    mappings: Vec::new(),
-                    code: None,
-                    file: None,
-                    media: None,
-                    text: None,
-                    icon: String::new(),
-                    link: Some(shared_key(id, *port)),
-                });
+                links.push(Node { id: new, kind: SHARED_IN.into(), name, pos: [x - 300.0, y + k as f32 * 200.0], link: Some(shared_key(id, *port)), ..Default::default() });
             }
             let graph = s.scene_mut(Some(&scene_id))?;
             for m in graph.nodes.iter_mut().flat_map(|n| &mut n.mappings) {
@@ -1220,12 +1244,12 @@ pub static OPERATORS: &[Operator] = &[
     Operator {
         id: "node.replace",
         label: "Replace Node",
-        description: "Turn a node into another kind where it stands, e.g. a Blur into a Kaleido: params and mappings to start from (none by default), its name if it was the old kind's, and the wires that still fit; the rest of its wires, and mappings of outputs it no longer has, go.",
+        description: "Turn a node into another kind where it stands, e.g. a Blur into a Kaleido: params and mappings to start from (none by default), its name if it was the old kind's (or as it is, with keep_name), and the wires that still fit; the rest of its wires, and mappings of outputs it no longer has, go.",
         example: r#"{"node": "n_ab12", "kind": "velo.kaleido"}"#,
         undo: true,
         poll: has_scenes,
         exec: |s, v| {
-            let ReplaceNode { node, kind, params, mappings, code, scene } = props(v)?;
+            let ReplaceNode { node, kind, params, mappings, code, keep_name, scene } = props(v)?;
             let new = node_kind(&kind).ok_or_else(|| format!("unknown node kind {kind}"))?;
             if kind == SHARED_IN {
                 return Err("a Shared node is added with its link (node.add), not made from another node".into());
@@ -1241,10 +1265,10 @@ pub static OPERATORS: &[Operator] = &[
                 return Err(format!("the shared signals take signal nodes only (no Probe), not {}", new.label));
             }
             // a name that only said the old kind says the new one ("Blur 2" becomes "Kaleido")
-            let said_kind = node_kind(&old.kind).is_some_and(|k| old.name == k.label || old.name.strip_prefix(k.label).is_some_and(|rest| rest.trim().parse::<u32>().is_ok()));
+            let said_kind = !keep_name && node_kind(&old.kind).is_some_and(|k| old.name == k.label || old.name.strip_prefix(k.label).is_some_and(|rest| rest.trim().parse::<u32>().is_ok()));
             let name = if said_kind {
                 let taken = |name: &str| graph.nodes.iter().any(|n| n.id != node && n.name == name);
-                if taken(new.label) { (2..).map(|n| format!("{} {n}", new.label)).find(|n| !taken(n)).unwrap_or_else(|| new.label.into()) } else { new.label.into() }
+                free_name(new.label, taken)
             } else {
                 old.name.clone()
             };
@@ -1279,7 +1303,7 @@ pub static OPERATORS: &[Operator] = &[
     Operator {
         id: "node.set_media",
         label: "Set Image",
-        description: "Set what an Image or Video node shows: an image file (PNG, JPEG, WebP…), an animated GIF, a movie (.mov or .mp4: HAP, and on macOS H.264, HEVC or ProRes), or a folder of numbered frames played as an image sequence, by absolute path. On a Particles node, the picture each particle is, or a 3D model (.obj or .ply) they are born on with Shape Model; on a Mesh node, the 3D model (.obj or .ply with faces) it draws; on a Media List or an AI Image, its files, a path a line; on a Text or Text List node, its own font (.ttf or .otf), which its Font set to File shows; on a Live node, its source, ndi:<name>, spout:<name> (Windows) or camera:<name> (Windows and macOS), or program: what plays under the layer its scene is (scene.set_layer, on top), for an effect over everything. Empty clears it.",
+        description: "Set what an Image or Video node shows: an image file (PNG, JPEG, WebP…), an animated GIF, a movie (.mov or .mp4: HAP, and on macOS H.264, HEVC or ProRes), or a folder of numbered frames played as an image sequence, by absolute path. On a Particles node, the picture each particle is, or a 3D model (.obj or .ply) they are born on with Shape Model; on a Mesh node, the 3D model (.obj or .ply with faces) it draws; on either, shape:<name> is a shape made in Velo instead (cube, sphere, torus, cylinder, cone, icosahedron or plane: a new Mesh starts on the torus); on a Media List or an AI Image, its files, a path a line; on a Text or Text List node, its own font (.ttf or .otf), which its Font set to File shows; on a Live node, its source, ndi:<name>, spout:<name> (Windows) or camera:<name> (Windows and macOS), or program: what plays under the layer its scene is (scene.set_layer, on top), for an effect over everything. Empty clears it.",
         example: r#"{"node": "n_ab12", "media": "/Users/me/Loops/tunnel.gif"}"#,
         undo: true,
         poll: has_scenes,
@@ -1332,7 +1356,7 @@ pub static OPERATORS: &[Operator] = &[
     Operator {
         id: "node.set_text",
         label: "Set Text",
-        description: "Set the words a Text node shows; a newline starts another line. On a Text List each item starts with the record separator (U+001E) and may run over lines; words without one are an item a line. On an AI Image, the prompt its pictures are made from.",
+        description: "Set the words a Text node shows; a newline starts another line, and {time}, {bpm} and {to 23:00} show the local time, the tempo and the time left until 23:00. On a Text List each item starts with the record separator (U+001E) and may run over lines; words without one are an item a line. On an AI Image, the prompt its pictures are made from.",
         example: r#"{"node": "n_ab12", "text": "VELO"}"#,
         undo: true,
         poll: has_scenes,
@@ -1468,6 +1492,52 @@ pub static OPERATORS: &[Operator] = &[
             let before = scene.edges.len();
             scene.edges.retain(|e| e.to != to);
             if scene.edges.len() == before { Err("nothing is wired into that input".into()) } else { Ok(()) }
+        },
+    },
+    // ---- a Mapping node's surfaces (docs/graph.md, Mapping) ----
+    Operator {
+        id: "surface.add",
+        label: "Add Surface",
+        description: "Add a surface to a Mapping node: the first of its sixteen that isn't there, a quad, or a triangle with triangle: true. It shows white until a picture is wired into the input of its number. Its corners are the parameters top_n and bottom_n (a triangle's: top_n's first two numbers, then bottom_n).",
+        example: r#"{"node": "n_ab12", "triangle": false}"#,
+        undo: true,
+        poll: has_scenes,
+        exec: |s, v| {
+            let SurfaceRef { node, triangle, scene, .. } = props(v)?;
+            let scene = s.graph_mut(scene.as_deref())?;
+            let i = node_index(scene, &node)?;
+            if scene.nodes[i].kind != MAPPING {
+                return Err(format!("{node} isn't a Mapping node"));
+            }
+            let free = (0..SURFACES).find(|&n| surface(scene, &scene.nodes[i], n).is_none()).ok_or("it has its sixteen surfaces already")?;
+            // corners left from a surface that was here before (wired, moved, unwired) don't come back
+            for side in ["top", "bottom"] {
+                scene.nodes[i].params.remove(&format!("{side}_{}", free + 1));
+            }
+            scene.nodes[i].params.insert(format!("shape_{}", free + 1), [if triangle { 2.0 } else { 1.0 }, 0.0, 0.0, 0.0]);
+            Ok(())
+        },
+    },
+    Operator {
+        id: "surface.remove",
+        label: "Remove Surface",
+        description: "Take a surface (1 to 16) off a Mapping node: its corners go back to where they start, and the wire into its input goes.",
+        example: r#"{"node": "n_ab12", "surface": 2}"#,
+        undo: true,
+        poll: has_scenes,
+        exec: |s, v| {
+            let SurfaceRef { node, surface: n, scene, .. } = props(v)?;
+            let n = n.filter(|n| (1..=SURFACES).contains(n)).ok_or("surface is required, from 1 to 16")?;
+            let scene = s.graph_mut(scene.as_deref())?;
+            let i = node_index(scene, &node)?;
+            if surface(scene, &scene.nodes[i], n - 1).is_none() {
+                return Err(format!("{node} has no surface {n}"));
+            }
+            for param in ["shape", "top", "bottom"] {
+                scene.nodes[i].params.remove(&format!("{param}_{n}"));
+            }
+            scene.edges.retain(|e| e.to != (node.clone(), (n - 1) as u8));
+            Ok(())
         },
     },
     // ---- macros and variations (docs/scenes.md §2; Ravune's model) ----
@@ -1653,7 +1723,7 @@ pub static OPERATORS: &[Operator] = &[
     Operator {
         id: "binding.add",
         label: "Bind Control",
-        description: "Make a controller's knob, key or pad do something: a macro, a parameter, launching a scene, a variation, blackout, tap tempo. A key of the computer's keyboard is a control too: {\"Key\": \"4\"} (a letter, a digit, F1 to F12), with Trigger or Toggle; so is an OSC address outside /velo/: {\"Osc\": \"/1/fader1\"}. Momentary holds a macro, a parameter, blackout or freeze at its top end while a note, a CC or an OSC address is held. It replaces that control's and that target's old binding.",
+        description: "Make a controller's knob, key or pad do something: a macro, a parameter, the master speed (\"Speed\": how fast every look's time runs, 0 to 4), launching a scene, a variation, blackout, tap tempo. A key of the computer's keyboard is a control too: {\"Key\": \"4\"} (a letter, a digit, F1 to F12), with Trigger or Toggle; so is an OSC address outside /velo/: {\"Osc\": \"/1/fader1\"}. Momentary holds a macro, a parameter, the master speed, blackout or freeze at its top end while a note, a CC or an OSC address is held. It replaces that control's and that target's old binding.",
         example: r#"{"control": {"Midi": {"port": null, "channel": 0, "msg": {"Cc": 21}}}, "target": {"Macro": 0}, "behavior": {"Absolute": {"takeover": "Pickup"}}}"#,
         undo: true,
         poll: always,
@@ -1691,8 +1761,8 @@ pub static OPERATORS: &[Operator] = &[
                 }
             }
             let held = matches!(b.control, Control::Midi { msg: MidiMsg::Note(_) | MidiMsg::Cc(_), .. } | Control::Osc(_));
-            if b.behavior == Behavior::Momentary && !(held && matches!(b.target, Target::Macro(_) | Target::Param { .. } | Target::Blackout | Target::Freeze)) {
-                return Err("Momentary holds a macro, a parameter, blackout or freeze, from a note, a CC or an OSC address".into());
+            if b.behavior == Behavior::Momentary && !(held && matches!(b.target, Target::Macro(_) | Target::Param { .. } | Target::Speed | Target::Blackout | Target::Freeze)) {
+                return Err("Momentary holds a macro, a parameter, the master speed, blackout or freeze, from a note, a CC or an OSC address".into());
             }
             if matches!(b.behavior, Behavior::Relative { step, .. } if !(step > 0.0 && step <= 1.0)) {
                 return Err("an encoder's step is a share of the travel, above 0 and at most 1".into());
@@ -1796,21 +1866,7 @@ pub(crate) fn grid_out(scene: &mut Scene) {
         None => {
             let id = new_id("n_", |id| scene.node(id).is_some());
             let pos = [scene.nodes[g].pos[0] + 260.0, scene.nodes[g].pos[1]];
-            scene.nodes.push(Node {
-                id: id.clone(),
-                kind: OUTPUT.into(),
-                name: "Output".into(),
-                off: false,
-                pos,
-                params: BTreeMap::new(),
-                mappings: Vec::new(),
-                code: None,
-                file: None,
-                media: None,
-                text: None,
-                icon: String::new(),
-                link: None,
-            });
+            scene.nodes.push(Node { id: id.clone(), kind: OUTPUT.into(), name: "Output".into(), pos, ..Default::default() });
             id
         }
     };
@@ -1840,21 +1896,7 @@ pub(crate) fn signal_source(project: &mut Project, c: usize, source: &str) -> Op
     let [x, y] = nodes.iter().fold([f32::INFINITY; 2], |[x, y], n| [x.min(n.pos[0]), y.min(n.pos[1])]);
     let pos = if x.is_finite() { [x - 260.0, y] } else { [0.0, 0.0] };
     let name = node_kind(kind).map_or(kind, |k| k.label).to_string();
-    nodes.push(Node {
-        id: id.clone(),
-        kind: kind.into(),
-        name,
-        off: false,
-        pos,
-        params: if kind == AUDIO { BTreeMap::from([("hidden".into(), [AUDIO_HIDDEN, 0.0, 0.0, 0.0])]) } else { BTreeMap::new() },
-        mappings: Vec::new(),
-        code: None,
-        file: None,
-        media: None,
-        text: None,
-        icon: String::new(),
-        link: None,
-    });
+    nodes.push(Node { id: id.clone(), kind: kind.into(), name, pos, params: if kind == AUDIO { BTreeMap::from([("hidden".into(), [AUDIO_HIDDEN, 0.0, 0.0, 0.0])]) } else { BTreeMap::new() }, ..Default::default() });
     Some(format!("{id}/{port}"))
 }
 
@@ -1873,7 +1915,7 @@ fn adopt(p: &Project, mut scene: Scene, name: Option<String>) -> Scene {
     scene.id = new_id("s_", |id| p.scene(id).is_some());
     let base = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| scene.name.clone());
     let taken = |name: &str| p.scenes.iter().any(|c| c.name == name);
-    scene.name = if taken(&base) { (2..).map(|k| format!("{base} {k}")).find(|n| !taken(n)).unwrap_or(base) } else { base };
+    scene.name = free_name(&base, taken);
     // the files are picked one by one against the project with the ones picked so far in it:
     // two nodes of the same name never share one
     let mut files = p.clone();
@@ -1941,7 +1983,7 @@ fn import_shared(project: &mut Project, scenes: &mut [Scene], from: &Scene) {
     for n in picked {
         let id = new_id("n_", |id| project.graphs().any(|c| c.node(id).is_some()));
         let taken = |name: &str| project.shared.nodes.iter().any(|n| n.name == name);
-        let name = if taken(&n.name) { (2..).map(|k| format!("{} {k}", n.name)).find(|x| !taken(x)).unwrap_or_else(|| n.name.clone()) } else { n.name.clone() };
+        let name = free_name(&n.name, taken);
         ids.insert(n.id.clone(), id.clone());
         project.shared.nodes.push(Node { id, name, pos: [n.pos[0], n.pos[1] + dy], ..n.clone() });
     }
@@ -1961,6 +2003,34 @@ fn import_shared(project: &mut Project, scenes: &mut [Scene], from: &Scene) {
             n.link = Some(key);
         }
     }
+}
+
+/// Takes out of `list` what `is` the one called `id`, or says there's no such `what`.
+fn remove<T>(list: &mut Vec<T>, what: &str, id: &str, is: impl Fn(&T) -> bool) -> Result<(), String> {
+    let before = list.len();
+    list.retain(|x| !is(x));
+    if list.len() == before { Err(format!("no {what} {id}")) } else { Ok(()) }
+}
+
+/// Takes the nodes `gone` names out of their groups, a group with them once it's empty.
+fn ungroup(groups: &mut Vec<Group>, gone: impl Fn(&String) -> bool) {
+    for g in groups.iter_mut() {
+        g.nodes.retain(|n| !gone(n));
+    }
+    groups.retain(|g| !g.nodes.is_empty());
+}
+
+/// The cable from `was` into `node` held where it now starts, at `now`, by the tie it's in.
+fn retie(ties: &mut [Tie], node: &str, was: &str, now: &str) {
+    let (was, now) = (Tie::line(node, was), Tie::line(node, now));
+    for cable in ties.iter_mut().flat_map(|t| &mut t.cables).filter(|c| **c == was) {
+        cable.clone_from(&now);
+    }
+}
+
+/// `base` when nothing has it for a name (`taken`), else the first of "base 2", "base 3" and on that's free.
+fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    if taken(base) { (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or_else(|| base.into()) } else { base.into() }
 }
 
 fn new_id(prefix: &str, taken: impl Fn(&str) -> bool) -> String {

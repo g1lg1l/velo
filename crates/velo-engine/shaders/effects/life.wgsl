@@ -24,7 +24,7 @@ fn buffer_cells(uv: vec2f, px: vec2f) -> vec4f {
     let p = vec2i(uv * vec2f(size));
     var alive = life_alive(p, size);
     // a step of the game only on the frames a new one is due, `rate` of them a second
-    if floor(g.time * rate) != floor((g.time - g.delta) * rate) {
+    if floor(g.time * rate) != floor((g.time - g.step) * rate) {
         var n = 0.0;
         for (var y = -1; y <= 1; y++) {
             for (var x = -1; x <= 1; x++) {

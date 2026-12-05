@@ -2,8 +2,11 @@
 //! is turned, for a show split over several projectors or a screen hung on its side; then where
 //! the picture's four corners land on the projector, so it falls on a cloth that isn't square to
 //! it, and black polygons over it, so no light spills past the cloth. Points are parts of the
-//! output's width and height (0..1, y down), so they hold at any resolution. The output blit draws the picture through the homography the corners
-//! make and blacks out the masks (`runtime.rs`, `Warp`); untouched, it isn't drawn at all.
+//! output's width and height (0..1, y down), so they hold at any resolution. A grid of points
+//! between the corners bends the picture onto a curved screen, and its edges fade out where two
+//! projectors overlap. The output blit draws the picture as a mesh bent by the grid through the
+//! homography the corners make, fades its edges and blacks out the masks (`runtime.rs`, `Warp`);
+//! untouched, it isn't drawn at all.
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +19,20 @@ pub const SQUARE: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0
 
 /// A 3×3 matrix, rows first, applied to (x, y, 1).
 pub type Matrix = [[f32; 3]; 3];
+
+const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// The grid's 3 × 3 points untouched, rows first, on the picture before the corners move it.
+pub const FLAT: [[f32; 2]; 9] = [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [0.0, 0.5], [0.5, 0.5], [1.0, 0.5], [0.0, 1.0], [0.5, 1.0], [1.0, 1.0]];
+
+/// The grid's points that are handles: all but its corners, which are the corner pin's.
+const BENDS: [usize; 5] = [1, 3, 4, 5, 7];
+
+/// The first mask point's handle: after the corners and the grid's.
+const FIRST_MASK: usize = 4 + BENDS.len();
+
+/// The cells a side of the mesh the grid is drawn as: fine enough that its curves look smooth.
+pub const MESH: u32 = 32;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -33,6 +50,17 @@ pub struct Projection {
     pub crop: [f32; 4],
     /// Quarter turns clockwise, 0 to 3: a screen hung on its side, a projector upside down.
     pub turn: u8,
+    /// How far in from its left, right, top and bottom edge the picture fades to black, as parts
+    /// of the output's width and height before the grid and the corners move it (0 to 0.5): where
+    /// two projectors overlap, one fades out as the other fades in, so the overlap is as bright
+    /// as the rest.
+    pub blend: [f32; 4],
+    /// The projectors' gamma, which the fades are shaped for: 2.2 for most.
+    pub gamma: f32,
+    /// The 3 × 3 points the picture is bent through, rows first, on the picture before the
+    /// corners move it ([`FLAT`] untouched), so they go with the corners. Its corners stay put;
+    /// the five between them bend the picture onto a curved screen.
+    pub grid: [[f32; 2]; 9],
 }
 
 /// All of the picture.
@@ -40,14 +68,19 @@ pub const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 impl Default for Projection {
     fn default() -> Self {
-        Self { corners: SQUARE, masks: Vec::new(), soft: 0.0, crop: WHOLE, turn: 0 }
+        Self { corners: SQUARE, masks: Vec::new(), soft: 0.0, crop: WHOLE, turn: 0, blend: [0.0; 4], gamma: 2.2, grid: FLAT }
     }
 }
 
 impl Projection {
     /// Nothing to do: the output is drawn as it always was.
     pub fn is_identity(&self) -> bool {
-        self.corners == SQUARE && self.masks.iter().all(|m| m.len() < 3)
+        self.corners == SQUARE && self.grid == FLAT && self.blend.iter().all(|&b| b <= 0.0) && self.masks.iter().all(|m| m.len() < 3)
+    }
+
+    /// The homography the corners make (none for three on a line: the picture as it is).
+    fn pin(&self) -> Matrix {
+        homography(&self.corners).unwrap_or(IDENTITY)
     }
 
     /// The crop kept inside the picture, at least a hundredth of it a side.
@@ -72,18 +105,71 @@ impl Projection {
         if self.turn % 2 == 1 { [ch, cw] } else { [cw, ch] }
     }
 
-    /// Every point that can be picked and moved, in order: the four corners, then each mask's.
+    /// The picture's place on an output `output` pixels large (x, y, width, height, as parts of
+    /// it) before the corners move it: all of it, or between the bars that keep the shape of a
+    /// picture `picture` pixels large, cropped and turned.
+    fn cell(&self, output: [u32; 2], picture: [u32; 2]) -> [f32; 4] {
+        let [w, h] = output.map(|v| v.max(1) as f32);
+        crate::runtime::fit(output, self.placed(picture)).map_or(WHOLE, |c| [c[0] / w, c[1] / h, c[2] / w, c[3] / h])
+    }
+
+    /// Where a point of the output (0..1 of it) reads a picture `picture` pixels large, in 0..1
+    /// of the picture: back through the corners, the bars, the turn and the crop, as the output
+    /// blit draws it. The grid isn't undone: where it bends the picture, the point lands as if
+    /// it were flat.
+    pub fn to_picture(&self, at: [f32; 2], output: [u32; 2], picture: [u32; 2]) -> [f32; 2] {
+        // `pin` is a checked homography or the identity: it has an inverse
+        let [fx, fy] = map(&invert(&self.pin()).unwrap_or(IDENTITY), at);
+        let cell = self.cell(output, picture);
+        let (cx, cy) = ((fx - cell[0]) / cell[2], (fy - cell[1]) / cell[3]);
+        let (px, py) = match self.turn % 4 {
+            1 => (cy, 1.0 - cx),
+            2 => (1.0 - cx, 1.0 - cy),
+            3 => (1.0 - cy, cx),
+            _ => (cx, cy),
+        };
+        let [x, y, w, h] = self.crop();
+        [x + px * w, y + py * h]
+    }
+
+    /// Where a point of the picture lands on the output: [`Self::to_picture`] the other way.
+    pub fn to_output(&self, at: [f32; 2], output: [u32; 2], picture: [u32; 2]) -> [f32; 2] {
+        let [x, y, w, h] = self.crop();
+        let (px, py) = ((at[0] - x) / w, (at[1] - y) / h);
+        let (cx, cy) = match self.turn % 4 {
+            1 => (1.0 - py, px),
+            2 => (1.0 - px, 1.0 - py),
+            3 => (py, 1.0 - px),
+            _ => (px, py),
+        };
+        let cell = self.cell(output, picture);
+        map(&self.pin(), [cell[0] + cx * cell[2], cell[1] + cy * cell[3]])
+    }
+
+    /// Every point that can be picked and moved, on the output, in order: the four corners, the
+    /// grid's five between them, then each mask's.
     pub fn handles(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
-        self.corners.iter().copied().chain(self.masks.iter().flatten().copied())
+        let pin = self.pin();
+        self.corners.iter().copied().chain(BENDS.map(|k| map(&pin, self.grid[k]))).chain(self.masks.iter().flatten().copied())
     }
 
-    pub fn handle_mut(&mut self, i: usize) -> Option<&mut [f32; 2]> {
-        self.corners.iter_mut().chain(self.masks.iter_mut().flatten()).nth(i)
+    /// Handle `i` moved to where `to` takes it, on the output; a grid point is kept where that
+    /// lands on the picture before the corners move it.
+    pub fn move_handle(&mut self, i: usize, to: impl FnOnce([f32; 2]) -> [f32; 2]) {
+        if let Some(corner) = self.corners.get_mut(i) {
+            *corner = to(*corner);
+        } else if let Some(&k) = BENDS.get(i - 4) {
+            let pin = self.pin();
+            // `pin` is a checked homography or the identity: it has an inverse
+            self.grid[k] = map(&invert(&pin).unwrap_or(IDENTITY), to(map(&pin, self.grid[k])));
+        } else if let Some(point) = self.masks.iter_mut().flatten().nth(i - FIRST_MASK) {
+            *point = to(*point);
+        }
     }
 
-    /// The mask handle `i` belongs to (None for a corner).
+    /// The mask handle `i` belongs to (None for a corner or a grid point).
     pub fn mask_of(&self, i: usize) -> Option<usize> {
-        let mut first = self.corners.len();
+        let mut first = FIRST_MASK;
         for (m, mask) in self.masks.iter().enumerate() {
             if (first..first + mask.len()).contains(&i) {
                 return Some(m);
@@ -95,21 +181,22 @@ impl Projection {
 
     /// The handle of a mask's first point.
     pub fn first_of(&self, mask: usize) -> usize {
-        self.corners.len() + self.masks[..mask].iter().map(Vec::len).sum::<usize>()
+        FIRST_MASK + self.masks[..mask].iter().map(Vec::len).sum::<usize>()
     }
 
     /// What the warp shader's uniform holds, as f32s (see its `U`), for a target `size` pixels
-    /// large; with `guides`, the handles and edges drawn over it, the picked one (if any) lit.
-    pub fn uniform(&self, size: [f32; 2], decode: bool, guides: Option<Option<usize>>) -> Vec<f32> {
-        // a corner pin that makes no homography (three corners on a line): the picture as it is
-        let inv = homography(&self.corners).and_then(|h| invert(&h)).unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-        let mut u = Vec::with_capacity(4 * (5 + MAX_MASKS + MAX_POINTS.div_ceil(2) + 2));
+    /// large, dithered as `dither` says (its size and seed); with `guides`, the handles and edges
+    /// drawn over it, the picked one (if any) lit.
+    pub fn uniform(&self, size: [f32; 2], decode: bool, dither: [f32; 2], guides: Option<Option<usize>>) -> Vec<f32> {
+        let pin = self.pin();
+        let slots = (FIRST_MASK + MAX_POINTS).next_multiple_of(2);
+        let mut u = Vec::with_capacity(4 * (12 + MAX_MASKS) + 2 * slots);
         // a mat3x3's columns, each padded to four
-        u.extend((0..3).flat_map(|c| [inv[0][c], inv[1][c], inv[2][c], 0.0]));
+        u.extend((0..3).flat_map(|c| [pin[0][c], pin[1][c], pin[2][c], 0.0]));
         let mut masks = Vec::new();
-        let mut points: Vec<[f32; 2]> = self.corners.to_vec();
+        let mut points: Vec<[f32; 2]> = self.handles().take(FIRST_MASK).collect();
         for mask in self.masks.iter().take(MAX_MASKS) {
-            if points.len() + mask.len() > MAX_POINTS + 4 {
+            if points.len() + mask.len() > FIRST_MASK + MAX_POINTS {
                 break;
             }
             masks.push([points.len() as f32, mask.len() as f32, 0.0, 0.0]);
@@ -118,9 +205,12 @@ impl Projection {
         let selected = guides.flatten().map_or(-1.0, |i| i as f32);
         u.extend([f32::from(u8::from(decode)), self.soft * size[1], masks.len() as f32, selected]);
         u.extend([size[0], size[1], f32::from(u8::from(guides.is_some())), points.len() as f32]);
+        u.extend(self.blend.map(|b| b.clamp(0.0, 0.5)));
+        u.extend([1.0 / self.gamma.max(0.1), MESH as f32, dither[0], dither[1]]);
+        u.extend(self.grid.iter().flatten().chain(&[0.0; 2]));
         masks.resize(MAX_MASKS, [0.0; 4]);
         u.extend(masks.into_iter().flatten());
-        points.resize(MAX_POINTS + 4, [0.0; 2]);
+        points.resize(slots, [0.0; 2]);
         u.extend(points.into_iter().flatten());
         u
     }
@@ -205,6 +295,29 @@ mod tests {
     }
 
     #[test]
+    fn a_point_of_the_output_is_found_on_the_picture_and_back() {
+        let (hd, tall) = ([1920, 1080], [1080, 1920]);
+        // untouched, on an output of the picture's shape: the same point
+        assert!(near(Projection::default().to_picture([0.25, 0.75], hd, hd), [0.25, 0.75]));
+        // a wide picture on a square output: bars above and under it
+        assert!(near(Projection::default().to_picture([0.5, 0.25], [1000, 1000], [2000, 1000]), [0.5, 0.0]));
+        // a screen hung on its side, turned once: its top left shows the picture's bottom left
+        let turned = Projection { turn: 1, ..Default::default() };
+        assert!(near(turned.to_picture([0.0, 0.0], tall, hd), [0.0, 1.0]));
+        assert!(near(turned.to_picture([1.0, 0.0], tall, hd), [0.0, 0.0]));
+        // the right half on a second projector: its middle is three quarters across the picture
+        let right = Projection { crop: [0.5, 0.0, 0.5, 1.0], ..Default::default() };
+        assert!(near(right.to_picture([0.5, 0.5], hd, hd), [0.75, 0.5]));
+        // cropped, turned and pinned at once, there and back
+        let all = Projection { crop: [0.1, 0.2, 0.6, 0.5], turn: 3, corners: [[0.1, 0.05], [0.93, 0.12], [0.85, 0.9], [0.02, 0.97]], ..Default::default() };
+        for at in [[0.2, 0.3], [0.65, 0.7], [0.1, 0.2]] {
+            let there = all.to_output(at, hd, hd);
+            let back = all.to_picture(there, hd, hd);
+            assert!((back[0] - at[0]).abs() < 1e-4 && (back[1] - at[1]).abs() < 1e-4, "{at:?} came back as {back:?}");
+        }
+    }
+
+    #[test]
     fn untouched_it_is_the_identity_and_costs_nothing() {
         let p = Projection::default();
         assert!(p.is_identity());
@@ -216,6 +329,23 @@ mod tests {
         let pinned = Projection { corners: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.1, 1.0]], ..Default::default() };
         assert!(!pinned.is_identity());
         assert_eq!((p.place(), p.placed([1920, 1080])), ([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], [1920, 1080]), "all of it, square");
+        // a fade at an edge or a bent grid is drawn; the gamma alone changes nothing
+        assert!(!Projection { blend: [0.0, 0.1, 0.0, 0.0], ..Default::default() }.is_identity());
+        let mut bent = Projection::default();
+        bent.grid[4] = [0.5, 0.45];
+        assert!(!bent.is_identity());
+        assert!(Projection { gamma: 1.8, ..Default::default() }.is_identity());
+        // preferences from before edge blending and the grid: none, flat, made for a gamma of 2.2
+        let old: Projection = serde_json::from_str(r#"{"corners": [[0, 0], [1, 0], [1, 1], [0, 1]], "masks": [], "soft": 0, "crop": [0, 0, 1, 1], "turn": 0}"#).expect("reads");
+        assert_eq!(old, p);
+        // the shader is told: the identity, nothing faded, 1 / 2.2, the mesh, the grid flat, and
+        // the corners then the grid's five as handles
+        let u = p.uniform([1920.0, 1080.0], false, [0.0; 2], None);
+        assert_eq!(u[..12], [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(u[20..28], [0.0, 0.0, 0.0, 0.0, 1.0 / 2.2, MESH as f32, 0.0, 0.0]);
+        assert_eq!(u[28..46], *FLAT.as_flattened());
+        let handles = 4 * (12 + MAX_MASKS);
+        assert_eq!(u[handles..handles + 18], *[SQUARE.as_slice(), &BENDS.map(|k| FLAT[k])].concat().as_flattened());
     }
 
     #[test]
@@ -248,14 +378,27 @@ mod tests {
     }
 
     #[test]
-    fn handles_run_over_the_corners_then_each_mask() {
+    fn handles_run_over_the_corners_the_grid_then_each_mask() {
         let mut p = Projection { masks: vec![vec![[0.1, 0.1]; 3], vec![[0.5, 0.5]; 4]], ..Default::default() };
-        assert_eq!(p.handles().count(), 11);
-        assert_eq!((p.mask_of(3), p.mask_of(4), p.mask_of(7)), (None, Some(0), Some(1)));
-        assert_eq!(p.first_of(1), 7);
-        *p.handle_mut(8).expect("a point") = [0.9, 0.9];
+        assert_eq!(p.handles().count(), 16);
+        assert_eq!((p.mask_of(3), p.mask_of(8), p.mask_of(9), p.mask_of(12)), (None, None, Some(0), Some(1)));
+        assert_eq!(p.first_of(1), 12);
+        p.move_handle(13, |_| [0.9, 0.9]);
         assert_eq!(p.masks[1][1], [0.9, 0.9]);
-        // the shader's uniform: 3 columns, 2 vec4s, the masks, the points (two to a vec4)
-        assert_eq!(p.uniform([1920.0, 1080.0], false, None).len(), 4 * (3 + 2 + MAX_MASKS) + 2 * (MAX_POINTS + 4));
+        // the shader's uniform: 3 columns, 4 vec4s, the grid, the masks, the points (two to a vec4)
+        assert_eq!(p.uniform([1920.0, 1080.0], false, [0.0; 2], None).len(), 4 * (3 + 4 + 5 + MAX_MASKS) + 2 * 70);
+    }
+
+    #[test]
+    fn a_grid_point_is_dragged_on_the_output_and_goes_with_the_corners() {
+        let mut p = Projection { corners: [[0.1, 0.0], [0.9, 0.1], [1.0, 1.0], [0.0, 0.9]], ..Default::default() };
+        // the middle, handle 8, dragged to a point on the output: it lands there
+        p.move_handle(8, |_| [0.55, 0.6]);
+        assert!(near(p.handles().nth(8).expect("the middle"), [0.55, 0.6]));
+        // a corner moved: the grid point keeps its place on the picture, so it moves too
+        let kept = p.grid[4];
+        p.move_handle(2, |c| [c[0] - 0.1, c[1]]);
+        assert_eq!(p.grid[4], kept);
+        assert!(!near(p.handles().nth(8).expect("the middle"), [0.55, 0.6]));
     }
 }

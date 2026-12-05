@@ -6,7 +6,7 @@
     { "id": "speed", "type": "float", "default": 0.5, "min": 0.0, "max": 4.0 },
     { "id": "rings", "type": "float", "default": 8.0, "min": 1.0, "max": 32.0 },
     { "id": "twist", "type": "float", "default": 1.0, "min": -4.0, "max": 4.0 },
-    { "id": "tint", "type": "color", "default": [0.55, 0.35, 1.0, 1.0] },
+    { "id": "tint", "type": "color", "default": [1.0, 0.5, 0.12, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/

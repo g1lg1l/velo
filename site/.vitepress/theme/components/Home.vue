@@ -45,16 +45,16 @@ const presets = [
   'Fire',
   'Lasers',
   'Fractal',
-  'Code Rain',
+  'Caustics',
   'Aurora',
   'Galaxy',
-  'Synthwave',
+  'Nebula',
   'Hyperspace',
   'Ferrofluid',
   'Metaballs',
   'Voronoi',
   'Truchet',
-  'Starfield',
+  'Deep Zoom',
   'Iridescence',
   'Light Rays',
   'Glitch',
@@ -77,7 +77,7 @@ const cards = [
     title: 'Makes pictures',
     glow: '255, 205, 160',
     icon: 'M12 3l2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z',
-    text: 'Generators, effects and composites, 76 shader presets and 41 effect presets. Particles on the GPU, stills, GIFs and movies in HAP, H.264 and HEVC.',
+    text: 'Generators, effects and composites, 73 shader presets and 68 effect presets. Particles on the GPU, stills, GIFs and movies in HAP, H.264 and HEVC.',
   },
   {
     title: 'Patches by hand',
@@ -89,7 +89,7 @@ const cards = [
     title: 'Plays live',
     glow: '244, 120, 96',
     icon: 'M7 4v16l13-8z',
-    text: 'Scenes launched on the beat, the bar or four bars, through Cut, Crossfade, Wipe, Zoom, Glitch or Flash. Eight macros a scene and variations that morph.',
+    text: 'Scenes launched on the beat, the bar or four bars, through Cut, Crossfade, Wipe, Zoom, Glitch, Flash, Luma or Dissolve. Eight macros a scene and variations that morph.',
   },
   {
     title: 'Goes out',
@@ -106,8 +106,8 @@ const cards = [
 ]
 
 const stats = [
-  { to: 40, suffix: '', label: 'shader presets' },
-  { to: 41, suffix: '', label: 'effect presets' },
+  { to: 73, suffix: '', label: 'shader presets' },
+  { to: 68, suffix: '', label: 'effect presets' },
   { to: 8, suffix: '', label: 'macros a scene' },
   { to: 6, suffix: '', label: 'transitions' },
   { to: 65, suffix: 'k', label: 'particles on the GPU' },

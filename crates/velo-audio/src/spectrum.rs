@@ -87,7 +87,7 @@ impl Spectrum {
             self.re[self.rev[i]] = self.ring[(self.at + i) % n] * self.window[i];
             self.im[self.rev[i]] = 0.0;
         }
-        self.fft();
+        fft(&mut self.re, &mut self.im, &self.cos, &self.sin);
         for (k, p) in self.power.iter_mut().enumerate() {
             *p = (self.re[k] * self.re[k] + self.im[k] * self.im[k]) / n as f32;
         }
@@ -97,25 +97,27 @@ impl Spectrum {
     pub fn power(&self) -> &[f32] {
         &self.power
     }
+}
 
-    /// In place, the input in bit-reversed order (radix 2).
-    fn fft(&mut self) {
-        let n = self.ring.len();
-        let mut len = 2;
-        while len <= n {
-            let step = n / len;
-            for start in (0..n).step_by(len) {
-                for k in 0..len / 2 {
-                    let (c, s) = (self.cos[k * step], -self.sin[k * step]);
-                    let (a, b) = (start + k, start + k + len / 2);
-                    let (tr, ti) = (self.re[b] * c - self.im[b] * s, self.re[b] * s + self.im[b] * c);
-                    (self.re[b], self.im[b]) = (self.re[a] - tr, self.im[a] - ti);
-                    self.re[a] += tr;
-                    self.im[a] += ti;
-                }
+/// A transform in place (radix 2) of as many points as `re` holds, the input in bit-reversed order, by the cosines and sines of half a turn's steps.
+// inlined: on the audio thread, each caller keeps its fixed length and the loops their unrolling
+#[inline(always)]
+pub(crate) fn fft(re: &mut [f32], im: &mut [f32], cos: &[f32], sin: &[f32]) {
+    let n = re.len();
+    let mut len = 2;
+    while len <= n {
+        let step = n / len;
+        for start in (0..n).step_by(len) {
+            for k in 0..len / 2 {
+                let (c, s) = (cos[k * step], -sin[k * step]);
+                let (a, b) = (start + k, start + k + len / 2);
+                let (tr, ti) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
+                (re[b], im[b]) = (re[a] - tr, im[a] - ti);
+                re[a] += tr;
+                im[a] += ti;
             }
-            len <<= 1;
         }
+        len <<= 1;
     }
 }
 

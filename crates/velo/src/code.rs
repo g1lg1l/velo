@@ -15,11 +15,13 @@ use velo_core::{SHADER_FX, is_shader};
 use crate::theme::Theme;
 use crate::{App, i18n, icons, kit};
 
-/// The preset shaders by their names (from their headers): the pictures a Shader starts from,
-/// then the effects a Shader FX does (they read its input).
-static PRESETS: LazyLock<Vec<(String, &'static str, bool)>> = LazyLock::new(|| {
-    let named = |list: &'static [(&'static str, &'static str)], effect: bool| list.iter().map(move |(slug, code)| (velo_engine::ShaderNode::parse(code).map_or_else(|_| slug.to_string(), |n| n.name), *code, effect));
-    named(&velo_engine::PRESETS, false).chain(named(&velo_engine::EFFECT_PRESETS, true)).collect()
+/// The preset shaders by their names (from their headers), each with the menu's group it is
+/// in: the pictures a Shader starts from, then the effects a Shader FX does (they read its input).
+static PRESETS: LazyLock<Vec<(String, &'static str, bool, &'static str)>> = LazyLock::new(|| {
+    let named = |list: &'static [(&'static str, &'static str)], groups: &'static [(&'static str, usize)], effect: bool| {
+        list.iter().enumerate().map(move |(i, (slug, code))| (velo_engine::ShaderNode::parse(code).map_or_else(|_| slug.to_string(), |n| n.name), *code, effect, velo_engine::presets::group(groups, i)))
+    };
+    named(&velo_engine::PRESETS, &velo_engine::presets::GROUPS, false).chain(named(&velo_engine::EFFECT_PRESETS, &velo_engine::effects::EFFECT_GROUPS, true)).collect()
 });
 
 impl App {
@@ -29,7 +31,7 @@ impl App {
         let Some(n) = self.session.project.scenes.iter().find_map(|s| s.node(node)) else { return };
         let code = n.code.as_deref().unwrap_or_default();
         let effects = n.kind == SHADER_FX;
-        let now = PRESETS.iter().find(|(_, c, e)| *c == code && *e == effects).map(|(name, ..)| name.as_str());
+        let now = PRESETS.iter().find(|(_, c, e, _)| *c == code && *e == effects).map(|(name, ..)| name.as_str());
         // a name that only said the kind or the last preset follows the preset picked
         let plain = n.name == "Shader" || n.name.starts_with("Shader ") || now.is_some_and(|p| n.name == p);
         let mut picked = None;
@@ -37,9 +39,9 @@ impl App {
             let r = kit::select(ui, t, None, now.unwrap_or(tr!("Custom")));
             r.clone().on_hover_text(tr!("Pick one to start from, or edit the code: it becomes your own."));
             kit::menu(t, &r).show(|ui| {
-                let presets: Vec<&(String, &str, bool)> = PRESETS.iter().filter(|p| p.2 == effects).collect();
-                // Custom first: the template, a start for code of your own
-                let items: Vec<(&str, &str)> = std::iter::once(("", tr!("Custom"))).chain(presets.iter().map(|p| ("", p.0.as_str()))).collect();
+                let presets: Vec<&(String, &str, bool, &str)> = PRESETS.iter().filter(|p| p.2 == effects).collect();
+                // Custom first: the template, a start for code of your own; then each group under its title
+                let items: Vec<(&str, &str)> = std::iter::once(("", tr!("Custom"))).chain(presets.iter().map(|p| (i18n::t(p.3), p.0.as_str()))).collect();
                 let current = presets.iter().position(|p| now == Some(p.0.as_str())).map_or(0, |i| i + 1);
                 match kit::choose(ui, t, &items, Some(current)) {
                     Some(0) => picked = Some((i18n::t(if effects { "Shader FX" } else { "Shader" }).to_string(), if effects { velo_engine::EFFECT_TEMPLATE } else { velo_engine::TEMPLATE })),

@@ -1,9 +1,10 @@
 //! Signal nodes (docs/graph.md §3): numbers, not images, computed on the render thread each
 //! frame and handed to mappings as sources, like Kick or Bass. An Audio In puts what the input
 //! hears on the canvas, a Beat the clock; a Beat Kick hits on the beat as hard as the bass, not
-//! at all while the bass is low; a Band is how loud the music is between two frequencies; an LFO is a shape over a number of beats; a Remap
+//! at all while the bass is low; a Band is how loud the music is between two frequencies; a Section where the music is in the
+//! track ([`crate::section`]); an LFO is a shape over a number of beats; a Remap
 //! brings a signal into the range wanted; a Math puts two together; a Gain makes one stronger; an Envelope plays a shape
-//! on each hit; a Counter steps on each hit; a Random picks a value on the beat; a Smooth
+//! on each hit, or holds it while its input is high; a Counter steps on each hit; a Random picks a value on the beat; a Smooth
 //! follows its input slowly; a Quantize snaps it to steps; a Speed goes round a cycle as fast
 //! as its input says; a Delay plays its input back some beats later; a Probe reads a picture
 //! (its color comes back from the GPU, [`crate::gpu::Probe`]). Each output has a slot after the
@@ -15,9 +16,11 @@ use std::collections::VecDeque;
 use std::f64::consts::TAU;
 
 use velo_core::{
-    AUDIO, BAND, BEAT_KICK, CLOCK, COMPARE, COUNTER, Category, DELAY, ENVELOPE, GAIN, HOLD, LFO, MATH, PROBE, QUANTIZE, RANDOM, REMAP, SEQUENCER, SHARED_IN, SLOPE, SMOOTH, SOURCES, SPEED, SPRING, Scene, TIME, TIMER, TOGGLE, node_kind,
+    AUDIO, BAND, BEAT_KICK, CLOCK, COMPARE, COUNTER, Category, DELAY, ENVELOPE, GAIN, HOLD, LFO, MATH, PROBE, QUANTIZE, RANDOM, REMAP, SECTION, SEQUENCER, SHARED_IN, SLOPE, SMOOTH, SOURCES, SPEED, SPRING, Scene, TIME, TIMER, TOGGLE,
+    node_kind,
 };
 
+use crate::section::{BANDS, Section, Sections};
 use crate::shader::{Param, ParamType};
 
 /// Signal outputs a graph can have (their values sit after the audio and clock sources).
@@ -76,7 +79,16 @@ pub fn params(kind: &str) -> Option<Vec<Param>> {
         // twice as strong to start with; a Math's value stops at 1, so it can't amplify
         GAIN => vec![p("gain", float, 2.0, 0.0, GAIN_MAX)],
         TIME => vec![p("seconds", float, 10.0, 0.5, 600.0), named("shape", &TIME_SHAPES)],
-        ENVELOPE => vec![p("threshold", float, 0.5, 0.0, 1.0), p("attack_ms", float, 5.0, 1.0, 2000.0), p("release_ms", float, 300.0, 1.0, 4000.0), named("curve", &CURVES)],
+        // a sustain of 1 makes the decay nothing: an envelope saved before them plays as it did
+        ENVELOPE => vec![
+            named("mode", &ENVELOPE_MODES),
+            p("threshold", float, 0.5, 0.0, 1.0),
+            p("attack_ms", float, 5.0, 1.0, 2000.0),
+            p("decay_ms", float, 200.0, 1.0, 4000.0),
+            p("sustain", float, 1.0, 0.0, 1.0),
+            p("release_ms", float, 300.0, 1.0, 4000.0),
+            named("curve", &CURVES),
+        ],
         COUNTER => vec![p("steps", ParamType::Int, 4.0, 2.0, 16.0), named("mode", &COUNT_MODES), p("threshold", float, 0.5, 0.0, 1.0)],
         // a hit on the first step of every two beats to start from
         SEQUENCER => [p("steps", ParamType::Int, 8.0, 2.0, 16.0), Param { default: [2.0, 0.0, 0.0, 0.0], ..named("rate", &SEQ_RATES) }]
@@ -105,6 +117,9 @@ pub fn params(kind: &str) -> Option<Vec<Param>> {
 /// Where an Audio In's hits come from, in its `mode` parameter's order: its band detectors, or
 /// the drum model.
 pub const DETECT_MODES: [&str; 2] = ["Simple", "Model"];
+/// How an Envelope plays, in its `mode` parameter's order: once through on each hit, or held at
+/// its sustain while its input stays over the threshold.
+pub const ENVELOPE_MODES: [&str; 2] = ["Trigger", "Gate"];
 /// A Remap's and an Envelope's curves, in their `curve` parameter's order.
 pub const CURVES: [&str; 4] = ["Linear", "Ease in", "Ease out", "Smooth"];
 /// A Math node's operations, in its `op` parameter's order.
@@ -296,31 +311,47 @@ impl Math {
     }
 }
 
-/// On each hit (the input going over `threshold`), a rise to 1 over `attack` seconds and a fall
-/// back over `release`, through a curve; a hit while it plays starts it again from where it is.
+/// On each hit (the input going over `threshold`), a rise to 1 over `attack` seconds, a fall to
+/// `sustain` over `decay` and back to 0 over `release` (each the whole range's time), through a
+/// curve; a hit while it plays starts it again from where it is. With `gate` it stays at the
+/// sustain while the input stays at or over the threshold, and falls when it drops under.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Envelope {
     pub threshold: f32,
     pub attack: f32,
+    pub decay: f32,
+    pub sustain: f32,
     pub release: f32,
     pub curve: u8,
+    pub gate: bool,
 }
 
 impl Envelope {
-    /// One frame; `state` is (level, last input, rising: 1 or 0).
+    /// One frame; `state` is (level, last input, stage: 1 attack, 2 decay and sustain, 0 release).
     pub fn step(&self, x: f32, dt: f32, state: &mut [f32; 4]) -> f32 {
-        let [level, last, rising, _] = state;
+        let [level, last, stage, _] = state;
         if hit(x, last, self.threshold) {
-            *rising = 1.0;
+            *stage = 1.0;
+        } else if self.gate && x < self.threshold {
+            // let go: the release, from wherever it is
+            *stage = 0.0;
         }
-        if *rising > 0.0 {
+        if *stage == 1.0 {
             *level += dt / self.attack.max(1e-3);
             if *level >= 1.0 {
-                (*level, *rising) = (1.0, 0.0);
+                (*level, *stage) = (1.0, 2.0);
             }
-        } else {
-            *level = (*level - dt / self.release.max(1e-3)).max(0.0);
+            return curve(self.curve, *level);
         }
+        if *stage == 2.0 {
+            if self.gate || *level > self.sustain {
+                *level = (*level - dt * (1.0 - self.sustain) / self.decay.max(1e-3)).max(self.sustain);
+                return curve(self.curve, *level);
+            }
+            // a hit's, at its sustain: on into the release
+            *stage = 0.0;
+        }
+        *level = (*level - dt / self.release.max(1e-3)).max(0.0);
         curve(self.curve, *level)
     }
 }
@@ -564,6 +595,8 @@ pub enum Kind {
     BeatKick(Envelope, f32),
     /// Its frequencies (Hz, low then high), and how what it hears there is brought to 0..1.
     Band([f32; 2], Remap),
+    /// Drop, build, breakdown, chill: what its [`Sections`] says of the bands.
+    Section,
     Remap(Remap),
     Math(Math),
     /// How many times its input.
@@ -604,8 +637,9 @@ impl Kind {
         Some(match node.kind.as_str() {
             AUDIO => Kind::Audio,
             CLOCK => Kind::Clock,
+            SECTION => Kind::Section,
             // a sharp rise and a fall that drops fast, then tails off
-            BEAT_KICK => Kind::BeatKick(Envelope { threshold: 0.5, attack: 0.005, release: v("release_ms", 250.0).clamp(20.0, 2000.0) / 1000.0, curve: 1 }, v("threshold", 0.3)),
+            BEAT_KICK => Kind::BeatKick(Envelope { threshold: 0.5, attack: 0.005, decay: 0.0, sustain: 1.0, release: v("release_ms", 250.0).clamp(20.0, 2000.0) / 1000.0, curve: 1, gate: false }, v("threshold", 0.3)),
             // the spectrum's level there through a Remap: its own range (or as it is), up at once
             BAND => Kind::Band(
                 [v("low_hz", 300.0), v("high_hz", 1500.0)],
@@ -616,7 +650,15 @@ impl Kind {
             REMAP => Kind::Remap(Remap::from_params(get)),
             MATH => Kind::Math(Math { op: index("operation", MATH_OPS.len() - 1), value: v("value", 0.5) }),
             GAIN => Kind::Gain(v("gain", 2.0).clamp(0.0, GAIN_MAX)),
-            ENVELOPE => Kind::Envelope(Envelope { threshold: v("threshold", 0.5), attack: v("attack_ms", 5.0) / 1000.0, release: v("release_ms", 300.0) / 1000.0, curve: index("curve", CURVES.len() - 1) }),
+            ENVELOPE => Kind::Envelope(Envelope {
+                threshold: v("threshold", 0.5),
+                attack: v("attack_ms", 5.0) / 1000.0,
+                decay: v("decay_ms", 200.0) / 1000.0,
+                sustain: v("sustain", 1.0).clamp(0.0, 1.0),
+                release: v("release_ms", 300.0) / 1000.0,
+                curve: index("curve", CURVES.len() - 1),
+                gate: index("mode", ENVELOPE_MODES.len() - 1) == 1,
+            }),
             COUNTER => Kind::Counter(Counter { steps: v("steps", 4.0).round().clamp(2.0, 16.0) as u8, mode: index("mode", COUNT_MODES.len() - 1), threshold: v("threshold", 0.5) }),
             SEQUENCER => Kind::Sequencer(Sequencer {
                 steps: v("steps", 8.0).round().clamp(2.0, 16.0) as u8,
@@ -646,6 +688,7 @@ impl Kind {
     pub fn outputs(&self) -> usize {
         match self {
             Kind::Audio => 8,
+            Kind::Section => 4,
             Kind::Clock => 2,
             _ => 1,
         }
@@ -653,7 +696,8 @@ impl Kind {
 }
 
 /// A signal node as the render thread runs it: what it is, where its inputs come from (slots),
-/// where its outputs go, what it keeps between frames (a Delay its input's past too).
+/// where its outputs go, what it keeps between frames (a Delay its input's past too, a Section
+/// what it has heard).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Signal {
     pub kind: Kind,
@@ -661,6 +705,7 @@ pub struct Signal {
     pub slot: usize,
     state: [f32; 4],
     history: VecDeque<(f64, f32)>,
+    section: Option<Box<Sections>>,
 }
 
 impl Signal {
@@ -694,6 +739,7 @@ pub fn carry(new: &mut [Signal], new_keys: &[String], old: &mut [Signal], old_ke
         {
             new[i].state = old[j].state;
             new[i].history = std::mem::take(&mut old[j].history);
+            std::mem::swap(&mut new[i].section, &mut old[j].section);
         }
     }
 }
@@ -730,17 +776,25 @@ fn plan_from(scene: &Scene, base: usize, shared: &[String]) -> (Vec<Signal>, Vec
             Kind::Slope(_) => [f32::NAN, 0.0, 0.0, 0.0],
             _ => [0.0, 1.0, 0.0, 1.0],
         };
-        signals.push(Signal { kind, inputs, slot, state, history: VecDeque::new() });
+        let section = (kind == Kind::Section).then(Box::default);
+        signals.push(Signal { kind, inputs, slot, state, history: VecDeque::new(), section });
     }
     (signals, keys)
 }
 
-/// What each Band hears this frame, from the spectrum the audio thread last published: kept
-/// where its Remap leaves room (`state[3]`), for [`run`] to read.
+/// What each Band and Section hears this frame, from the spectrum the audio thread last
+/// published: a Band's where its Remap leaves room (`state[3]`), a Section's bands in `state[..3]`,
+/// for [`run`] to read.
 pub fn hear(signals: &mut [Signal], wave: &crate::SharedWave) {
     for s in signals {
-        if let Kind::Band([low, high], _) = s.kind {
-            s.state[3] = wave.band(low, high);
+        match s.kind {
+            Kind::Band([low, high], _) => s.state[3] = wave.band(low, high),
+            Kind::Section => {
+                for (v, (low, high)) in s.state.iter_mut().zip(BANDS) {
+                    *v = wave.band(low, high);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -769,6 +823,13 @@ pub fn run(signals: &mut [Signal], sources: &mut [f32], beats: f64, dt: f32) {
                 sources[s.slot] = if strength < threshold { 0.0 } else { kick * strength };
             }
             Kind::Band(_, remap) => sources[s.slot] = remap.step(s.state[3], dt, &mut s.state),
+            Kind::Section => {
+                let [bass, mid, high, _] = s.state;
+                let section = s.section.as_mut().map_or(Section::None, |sections| sections.step([bass, mid, high], beats, dt));
+                for (k, out) in [Section::Drop, Section::Build, Section::Breakdown, Section::Chill].into_iter().enumerate() {
+                    sources[s.slot + k] = f32::from(u8::from(section == out));
+                }
+            }
             Kind::Lfo(lfo) => sources[s.slot] = lfo.at(beats),
             // where it is in its cycle, kept between frames
             Kind::Time(seconds, shape) => {
@@ -832,7 +893,7 @@ mod tests {
 
     /// A signal node fed from sources 0 and 1 (or not), its output in source 2, as plan starts it.
     fn node(kind: Kind, wired: [bool; 2]) -> Signal {
-        Signal { kind, inputs: [wired[0].then_some(0), wired[1].then_some(1)], slot: 2, state: [0.0, 1.0, 0.0, 1.0], history: VecDeque::new() }
+        Signal { kind, inputs: [wired[0].then_some(0), wired[1].then_some(1)], slot: 2, state: [0.0, 1.0, 0.0, 1.0], history: VecDeque::new(), section: None }
     }
 
     /// Its output for each pair of inputs, a frame each, at `beats`.
@@ -857,21 +918,7 @@ mod tests {
         s.kind = Kind::Sequencer(Sequencer { steps: 4, beats: 0.25, values });
         assert_eq!(outputs(&mut s, &[at(0.3), at(1.1)]), [0.5, 1.0], "a step a quarter beat");
         // the node's defaults: a hit on every fourth of eight steps, a beat each
-        let defaults = velo_core::Node {
-            id: "n".into(),
-            kind: SEQUENCER.into(),
-            name: String::new(),
-            off: false,
-            pos: [0.0; 2],
-            params: Default::default(),
-            mappings: Vec::new(),
-            code: None,
-            file: None,
-            media: None,
-            text: None,
-            icon: String::new(),
-            link: None,
-        };
+        let defaults = velo_core::Node { id: "n".into(), kind: SEQUENCER.into(), ..Default::default() };
         let Some(Kind::Sequencer(seq)) = Kind::of(&defaults) else { panic!("a sequencer") };
         assert_eq!((0..8).map(|b| seq.at(f64::from(b))).collect::<Vec<_>>(), [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
     }
@@ -1111,7 +1158,7 @@ mod tests {
 
     #[test]
     fn an_envelope_plays_on_each_hit() {
-        let env = Envelope { threshold: 0.5, attack: 0.1, release: 0.2, curve: 0 };
+        let env = Envelope { threshold: 0.5, attack: 0.1, decay: 0.1, sustain: 1.0, release: 0.2, curve: 0, gate: false };
         let mut state = [0.0, 1.0, 0.0, 1.0];
         let dt = 0.05;
         assert_eq!(env.step(0.9, dt, &mut state), 0.0, "high from the start: no hit");
@@ -1123,6 +1170,65 @@ mod tests {
             env.step(0.0, dt, &mut state);
         }
         assert_eq!(env.step(0.0, dt, &mut state), 0.0, "back down");
+    }
+
+    #[test]
+    fn an_envelope_decays_to_its_sustain_and_a_gate_holds_it() {
+        // attack 0.1 s, decay to 0.5 over 0.2 s (a quarter a frame), release 0.4 s (an eighth a frame)
+        let adsr = |gate| Envelope { threshold: 0.5, attack: 0.1, decay: 0.2, sustain: 0.5, release: 0.4, curve: 0, gate };
+        let dt = 0.05;
+        let play = |env: Envelope, input: &[f32]| {
+            let mut state = [0.0, 1.0, 0.0, 1.0];
+            input.iter().map(|&x| (env.step(x, dt, &mut state) * 1000.0).round() / 1000.0).collect::<Vec<f32>>()
+        };
+        // a hit: up, down to the sustain, then on through it into the release, the input high or not
+        let trigger = play(adsr(false), &[0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(trigger, [0.0, 0.5, 1.0, 0.875, 0.75, 0.625, 0.5, 0.375], "attack, decay, release");
+        // held: up, down to the sustain, kept there, then released from it when let go
+        let gate = play(adsr(true), &[0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(gate, [0.0, 0.5, 1.0, 0.875, 0.75, 0.625, 0.5, 0.5, 0.375, 0.25]);
+        // let go half way up: falling from there at once
+        assert_eq!(play(adsr(true), &[0.0, 1.0, 0.0, 0.0]), [0.0, 0.5, 0.375, 0.25]);
+        // a gate's node: Gate mode, a sustain of 1 to start with (held at the top)
+        let mut n = velo_core::Node { id: "n".into(), kind: ENVELOPE.into(), ..Default::default() };
+        assert_eq!(Kind::of(&n), Some(Kind::Envelope(Envelope { threshold: 0.5, attack: 0.005, decay: 0.2, sustain: 1.0, release: 0.3, curve: 0, gate: false })), "as before them");
+        n.params.insert("mode".into(), [1.0, 0.0, 0.0, 0.0]);
+        let Some(Kind::Envelope(env)) = Kind::of(&n) else { panic!("an envelope") };
+        assert!(env.gate);
+        assert_eq!(play(env, &[0.0, 1.0, 1.0, 1.0, 1.0]).last(), Some(&1.0));
+    }
+
+    #[test]
+    fn a_section_node_says_drop_when_the_bass_slams_back() {
+        use serde_json::json;
+        let mut session = velo_core::Session::default();
+        session.run("scene.add", json!({})).unwrap();
+        session.run("node.add", json!({ "kind": SECTION })).unwrap();
+        let (mut signals, keys) = plan(session.active().unwrap(), &[]);
+        assert_eq!(keys.len(), 4, "drop, build, breakdown, chill");
+        let mut sources = [0.0f32; SOURCES.len() + MAX_SIGNALS];
+        let base = SOURCES.len();
+        let mut beats = 0.0;
+        // 8 bars of bass, 4 without, then back: a frame 1/60 s at 120 BPM, as the spectrum reads
+        let mut frame = |signals: &mut [Signal], bass: f32| {
+            signals[0].state[..3].copy_from_slice(&[bass, 0.6, 0.5]);
+            run(signals, &mut sources, beats, 1.0 / 60.0);
+            beats += 2.0 / 60.0;
+            sources[base..base + 4].to_vec()
+        };
+        for _ in 0..8 * 120 {
+            assert_eq!(frame(&mut signals, 0.85), [0.0; 4], "not known yet");
+        }
+        for _ in 0..4 * 120 {
+            frame(&mut signals, 0.3);
+        }
+        assert_eq!(frame(&mut signals, 0.3), [0.0, 0.0, 1.0, 0.0], "a breakdown");
+        let out: Vec<Vec<f32>> = (0..30).map(|_| frame(&mut signals, 0.85)).collect();
+        assert_eq!(out.last().unwrap(), &[1.0, 0.0, 0.0, 0.0], "a drop within a beat");
+        // the shared graph gains a node: what the section heard goes on
+        let mut again = plan(session.active().unwrap(), &[]).0;
+        carry(&mut again, &keys, &mut signals, &keys);
+        assert_eq!(again[0].section.as_ref().map(|s| s.section()), Some(Section::Drop));
     }
 
     #[test]
@@ -1245,21 +1351,7 @@ mod tests {
 
     #[test]
     fn a_gain_multiplies_its_input_and_stays_within_0_and_1() {
-        let scene_node = |gain: Option<f32>| velo_core::Node {
-            id: "n".into(),
-            kind: GAIN.into(),
-            name: String::new(),
-            off: false,
-            pos: [0.0; 2],
-            params: gain.map(|g| ("gain".to_string(), [g, 0.0, 0.0, 0.0])).into_iter().collect(),
-            mappings: Vec::new(),
-            code: None,
-            file: None,
-            media: None,
-            text: None,
-            icon: String::new(),
-            link: None,
-        };
+        let scene_node = |gain: Option<f32>| velo_core::Node { id: "n".into(), kind: GAIN.into(), params: gain.map(|g| ("gain".to_string(), [g, 0.0, 0.0, 0.0])).into_iter().collect(), ..Default::default() };
         // twice by default; a gain from a file past its range is brought back into it
         assert_eq!(Kind::of(&scene_node(None)), Some(Kind::Gain(2.0)));
         assert_eq!(Kind::of(&scene_node(Some(40.0))), Some(Kind::Gain(GAIN_MAX)));
@@ -1343,21 +1435,7 @@ mod tests {
     #[test]
     fn a_beat_kick_hits_on_the_beat_as_hard_as_the_bass_and_not_while_it_is_low() {
         let kick = |n: &velo_core::Node| Kind::of(n).unwrap();
-        let defaults = velo_core::Node {
-            id: "n".into(),
-            kind: BEAT_KICK.into(),
-            name: String::new(),
-            off: false,
-            pos: [0.0; 2],
-            params: Default::default(),
-            mappings: Vec::new(),
-            code: None,
-            file: None,
-            media: None,
-            text: None,
-            icon: String::new(),
-            link: None,
-        };
+        let defaults = velo_core::Node { id: "n".into(), kind: BEAT_KICK.into(), ..Default::default() };
         // in (the bass), trigger (the beat): a beat with a loud bass, then a quiet one
         let mut s = node(kick(&defaults), [true, true]);
         let v = outputs(&mut s, &[(0.8, 0.0, 0.0), (0.8, 1.0, 0.0), (0.8, 0.9, 0.0), (0.8, 0.8, 0.0)]);
@@ -1402,21 +1480,7 @@ mod tests {
         };
         // a Band node as it's added, as it is (no auto range) or stretched, a second of frames
         let band = |wave: &crate::SharedWave, low: f32, high: f32, auto: bool| {
-            let mut n = velo_core::Node {
-                id: "n".into(),
-                kind: BAND.into(),
-                name: String::new(),
-                off: false,
-                pos: [0.0; 2],
-                params: Default::default(),
-                mappings: Vec::new(),
-                code: None,
-                file: None,
-                media: None,
-                text: None,
-                icon: String::new(),
-                link: None,
-            };
+            let mut n = velo_core::Node { id: "n".into(), kind: BAND.into(), ..Default::default() };
             n.params.extend([("low_hz".to_string(), [low, 0.0, 0.0, 0.0]), ("high_hz".to_string(), [high, 0.0, 0.0, 0.0]), ("auto".to_string(), [f32::from(u8::from(auto)), 0.0, 0.0, 0.0])]);
             let mut s = node(Kind::of(&n).unwrap(), [false; 2]);
             (0..60)

@@ -1,8 +1,8 @@
 //! HAP movies (Vidvox's open codec, docs/rendering.md §4): each frame is a GPU texture already
-//! (BC1, BC3, BC7), usually Snappy-compressed, in a QuickTime file. Opening one reads the
+//! (BC1, BC3, BC4, BC7), usually Snappy-compressed, in a QuickTime file. Opening one reads the
 //! movie's sample tables; a frame is read from the file and unpacked when it's due, and goes
 //! to the GPU as it is: no decoding on the CPU, no colors converted (Hap Q's YCoCg turns to RGB
-//! in the Image shader).
+//! in the Image shader; Hap Q Alpha's frame holds a second picture, BC4, its alpha).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -17,6 +17,10 @@ pub enum Format {
     Bc3,
     /// Hap Q: scaled YCoCg in DXT5, sharper than Hap.
     YCoCg,
+    /// Hap Alpha-Only: alpha in the red channel.
+    Bc4,
+    /// Hap Q Alpha: YCoCg colour followed by a BC4 alpha plane in the unpacked buffer.
+    YCoCgAlpha,
     /// Hap R: RGBA, BC7.
     Bc7,
 }
@@ -25,14 +29,15 @@ impl Format {
     pub fn texture(self) -> wgpu::TextureFormat {
         match self {
             Format::Bc1 => wgpu::TextureFormat::Bc1RgbaUnorm,
-            Format::Bc3 | Format::YCoCg => wgpu::TextureFormat::Bc3RgbaUnorm,
+            Format::Bc4 => wgpu::TextureFormat::Bc4RUnorm,
+            Format::Bc3 | Format::YCoCg | Format::YCoCgAlpha => wgpu::TextureFormat::Bc3RgbaUnorm,
             Format::Bc7 => wgpu::TextureFormat::Bc7RgbaUnorm,
         }
     }
 
-    /// Bytes per 4×4 block.
+    /// Bytes per 4×4 block of the first texture.
     pub fn block(self) -> usize {
-        if self == Format::Bc1 { 8 } else { 16 }
+        if matches!(self, Format::Bc1 | Format::Bc4) { 8 } else { 16 }
     }
 
     pub fn label(self) -> &'static str {
@@ -41,6 +46,8 @@ impl Format {
             Format::Bc3 => "Hap Alpha",
             Format::YCoCg => "Hap Q",
             Format::Bc7 => "Hap R",
+            Format::Bc4 => "Hap Alpha-Only",
+            Format::YCoCgAlpha => "Hap Q Alpha",
         }
     }
 
@@ -50,8 +57,7 @@ impl Format {
             0x0E => Ok(Format::Bc3),
             0x0F => Ok(Format::YCoCg),
             0x0C => Ok(Format::Bc7),
-            0x0D => Err("Hap Q Alpha isn't supported yet: export Hap Alpha or Hap Q".into()),
-            0x01 => Err("Hap Alpha-Only isn't supported yet".into()),
+            0x01 => Ok(Format::Bc4),
             0x02 | 0x03 => Err("HAP HDR isn't supported yet".into()),
             other => Err(format!("unknown HAP texture format {other:#x}")),
         }
@@ -205,14 +211,38 @@ fn samples(stbl: &[u8]) -> Result<Vec<(u64, u32)>, String> {
     Ok(out)
 }
 
-/// A frame's bytes into its texture's blocks (`out`, reused): one section, stored as it is,
-/// Snappy-compressed, or in chunks each stored or compressed (the decode instructions).
+/// A frame's texture blocks in `out` (reused). For Hap Q Alpha the colour blocks come first
+/// so both planes can travel through one upload buffer.
 pub fn unpack(frame: &[u8], out: &mut Vec<u8>) -> Result<Format, String> {
     let (kind, body, _) = section(frame)?;
-    let format = Format::of(kind)?;
     out.clear();
+    if kind != 0x0D {
+        return unpack_image(kind, body, out);
+    }
+    let (first, a, used) = section(body)?;
+    let rest = &body[used..];
+    if rest.is_empty() {
+        return unpack_image(first, a, out);
+    }
+    let (second, b, used) = section(rest)?;
+    let (colour, alpha) = match (Format::of(first)?, Format::of(second)?) {
+        (Format::YCoCg, Format::Bc4) if used == rest.len() => ((first, a), (second, b)),
+        (Format::Bc4, Format::YCoCg) if used == rest.len() => ((second, b), (first, a)),
+        _ => return Err("Hap Q Alpha needs one Hap Q image and one BC4 alpha image".into()),
+    };
+    unpack_image(colour.0, colour.1, out)?;
+    let split = out.len();
+    unpack_image(alpha.0, alpha.1, out)?;
+    if split == 0 || !split.is_multiple_of(Format::YCoCg.block()) || out.len() - split != split / 2 {
+        return Err("Hap Q Alpha planes have mismatched block counts".into());
+    }
+    Ok(Format::YCoCgAlpha)
+}
+
+fn unpack_image(kind: u8, body: &[u8], out: &mut Vec<u8>) -> Result<Format, String> {
+    let format = Format::of(kind)?;
     match kind >> 4 {
-        0xA => out.extend_from_slice(body),
+        0xA => stored(body, out)?,
         0xB => snappy(body, out)?,
         0xC => {
             let (container, tables, used) = section(body)?;
@@ -239,7 +269,7 @@ pub fn unpack(frame: &[u8], out: &mut Vec<u8>) -> Result<Format, String> {
                 let start = offsets.map_or(Some(at), |o| le(o, i)).ok_or("broken chunk offsets")?;
                 let chunk = data.get(start..start + size).ok_or("a chunk past the frame's end")?;
                 match compressor {
-                    0x0A => out.extend_from_slice(chunk),
+                    0x0A => stored(chunk, out)?,
                     0x0B => snappy(chunk, out)?,
                     other => return Err(format!("unknown chunk compressor {other:#x}")),
                 }
@@ -251,11 +281,19 @@ pub fn unpack(frame: &[u8], out: &mut Vec<u8>) -> Result<Format, String> {
     Ok(format)
 }
 
+fn stored(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    if bytes.len() > FRAME_MOST - out.len() {
+        return Err("a frame bigger than any picture: a broken movie".into());
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
 /// Snappy-compressed `input`, unpacked at the end of `out`.
 fn snappy(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
     let len = snap::raw::decompress_len(input).map_err(|e| e.to_string())?;
     let start = out.len();
-    if start + len > FRAME_MOST {
+    if len > FRAME_MOST - start {
         return Err("a frame bigger than any picture: a broken movie".into());
     }
     out.resize(start + len, 0);
@@ -333,17 +371,73 @@ pub(crate) mod tests {
         }
     }
 
+    fn image_section(kind: u8, data: &[u8]) -> Vec<u8> {
+        let size = (data.len() as u32).to_le_bytes();
+        [&size[..3], &[kind], data].concat()
+    }
+
+    // One raw Snappy literal, including the uncompressed length.
+    fn literal(data: &[u8]) -> Vec<u8> {
+        assert!((1..=60).contains(&data.len()));
+        [&[data.len() as u8, ((data.len() - 1) * 4) as u8][..], data].concat()
+    }
+
+    #[test]
+    fn alpha_only_unpacks_as_bc4() {
+        let alpha = [0xff, 0x20, 1, 2, 3, 4, 5, 6];
+        let mut out = Vec::new();
+        for section in [image_section(0xA1, &alpha), image_section(0xB1, &literal(&alpha))] {
+            assert_eq!(unpack(&section, &mut out), Ok(Format::Bc4));
+            assert_eq!(out, alpha);
+            assert_eq!(unpack(&image_section(0x0D, &section), &mut out), Ok(Format::Bc4));
+            assert_eq!(out, alpha);
+        }
+        assert_eq!(Format::Bc4.texture(), wgpu::TextureFormat::Bc4RUnorm);
+        assert_eq!(Format::Bc4.block(), 8);
+    }
+
+    #[test]
+    fn q_alpha_unpacks_each_plane_with_its_own_compressor() {
+        let colour = [42; 16];
+        let alpha = [17; 8];
+        let tables = [image_section(0x02, &[0x0B]), image_section(0x03, &(literal(&alpha).len() as u32).to_le_bytes())].concat();
+        let chunks = [image_section(0x01, &tables), literal(&alpha)].concat();
+        let mut out = Vec::new();
+        for c in [image_section(0xAF, &colour), image_section(0xBF, &literal(&colour))] {
+            for a in [image_section(0xA1, &alpha), image_section(0xB1, &literal(&alpha)), image_section(0xC1, &chunks)] {
+                for pair in [[&c[..], &a[..]], [&a[..], &c[..]]] {
+                    let frame = image_section(0x0D, &pair.concat());
+                    assert_eq!(unpack(&frame, &mut out), Ok(Format::YCoCgAlpha));
+                    assert_eq!(out.split_at(colour.len()), (&colour[..], &alpha[..]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q_alpha_checks_the_plane_types_and_block_counts() {
+        let colour = image_section(0xAF, &[0; 16]);
+        let alpha = image_section(0xA1, &[0; 8]);
+        for body in [[&colour[..], &colour].concat(), [&alpha[..], &alpha].concat(), [&colour[..], &alpha, &alpha].concat(), [&colour[..], &image_section(0xA1, &[0; 16])].concat(), [&colour[..], &alpha[..6]].concat()] {
+            assert!(unpack(&image_section(0x0D, &body), &mut Vec::new()).is_err());
+        }
+        for kind in [0xA2, 0xB3] {
+            assert_eq!(unpack(&image_section(kind, &[0]), &mut Vec::new()).unwrap_err(), "HAP HDR isn't supported yet");
+        }
+    }
+
     #[test]
     fn what_isnt_hap_says_what_it_is() {
         let dir = std::env::temp_dir().join(format!("velo-hap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("junk.mov"), b"\0\0\0\x10junkjunkjunk").unwrap();
         assert!(open(&dir.join("junk.mov")).unwrap_err().contains("moov"));
+        let _ = std::fs::remove_dir_all(&dir);
         // sections cut short or past the end are errors, not panics
         assert!(unpack(&[0x10, 0, 0, 0xBB], &mut Vec::new()).is_err());
         // a Snappy length of 2 GB: refused, not allocated
         assert!(unpack(&[5, 0, 0, 0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0x07], &mut Vec::new()).unwrap_err().contains("broken movie"));
-        assert!(unpack(&[1, 0, 0, 0x0D, 0], &mut Vec::new()).unwrap_err().contains("Hap Q Alpha"));
+        assert!(unpack(&[1, 0, 0, 0x0D, 0], &mut Vec::new()).is_err());
         let mut out = Vec::new();
         assert_eq!(unpack(&[2, 0, 0, 0xAB, 7, 9], &mut out), Ok(Format::Bc1));
         assert_eq!(out, [7, 9]);

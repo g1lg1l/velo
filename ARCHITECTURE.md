@@ -101,7 +101,7 @@ A separate engine process (a UI crash can't kill the output) was considered. Sha
 | The output's display is unplugged | The output closes and the UI says which display |
 | A display stops taking frames (covered, stuck) | It is left alone for 250 ms at a time; the graphs and the preview go on; counted as a stall |
 | A scene heavier than the GPU | At most two frames in flight: it slows down instead of piling up memory |
-| Velo crashes | Unsaved work is autosaved every 60 s; the next start offers it |
+| Velo crashes | Unsaved work is autosaved every 60 s; the next start offers it. A panic on any thread adds a report (time, version, OS, thread, message and place, backtrace) to `crash.log` in Velo's data folder, the newest 256 KB kept, before the usual hook runs; Preferences → About opens its folder |
 | A project from a newer Velo | Refused with a message, never overwritten |
 
 ## 6. Rust stack

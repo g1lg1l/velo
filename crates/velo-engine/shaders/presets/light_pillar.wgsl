@@ -8,8 +8,8 @@
     { "id": "swirl", "type": "float", "default": 1.0, "min": -3.0, "max": 3.0 },
     { "id": "glow", "type": "float", "default": 0.6, "min": 0.0, "max": 2.0 },
     { "id": "tilt", "type": "float", "default": 0.0, "min": -0.25, "max": 0.25 },
-    { "id": "color_a", "type": "color", "default": [0.32, 0.62, 1.0, 1.0] },
-    { "id": "color_b", "type": "color", "default": [1.0, 0.62, 0.99, 1.0] },
+    { "id": "color_a", "type": "color", "default": [0.15, 0.5, 1.0, 1.0] },
+    { "id": "color_b", "type": "color", "default": [0.3, 1.0, 0.9, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/

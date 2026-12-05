@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.9.10-beta"
+version = "0.9.11-beta"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/g1lg1l/velo"
@@ -11,7 +11,8 @@ repository = "https://github.com/g1lg1l/velo"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = true
+# the symbol names stay, so a backtrace in crash.log names functions; the debug info goes
+strip = "debuginfo"
 
 # Realtime code must not glitch in debug builds: dependencies are optimized there too
 [profile.dev]

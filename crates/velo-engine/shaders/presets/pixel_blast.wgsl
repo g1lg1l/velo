@@ -9,8 +9,8 @@
     { "id": "speed", "type": "float", "default": 0.3, "min": 0.0, "max": 2.0 },
     { "id": "ripples", "type": "float", "default": 1.0, "min": 0.0, "max": 3.0 },
     { "id": "shape", "type": "int", "default": 0, "names": ["Square", "Circle", "Diamond"] },
-    { "id": "tint", "type": "color", "default": [0.7, 0.55, 1.0, 1.0] },
-    { "id": "background", "type": "color", "default": [0.01, 0.0, 0.03, 1.0] },
+    { "id": "tint", "type": "color", "default": [1.0, 0.2, 0.55, 1.0] },
+    { "id": "background", "type": "color", "default": [0.03, 0.0, 0.02, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/

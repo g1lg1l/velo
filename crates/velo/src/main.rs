@@ -55,11 +55,13 @@ use serde_json::{Value, json};
 use theme::Theme;
 use velo_core::{CANVAS, Category, Curve, LAUNCH_BEATS, Launch, Layer, LayerBlend, Mapping, ParamInfo, Project, Quantize, SOURCES, Scene, Session, Target, Transition, VARIATIONS, node_kind};
 use velo_engine::Engine;
+use velo_engine::section::Section;
 use widgets::ModView;
 
 /// Our own event loop (spike S1): the engine starts first, on its own GPU device, then eframe
 /// runs inside a host that also owns the output window.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    files::log_crashes();
     let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
     let engine = match Engine::start(Some(Box::new(event_loop.owned_display_handle()))) {
         Ok(engine) => Some(Rc::new(engine)),
@@ -91,21 +93,153 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The autopilot's next scene among those that take turns (not a layer, not left out, not the
-/// silence scene): the one after `now`, or with `random` (0..1) any but `now`. None with fewer
-/// than two.
-fn next_turn(scenes: &[Arc<Scene>], now: Option<&str>, random: Option<f64>) -> Option<String> {
+/// silence scene): the one after `now`, or with `random` (0..1) any but `now`, passing over
+/// those whose last cost here (`costs`) is heavy at `hz` unless all of them are. None with
+/// fewer than two.
+fn next_turn(scenes: &[Arc<Scene>], now: Option<&str>, random: Option<f64>, costs: &std::collections::BTreeMap<String, f32>, hz: f32) -> Option<String> {
     let turns: Vec<&Arc<Scene>> = scenes.iter().filter(|s| s.layer == Layer::Scene && !s.manual && !s.silence).collect();
     if turns.len() < 2 {
         return None;
     }
-    let at = now.and_then(|id| turns.iter().position(|s| s.id == id));
-    let pick = match (random, at) {
-        (Some(r), Some(at)) => (at + 1 + (r * (turns.len() - 1) as f64) as usize) % turns.len(),
-        (Some(r), None) => (r * turns.len() as f64) as usize % turns.len(),
-        (None, Some(at)) => (at + 1) % turns.len(),
-        (None, None) => 0,
+    // the others in order from the one after `now` (from the first if `now` takes no turns)
+    let (from, count) = match now.and_then(|id| turns.iter().position(|s| s.id == id)) {
+        Some(at) => (at + 1, turns.len() - 1),
+        None => (0, turns.len()),
     };
-    Some(turns[pick].id.clone())
+    let others: Vec<&Arc<Scene>> = (0..count).map(|k| turns[(from + k) % turns.len()]).collect();
+    let light: Vec<&Arc<Scene>> = others.iter().copied().filter(|s| !costs.get(&s.id).is_some_and(|&ms| heavy(ms, hz))).collect();
+    let pool = if light.is_empty() { others } else { light };
+    let pick = random.map_or(0, |r| (r * pool.len() as f64) as usize % pool.len());
+    Some(pool[pick].id.clone())
+}
+
+/// The share of a frame a scene's own GPU passes may take before its card says HEAVY HERE: the
+/// rest is the output's, the preview's and the interface's, drawn on the same GPU.
+const HEAVY_SHARE: f32 = 0.75;
+
+/// Whether a scene whose frame last cost `ms` of GPU work goes past what a scene may take of a
+/// frame at `hz`.
+fn heavy(ms: f32, hz: f32) -> bool {
+    ms > HEAVY_SHARE * 1000.0 / hz.max(1.0)
+}
+
+/// Every scene measured in turn (`app.measure`): each one edited until the engine has timed it,
+/// then a second more, what it cost over that second kept for its card. Only the edited scene
+/// moves; the output goes on with whatever is out.
+struct Measure {
+    /// The scenes still to measure, the next last, and how many there were.
+    todo: Vec<String>,
+    total: usize,
+    /// The scene edited before, edited again at the end.
+    back: Option<String>,
+    /// The scenes measured so far.
+    done: Vec<String>,
+    /// When the scene being measured was put in the editor, and when the engine first timed it.
+    since: f64,
+    timed: Option<f64>,
+    /// Its costs since then, added up, and how many.
+    sum: f32,
+    samples: u32,
+}
+
+/// What [`Measure::step`] asks of the app this frame.
+#[derive(Debug, PartialEq)]
+enum Measuring {
+    /// Put this scene in the editor.
+    Edit(String),
+    /// Wait for the engine.
+    Wait,
+    /// This scene costs this many ms a frame here.
+    Measured(String, f32),
+    /// Every scene is done.
+    Done,
+}
+
+impl Measure {
+    /// The first timing's first quarter second is left out (it may hold the build's first
+    /// frames; the engine times every 250 ms), then a second of timings is averaged.
+    const WARM: f64 = 0.25;
+    const SETTLE: f64 = 1.0;
+    /// A scene that isn't built and timed in this long (it doesn't build) is passed over.
+    const GIVE_UP: f64 = 10.0;
+
+    fn new(mut todo: Vec<String>, back: Option<String>) -> Self {
+        todo.reverse();
+        Self { total: todo.len(), todo, back, done: Vec::new(), since: 0.0, timed: None, sum: 0.0, samples: 0 }
+    }
+
+    /// One frame: `edited` is the scene in the editor, `cost` what the engine says the edited
+    /// scene costs (its id and ms), `now` the time in seconds.
+    fn step(&mut self, edited: Option<&str>, cost: Option<(&str, f32)>, now: f64) -> Measuring {
+        let Some(id) = self.todo.last().cloned() else { return Measuring::Done };
+        if edited != Some(id.as_str()) {
+            (self.since, self.timed, self.sum, self.samples) = (now, None, 0.0, 0);
+            return Measuring::Edit(id);
+        }
+        match cost.filter(|c| c.0 == id) {
+            Some((_, ms)) => {
+                let timed = *self.timed.get_or_insert(now);
+                if now - timed >= Self::WARM {
+                    self.sum += ms;
+                    self.samples += 1;
+                }
+                if now - timed < Self::WARM + Self::SETTLE || self.samples == 0 {
+                    return Measuring::Wait;
+                }
+                self.todo.pop();
+                self.done.push(id.clone());
+                Measuring::Measured(id, self.sum / self.samples as f32)
+            }
+            None => {
+                // what was timed before a gap (a rebuild, files still loading) was another graph
+                (self.timed, self.sum, self.samples) = (None, 0.0, 0);
+                if now - self.since > Self::GIVE_UP {
+                    self.todo.pop();
+                }
+                Measuring::Wait
+            }
+        }
+    }
+}
+
+/// Where recordings, replays and stills go: Velo in the Movies folder (Videos elsewhere), made
+/// if it isn't there.
+fn captures_dir() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?);
+    let dir = home.join(if cfg!(target_os = "macos") { "Movies" } else { "Videos" }).join("Velo");
+    std::fs::create_dir_all(&dir).is_ok().then_some(dir)
+}
+
+/// Now, in seconds since 1970 as the clock on the wall reads: local time on a Mac, UTC elsewhere
+/// (no time zones without a crate).
+fn local_now() -> i64 {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    #[cfg(target_os = "macos")]
+    let secs = secs + {
+        // SAFETY: localtime_r only writes the tm it's given
+        let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+        if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() { 0 } else { tm.tm_gmtoff }
+    };
+    secs
+}
+
+/// Now, for a file's name.
+fn stamp() -> String {
+    civil(local_now())
+}
+
+/// Seconds since 1970 as "2026-12-04 21.41.07" (dots: a colon isn't allowed in a Windows file
+/// name), by Howard Hinnant's days-to-civil algorithm.
+fn civil(secs: i64) -> String {
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y}-{m:02}-{d:02} {:02}.{:02}.{:02}", rest / 3600, rest / 60 % 60, rest % 60)
 }
 
 /// The usual canvas sizes, for the Canvas section's menu.
@@ -156,6 +290,9 @@ struct Settings {
     midi_feedback: bool,
     /// Auto-BPM: the beat clock follows the music's tempo while it's sure of it.
     auto_bpm: bool,
+    /// While auto-BPM leads, a drop after 8 bars or more without bass puts the bar's first
+    /// beat on it (off to start with: a wrong one moves quantized launches by whole beats).
+    beat_one_on_drops: bool,
     /// Ableton Link on (in builds with it).
     link: bool,
     /// How far ahead of the music the pictures are drawn, in ms: the projector's lag, so the
@@ -166,9 +303,18 @@ struct Settings {
     speaker_ms: f32,
     /// A recording of the output has no sound (it has what Velo hears unless this is on).
     record_mute: bool,
+    /// The part of the output recordings, replays and stills keep: all of it, or a frame for phones.
+    record_framing: velo_engine::record::Framing,
     /// Each output's corner pin and masks, by where it goes (a display's name, "" for the
     /// window): the venue's cloth and projector, not the show's.
     projections: std::collections::BTreeMap<String, velo_engine::Projection>,
+    /// The outputs open when Velo last ran, by where they go (as `projections`): they open again
+    /// at start, but on a display that isn't there.
+    outputs: Vec<String>,
+    /// What each scene cost the GPU a frame when it was last edited here, in ms, by its id:
+    /// this computer's, not the show's (its card says when it's more than a frame can take).
+    // shortcut: a deleted scene keeps its line (a few bytes), prune by the open project's ids if it ever grows
+    scene_costs: std::collections::BTreeMap<String, f32>,
     /// The first-run demo was shown (it opens once, then Project → Open the demo).
     demo_seen: bool,
     /// The frame-time HUD over the canvas (click the fps in the top bar).
@@ -184,7 +330,8 @@ struct Settings {
     autopilot: Autopilot,
 }
 
-/// The autopilot: another scene launched every so many bars or seconds, and on a drop if asked.
+/// The autopilot: another scene launched every so many bars or seconds, and on a drop or a new
+/// section of the music if asked.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Autopilot {
@@ -199,6 +346,8 @@ struct Autopilot {
     random: bool,
     /// A drop (the music back at full after a quieter while) launches the next one too.
     drops: bool,
+    /// A new section of the music (a drop, a build, a breakdown, a chill) launches the next one too.
+    sections: bool,
     /// Seconds of silence (everything under the Audio In's gate) before the project's silence
     /// scene goes out, if it has one.
     silence_s: u32,
@@ -206,7 +355,7 @@ struct Autopilot {
 
 impl Default for Autopilot {
     fn default() -> Self {
-        Self { on: false, bars: 8, timed: false, seconds: 60, random: false, drops: true, silence_s: 8 }
+        Self { on: false, bars: 8, timed: false, seconds: 60, random: false, drops: true, sections: false, silence_s: 8 }
     }
 }
 
@@ -230,6 +379,10 @@ struct Pilot {
     /// The silence scene is out for the silence, and the scene to go back to after it.
     holding: bool,
     back: Option<String>,
+    /// The music's sections as heard here (the Section node's, on this thread), and the beat
+    /// the autopilot last turned on.
+    sections: velo_engine::section::Sections,
+    turned: f64,
 }
 
 /// What the autopilot does about silence this frame.
@@ -367,6 +520,8 @@ struct App {
     /// When the engine was last asked to start again.
     restarted: Option<Instant>,
     pilot: Pilot,
+    /// Every scene being measured (`app.measure`), while it is.
+    measure: Option<Measure>,
     session: Session,
     settings: Settings,
     theme: Theme,
@@ -436,6 +591,9 @@ struct App {
     // files
     file: Option<PathBuf>,
     saved: Project,
+    /// How many files the project's nodes show weren't there when it opened (or after the last
+    /// search): File offers Find missing files while there are.
+    missing: usize,
     autosaved: Project,
     last_autosave: f64,
     /// The autosave being written on a thread of its own: the copy, and how it went.
@@ -447,31 +605,21 @@ struct App {
     recovery: Option<Project>,
     /// The output being recorded: to which file, since when.
     recording: Option<(PathBuf, std::time::Instant)>,
+    /// The replay buffer, while it keeps the output's last minute (it takes the recording's
+    /// place: one or the other runs).
+    replay: Option<Arc<velo_engine::record::Replay>>,
     /// No ffmpeg to record with: asking to fetch it, or fetching it.
     ffmpeg: ffmpeg::Fetch,
     /// When the ui last ran with the window hidden.
     hidden_pass: Option<std::time::Instant>,
+    /// The outputs open when last looked: a change goes to the settings, never the none before
+    /// the host opened them at start (nor a run's that opened none).
+    outputs_seen: Vec<host::Target>,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, live: Option<live::Live>) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
-        // one field Velo can't read (a hand edit, another version's) mustn't lose them all unsaid:
-        // the stored text is kept, and the start says so
-        let read: Option<Settings> = cc.storage.and_then(|s| eframe::get_value(s, "settings"));
-        let stored = cc.storage.and_then(|s| s.get_string("settings"));
-        let unread = read.is_none() && stored.as_ref().zip(files::data_dir()).is_some_and(|(text, dir)| std::fs::write(dir.join("settings.bak"), text).is_ok());
-        let mut settings = read.unwrap_or_default();
-        // VELO_DEMO_THEME=stage: the stage theme on (screenshots)
-        if std::env::var("VELO_DEMO_THEME").as_deref() == Ok("stage") {
-            settings.stage = true;
-        }
-        i18n::set(settings.language);
-        let theme = settings.effective_theme();
-        theme.apply(&cc.egui_ctx);
-        // Cmd/Ctrl+= and - zoom the canvas, as in Figma: not egui's whole-UI scale
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let mut app = Self {
+    fn base(settings: Settings, theme: Theme, midi: impl FnOnce() -> midi::Midi, live: Option<live::Live>) -> Self {
+        Self {
             session: Session::default(),
             settings,
             theme,
@@ -496,16 +644,17 @@ impl App {
             info_next: String::new(),
             toast: None,
             updates: update::Updates::default(),
-            specimen: specimen::Specimen::from_env(),
+            specimen: None,
             cpu: Cpu::default(),
             usage: usage::Usage::new(),
-            splash: (std::env::var_os("VELO_CAPTURE_TO").is_none() || std::env::var_os("VELO_DEMO_SPLASH").is_some()).then_some(None),
+            splash: None,
             splash_from: None,
             splash_bar: 0.0,
             live,
             restarted: None,
             pilot: Pilot::default(),
-            midi: midi::Midi::start(&cc.egui_ctx),
+            measure: None,
+            midi: midi(),
             learn: midi::Learn::default(),
             assigning: None,
             space: None,
@@ -516,16 +665,44 @@ impl App {
             waited: 0.0,
             file: None,
             saved: Project::default(),
+            missing: 0,
             autosaved: Project::default(),
             last_autosave: 0.0,
             autosaving: None,
             pending: None,
             quitting: None,
-            recovery: files::take_recovery(),
+            recovery: None,
             recording: None,
+            replay: None,
             ffmpeg: ffmpeg::Fetch::default(),
             hidden_pass: None,
-        };
+            outputs_seen: Vec::new(),
+        }
+    }
+
+    fn new(cc: &eframe::CreationContext<'_>, live: Option<live::Live>) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
+        host::quit_asks(cc);
+        // one field Velo can't read (a hand edit, another version's) mustn't lose them all unsaid:
+        // the stored text is kept, and the start says so
+        let read: Option<Settings> = cc.storage.and_then(|s| eframe::get_value(s, "settings"));
+        let stored = cc.storage.and_then(|s| s.get_string("settings"));
+        let unread = read.is_none() && stored.as_ref().zip(files::data_dir()).is_some_and(|(text, dir)| std::fs::write(dir.join("settings.bak"), text).is_ok());
+        let mut settings = read.unwrap_or_default();
+        // VELO_DEMO_THEME=stage: the stage theme on (screenshots)
+        if std::env::var("VELO_DEMO_THEME").as_deref() == Ok("stage") {
+            settings.stage = true;
+        }
+        i18n::set(settings.language);
+        let theme = settings.effective_theme();
+        theme.apply(&cc.egui_ctx);
+        // Cmd/Ctrl+= and - zoom the canvas, as in Figma: not egui's whole-UI scale
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let mut app = Self::base(settings, theme, || midi::Midi::start(&cc.egui_ctx), live);
+        app.specimen = specimen::Specimen::from_env();
+        app.splash = (std::env::var_os("VELO_CAPTURE_TO").is_none() || std::env::var_os("VELO_DEMO_SPLASH").is_some()).then_some(None);
+        app.recovery = files::take_recovery();
         // opened by itself, Velo always starts on the start screen, unsaved work from last time
         // offered there (a project loading below, the first run's demo too, closes it); a
         // screenshot run only with VELO_DEMO_START
@@ -804,6 +981,13 @@ impl App {
             if std::env::var_os("VELO_DEMO_SURFACES").is_some() {
                 selected = canvas::demo_surfaces(&mut app.session);
                 app.canvas.mapping = (0, Some(1));
+                // VELO_DEMO_SURFACES=editor: its editor open, a triangle added, the trace running
+                if std::env::var("VELO_DEMO_SURFACES").as_deref() == Ok("editor") {
+                    (app.canvas.mapping_editor, app.canvas.mapping_outputs) = (selected.clone(), true);
+                    for (op, props) in [("surface.add", json!({ "node": selected, "triangle": true })), ("node.set_param", json!({ "node": selected, "param": "trace", "value": 1.0 }))] {
+                        app.run(op, props);
+                    }
+                }
             }
             // VELO_DEMO_SHADER=1|broken: a Shader node's scene, the node selected, its code open
             if let Ok(demo) = std::env::var("VELO_DEMO_SHADER") {
@@ -846,7 +1030,12 @@ impl App {
             live.set_link(app.settings.link);
             live.set_lead(app.settings.lead_ms);
             live.audio.set_lag(app.settings.speaker_ms);
-            live.shared.borrow_mut().projections.clone_from(&app.settings.projections);
+            let mut shared = live.shared.borrow_mut();
+            shared.projections.clone_from(&app.settings.projections);
+            // (the host opens what's there; a display unplugged since is left out quietly; screenshot runs open none)
+            if std::env::var_os("VELO_CAPTURE_TO").is_none() {
+                shared.requests.extend(app.settings.outputs.iter().map(|key| host::Request::Open(host::target(key))));
+            }
         }
         app
     }
@@ -913,6 +1102,10 @@ impl App {
             "app.demo" => self.request(files::Pending::Demo),
             "canvas.import_isf" => self.import_isf_dialog(),
             "app.hud" => self.settings.hud ^= true,
+            "app.measure" => match self.measure.take() {
+                Some(m) => self.measured(m),
+                None => self.measure_all(),
+            },
             "app.stage_theme" => {
                 self.settings.stage ^= true;
                 self.theme = self.settings.effective_theme();
@@ -986,6 +1179,9 @@ impl App {
                 }
             }
             "stage.record" => self.toggle_record(),
+            "stage.still" => self.save_still(),
+            "stage.replay" => self.save_replay(),
+            "stage.keep_replay" => self.toggle_replay(),
             "stage.adjust" => {
                 let open = self.live.as_ref().map(|live| {
                     let mut s = live.shared.borrow_mut();
@@ -1034,6 +1230,11 @@ impl App {
             "canvas.select_all" => self.select_all_nodes(),
             "canvas.toggle" => self.toggle_nodes(),
             "canvas.duplicate" => self.duplicate_nodes(),
+            "canvas.copy" => {
+                self.copy_nodes();
+            }
+            "canvas.cut" => self.cut_nodes(),
+            "canvas.paste" => self.canvas.paste = true,
             // the selected nodes framed together under a name (its title's typed on the canvas)
             "canvas.group" if !self.canvas.selected.is_empty() => self.run("group.add", json!({ "nodes": self.canvas.selected })),
             "canvas.delete" => self.delete_selection(),
@@ -1058,9 +1259,10 @@ impl App {
     /// The autopilot's next scene (any but the one out) launched now, `launch`'s way or its own,
     /// whether the autopilot is on or not; its next turn counts from here.
     fn turn(&mut self, launch: Option<Launch>) {
+        let hz = self.output_hz();
         let Some(live) = &mut self.live else { return };
         let random = (live.beats() * 7919.0).fract().abs();
-        let Some(id) = next_turn(&self.session.project.scenes, live.live_scene(), Some(random)) else { return };
+        let Some(id) = next_turn(&self.session.project.scenes, live.live_scene(), Some(random), &self.settings.scene_costs, hz) else { return };
         let Some(scene) = self.session.project.scene(&id) else { return };
         match launch {
             Some(launch) => live.launch_with(scene, launch),
@@ -1089,6 +1291,9 @@ impl App {
         if self.assigning.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.assigning = None;
         }
+        if self.measure.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.command("app.measure");
+        }
         // the canvas' keys: bare ones (Tab, H, Delete…) where it has the keyboard, chords
         // (Cmd/Ctrl+A, Shift+1…) wherever it shows, as in Figma
         let canvas = self.canvas_keys(ctx);
@@ -1101,6 +1306,7 @@ impl App {
         const TAP: f64 = 0.35;
         let (now, pressing) = ctx.input(|i| (i.time, i.pointer.any_down()));
         let mut space = self.space.map(|(at, used)| (at, used || pressing));
+        let ours = |id: &str, k: &egui::KeyboardShortcut| !id.starts_with("canvas.") || canvas || (shown && !k.modifiers.is_none());
         ctx.input_mut(|i| {
             i.events.retain(|e| match e {
                 Event::Key { key, physical_key, pressed, repeat: false, modifiers } => {
@@ -1122,7 +1328,6 @@ impl App {
                         keys.push(key);
                         return false;
                     }
-                    let ours = |id: &str, k: &egui::KeyboardShortcut| !id.starts_with("canvas.") || canvas || (shown && !k.modifiers.is_none());
                     let found = bindings.iter().find(|(id, k)| keymap::fires(key, *modifiers, k) && ours(id, k));
                     match found {
                         Some(&(id, _)) => {
@@ -1131,6 +1336,17 @@ impl App {
                         }
                         None => true,
                     }
+                }
+                // egui sends Cmd+C, X and V as the clipboard's events, not keys: they fire what
+                // those chords are bound to, and stay for whatever else reads them (a label's text)
+                Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_) => {
+                    let key = match e {
+                        Event::Copy => egui::Key::C,
+                        Event::Cut => egui::Key::X,
+                        _ => egui::Key::V,
+                    };
+                    fired.extend(bindings.iter().find(|(id, k)| keymap::fires(key, egui::Modifiers::COMMAND, k) && ours(id, k)).map(|&(id, _)| id));
+                    true
                 }
                 _ => true,
             })
@@ -1243,9 +1459,12 @@ impl App {
     fn scene_card(&mut self, ui: &mut egui::Ui, t: &Theme, i: usize, scene: &Scene, active: bool, count: usize) -> egui::Rect {
         // LIVE pulses with the beat; a launch counts down to its boundary
         let layer = (scene.layer != Layer::Scene).then(|| (scene.layer == Layer::Top, self.live.as_ref().is_none_or(|l| !l.off.contains(&scene.id))));
+        // its GPU cost as last measured here, when it's more than the output's frames leave it
+        let hz = self.output_hz();
+        let cost = self.settings.scene_costs.get(&scene.id).copied().filter(|&ms| heavy(ms, hz));
         let state = match &self.live {
-            Some(l) => widgets::CardState { selected: active, live: (l.live_scene() == Some(scene.id.as_str())).then(|| l.clock()[1]), armed: l.armed(&scene.id), shot: l.shot(&scene.id), layer },
-            None => widgets::CardState { selected: active, layer, ..Default::default() },
+            Some(l) => widgets::CardState { selected: active, live: (l.live_scene() == Some(scene.id.as_str())).then(|| l.clock()[1]), armed: l.armed(&scene.id), shot: l.shot(&scene.id), layer, heavy: cost.is_some() },
+            None => widgets::CardState { selected: active, layer, heavy: cost.is_some(), ..Default::default() },
         };
         // the card itself drags (a drag-only widget over it would eat its clicks)
         let draw = if self.settings.scenes_compact { widgets::scene_row } else { widgets::scene_card };
@@ -1257,7 +1476,17 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         let rect = resp.rect;
-        self.hint(&resp, tr!("Click to select · its number key launches it · drag to reorder · double-click to rename · right-click for more"));
+        let hint = tr!("Click to select · its number key launches it · drag to reorder · double-click to rename · right-click for more");
+        match cost {
+            Some(ms) => self.hint(
+                &resp,
+                format!(
+                    "{}\n{hint}",
+                    tr!("Heavy here: {} ms of GPU work a frame when last edited or measured, of the {} ms a frame lasts at {} Hz: it may drop frames", format!("{ms:.1}"), format!("{:.1}", 1000.0 / hz), format!("{hz:.0}"))
+                ),
+            ),
+            None => self.hint(&resp, hint),
+        }
         let target = Target::LaunchScene(i);
         if self.learnable(ui, &resp, &target) {
             return rect;
@@ -1312,6 +1541,12 @@ impl App {
             });
             if scene.layer == Layer::Scene && kit::menu_tick(ui, t, !scene.manual, tr!("In the autopilot")).clicked() {
                 self.run("scene.set_autopilot", json!({ "scene": scene.id, "on": scene.manual }));
+            }
+            // what every scene costs this computer, for the cards' HEAVY HERE and the autopilot
+            let measure = if self.measure.is_some() { tr!("Stop measuring") } else { tr!("Measure every scene") };
+            let keys = self.settings.keymap.keys("app.measure").first().map(keymap::text).unwrap_or_default();
+            if ui.add(egui::Button::new(format!("{}  {measure}", icons::GAUGE)).shortcut_text(keys)).on_hover_text(tr!("Each scene in the editor for a second or two, timed on this GPU; the output goes on as it is")).clicked() {
+                self.command("app.measure");
             }
             ui.menu_button(format!("{}  {}", if scene.icon.is_empty() { "✨" } else { scene.icon.as_str() }, tr!("Icon")), |ui| {
                 if let Some(icon) = widgets::emoji_grid(ui, &scene.icon) {
@@ -1498,13 +1733,11 @@ impl App {
                 a.random = i == 1;
             }
             kit::setting(ui, t, tr!("On drops"), tr!("The music back at full after a quieter while launches the next one too"), |ui| kit::switch(ui, t, &mut a.drops, tr!("On drops")));
+            kit::setting(ui, t, tr!("On sections"), tr!("A drop, a build, a breakdown or a chill coming in launches the next one too"), |ui| kit::switch(ui, t, &mut a.sections, tr!("On sections")));
             // a scene to hold while the music stops (a changeover, before the set), and how long first
             kit::label(ui, t, tr!("When silent"));
             let r = kit::select(ui, t, None, silence.map_or(tr!("None"), |i| scenes[i].1.as_str()));
-            kit::menu(t, &r).show(|ui| {
-                let items: Vec<(&str, &str)> = std::iter::once(("", tr!("None"))).chain(scenes.iter().map(|(_, name)| ("", name.as_str()))).collect();
-                pick = kit::choose(ui, t, &items, Some(silence.map_or(0, |i| i + 1)));
-            });
+            pick = kit::choice_menu(t, &r, Some(silence.map_or(0, |i| i + 1)), || std::iter::once(tr!("None")).chain(scenes.iter().map(|(_, name)| name.as_str())));
             if silence.is_some() {
                 kit::scrub(ui, t, tr!("AFTER SECONDS"), &mut a.silence_s, 1..=120, ui.available_width());
                 kit::hint(ui, t, tr!("Under the Audio In's gate that long, this scene goes out; when the music returns, the one before comes back."));
@@ -1539,11 +1772,12 @@ impl App {
             });
         });
         let selected = self.canvas.selected.clone();
+        let note = self.canvas.note.clone().filter(|_| selected.is_empty());
         // one node: its name and what's done to it stay on top, its settings scroll under them;
-        // none, the scene's
+        // a note: its words and how they are set; none, the scene's
         match selected.as_slice() {
             [one] => self.node_header(ui, &t, one),
-            [] => self.scene_header(ui, &t),
+            [] if note.is_none() => self.scene_header(ui, &t),
             _ => {}
         }
         let (key, now) = (Id::unique("inspected"), ui.input(|i| i.time));
@@ -1554,9 +1788,12 @@ impl App {
             ui.ctx().request_repaint();
         }
         ui.multiply_opacity(shown);
-        kit::scroll(ui, &t, ("inspector", selected.first()), true, t.bg_panel, |ui| {
+        kit::scroll(ui, &t, ("inspector", selected.first().or(note.as_ref())), true, t.bg_panel, |ui| {
             if let [one] = selected.as_slice() {
                 return self.node_inspector(ui, &t, one);
+            }
+            if let Some(note) = &note {
+                return self.note_inspector(ui, &t, note);
             }
             if selected.len() > 1 {
                 let duplicate = self.settings.keymap.label("canvas.duplicate");
@@ -1587,13 +1824,9 @@ impl App {
                 let preset = RESOLUTIONS.iter().find(|r| (r.1, r.2) == (c.width, c.height));
                 let text = preset.map_or_else(|| tr!("Custom · {}×{}", c.width, c.height), |r| format!("{} · {}×{}", i18n::t(r.0), r.1, r.2));
                 let r = kit::select(ui, &t, None, &text);
-                let mut pick = None;
-                kit::menu(&t, &r).show(|ui| {
-                    let labels: Vec<String> = RESOLUTIONS.iter().map(|(name, w, h)| format!("{} · {w}×{h}", i18n::t(name))).collect();
-                    let items: Vec<(&str, &str)> = labels.iter().map(|l| ("", l.as_str())).collect();
-                    pick = kit::choose(ui, &t, &items, RESOLUTIONS.iter().position(|r| preset.is_some_and(|p| p.0 == r.0))).map(|i| (RESOLUTIONS[i].1, RESOLUTIONS[i].2));
-                });
-                if let Some((w, h)) = pick {
+                let pick = kit::choice_menu(&t, &r, RESOLUTIONS.iter().position(|r| preset.is_some_and(|p| p.0 == r.0)), || RESOLUTIONS.iter().map(|(name, w, h)| format!("{} · {w}×{h}", i18n::t(name))));
+                if let Some(i) = pick {
+                    let (_, w, h) = RESOLUTIONS[i];
                     self.run("project.set_canvas", json!({ "width": w, "height": h }));
                 }
                 ui.add_space(t.gap);
@@ -1637,12 +1870,9 @@ impl App {
             let names: Vec<&str> = Transition::ALL.iter().map(|x| i18n::t(x.label())).collect();
             let at = Transition::ALL.iter().position(|x| *x == launch.transition).unwrap_or(0);
             let r = kit::select_named(ui, t, tr!("Transition"), names[at]);
-            kit::menu(t, &r).show(|ui| {
-                let items: Vec<(&str, &str)> = names.iter().map(|n| ("", *n)).collect();
-                if let Some(i) = kit::choose(ui, t, &items, Some(at)) {
-                    set = Some(json!({ "transition": Transition::ALL[i] }));
-                }
-            });
+            if let Some(i) = kit::choice_menu(t, &r, Some(at), || names) {
+                set = Some(json!({ "transition": Transition::ALL[i] }));
+            }
             kit::label(ui, t, tr!("Starts on"));
             let at = Quantize::ALL.iter().position(|x| *x == launch.quantize).unwrap_or(0);
             if let Some(i) = kit::segmented(ui, t, at, &[tr!("Now"), tr!("Beat"), tr!("Bar"), tr!("4 bars")]) {
@@ -1879,6 +2109,49 @@ impl App {
 
     /// The selected node, over its scrolling inspector: its icon, its name (a click renames
     /// it) and kind, and what's done to the node itself: on or off, duplicate, delete.
+    /// A note chosen on the canvas: its words, and how they are set.
+    fn note_inspector(&mut self, ui: &mut egui::Ui, t: &Theme, id: &str) {
+        let Some(note) = self.session.active().and_then(|s| s.notes.iter().find(|n| n.id == id)).cloned() else { return };
+        kit::section(ui, t, icons::TEXT_T, tr!("NOTE"), true, |ui| {
+            let mut words = note.text.clone();
+            let r = ui.add(egui::TextEdit::multiline(&mut words).desired_rows(2).desired_width(f32::INFINITY).font(t.body()));
+            if r.changed() {
+                self.run_merge("note.set", json!({ "note": id, "text": words }), &format!("note {id}"));
+            }
+            if r.lost_focus() {
+                self.session.close_merge();
+            }
+            ui.add_space(t.gap);
+            // its size as the canvas draws it at 100 %
+            let mut points = (canvas::NOTE_SIZE * note.size).round();
+            let drag = egui::DragValue::new(&mut points).range(8.0..=208.0).speed(0.5).fixed_decimals(0);
+            let r = kit::scrub_with(ui, t, tr!("Size"), drag, ui.available_width());
+            if r.changed() {
+                self.run_merge("note.set", json!({ "note": id, "size": points / canvas::NOTE_SIZE }), &format!("note size {id}"));
+            }
+            if r.drag_stopped() || r.lost_focus() {
+                self.session.close_merge();
+            }
+            kit::label(ui, t, tr!("Font"));
+            if let Some(i) = kit::segmented(ui, t, usize::from(note.mono), &["Inter", "Mono"]) {
+                self.run("note.set", json!({ "note": id, "mono": i == 1 }));
+            }
+            ui.add_space(t.gap);
+            ui.horizontal(|ui| {
+                if kit::button(ui, t, None, tr!("Bold"), note.bold).clicked() {
+                    self.run("note.set", json!({ "note": id, "bold": !note.bold }));
+                }
+                if kit::button(ui, t, None, tr!("Italic"), note.italic).clicked() {
+                    self.run("note.set", json!({ "note": id, "italic": !note.italic }));
+                }
+            });
+            ui.add_space(t.gap);
+            if kit::action(ui, t, kit::Variant::Ghost, Some(icons::TRASH), tr!("Delete note")).clicked() {
+                self.command("canvas.delete");
+            }
+        });
+    }
+
     fn node_header(&mut self, ui: &mut egui::Ui, t: &Theme, id: &str) {
         let Some(scene) = self.session.active() else { return };
         let Some(node) = scene.node(id) else { return };
@@ -2211,6 +2484,10 @@ impl App {
         if let Some(name) = unplugged {
             self.say(Tone::Error, tr!("{} was unplugged: the output closed", name));
         }
+        let reopened = self.live.as_ref().and_then(|l| l.shared.borrow_mut().reopened.take());
+        if let Some(name) = reopened {
+            self.say(Tone::Done, tr!("{} is back: the output opened again", name));
+        }
         let Some(live) = &self.live else { return };
         // VELO_DEMO_LOSE=seconds: the GPU device destroyed that long in, as a driver reset does
         // (tests of the restart)
@@ -2224,7 +2501,7 @@ impl App {
         let fresh = live.shared.borrow_mut().fresh.take();
         match fresh {
             Some(Ok(engine)) => {
-                let (shared, was, blackout, sharing, pattern) = (live.shared.clone(), live.live_scene().map(String::from), live.blackout, live.sharing, live.pattern);
+                let (shared, was, blackout, sharing, pattern, speed) = (live.shared.clone(), live.live_scene().map(String::from), live.blackout, live.sharing, live.pattern, live.speed);
                 let mut live = live::Live::new(engine, shared);
                 live.share(sharing);
                 live.audio.listen(live::Audio::first_input(&self.settings.audio));
@@ -2233,11 +2510,16 @@ impl App {
                 live.audio.set_lag(self.settings.speaker_ms);
                 live.set_blackout(blackout);
                 live.set_pattern(pattern);
+                live.set_speed(speed);
                 if let Some(scene) = was.and_then(|id| self.session.project.scene(&id)) {
                     live.resume(scene);
                 }
                 self.live = Some(live);
                 self.say(Tone::Error, tr!("The GPU stopped answering: Velo started its engine again"));
+                // the replay ran in the engine that went
+                if self.replay.take().is_some() {
+                    self.say(Tone::Error, tr!("The replay stopped with the engine: turn it on again to keep the last minute"));
+                }
             }
             Some(Err(e)) => self.say(Tone::Error, tr!("The GPU stopped answering and didn't come back: {}", e)),
             None if live.broken() && self.restarted.is_none_or(|at| at.elapsed() > Duration::from_secs(10)) => {
@@ -2258,6 +2540,22 @@ impl App {
         // heard every frame, the autopilot on or not: switched on mid-track it must not take
         // the bass it never followed for one that just came back
         let dropped = self.pilot.dropped(live.sources()[BASS], dt, beats) && a.drops;
+        // the sections too: a drop turns unless a turn came in the last bar, another section
+        // only 4 bars after one
+        let was = self.pilot.sections.section();
+        let section = self.pilot.sections.step(velo_engine::section::BANDS.map(|(low, high)| live.engine.wave.band(low, high)), beats, dt);
+        let new = section != was && section != Section::None;
+        if new && section == Section::Drop && self.pilot.sections.after >= 8 && self.settings.beat_one_on_drops && self.music_leads() {
+            // the beat nearest where the drop was heard becomes a bar's first: whole beats, the
+            // phase as auto-BPM has it
+            let bpm = live.clock()[0];
+            let heard = beats - f64::from(velo_engine::section::LAG_S + self.settings.lead_ms / 1000.0) * f64::from(bpm) / 60.0;
+            // moved by whole beats on the engine's own clock: a beat count read here is a frame old
+            live.shift_beats(velo_engine::section::downbeat_shift(heard));
+            self.pilot.next = None;
+        }
+        let since = (beats - self.pilot.turned).abs();
+        let sectioned = a.sections && new && since >= if section == Section::Drop { 4.0 } else { 16.0 };
         // silence too, every frame; the silence scene only goes out while the autopilot plays
         let scene = a.on.then(|| self.session.project.scenes.iter().find(|s| s.silence && s.layer == Layer::Scene)).flatten().map(|s| s.id.clone());
         let on_it = scene.as_deref().is_some_and(|s| live.live_scene() == Some(s) || live.armed(s).is_some());
@@ -2287,9 +2585,10 @@ impl App {
         // where the turn is counted, how long a turn is, and how early it's taken
         let (at, period, early) = if a.timed { (now, f64::from(a.seconds.max(1)), 0.0) } else { (beats, f64::from(a.bars.max(1)) * 4.0, 1.0) };
         let next = *self.pilot.next.get_or_insert(if a.timed { now + period } else { (beats / period).floor() * period + period });
-        if live.engine.status.armed().is_some() || (at < next - early && !dropped) {
+        if live.engine.status.armed().is_some() || (at < next - early && !dropped && !sectioned) {
             return;
         }
+        self.pilot.turned = beats;
         // on the clock the next turn counts from this launch; on bars it stays on the grid
         self.pilot.next = Some(match (at >= next - early, a.timed) {
             (_, true) => now + period,
@@ -2297,14 +2596,69 @@ impl App {
             (false, false) => next,
         });
         let random = a.random.then(|| (beats * 7919.0).fract().abs());
-        if let Some(id) = next_turn(&self.session.project.scenes, live.live_scene(), random) {
+        if let Some(id) = next_turn(&self.session.project.scenes, live.live_scene(), random, &self.settings.scene_costs, self.output_hz()) {
             self.launch(&id);
         }
+    }
+
+    /// Starts measuring every scene (`app.measure`), from the first.
+    fn measure_all(&mut self) {
+        let Some(live) = &self.live else { return };
+        if !live.engine.device().features().contains(eframe::wgpu::Features::TIMESTAMP_QUERY) {
+            self.say(Tone::Error, tr!("This GPU doesn't time its work: there's nothing to measure the scenes with"));
+            return;
+        }
+        let scenes = self.session.project.scenes.iter().map(|s| s.id.clone()).collect();
+        self.measure = Some(Measure::new(scenes, self.session.active_scene.clone()));
+    }
+
+    /// The measuring's frame: the next scene in the editor, its cost kept once settled, and
+    /// how far along in the status bar.
+    fn measure_step(&mut self, ctx: &egui::Context) {
+        let Some(m) = &mut self.measure else { return };
+        let project = &self.session.project;
+        // a scene deleted meanwhile is passed over
+        m.todo.retain(|id| project.scene(id).is_some());
+        // while its files still load the graph is built again once they're in: not timed till then
+        let loading = self.live.as_ref().zip(m.todo.last().and_then(|id| project.scene(id))).is_some_and(|(l, s)| s.nodes.iter().any(|n| l.media(&n.id).is_some_and(|m| m.get().is_none())));
+        let cost = self.live.as_ref().and_then(|l| l.scene_cost()).filter(|_| !loading).map(|(id, ms)| (id.to_string(), ms));
+        match m.step(self.session.active_scene.as_deref(), cost.as_ref().map(|(id, ms)| (id.as_str(), *ms)), ctx.input(|i| i.time)) {
+            Measuring::Edit(id) => self.run("scene.select", json!({ "scene": id })),
+            Measuring::Wait => {}
+            Measuring::Measured(id, ms) => _ = self.settings.scene_costs.insert(id, ms),
+            Measuring::Done => {
+                if let Some(m) = self.measure.take() {
+                    self.measured(m);
+                }
+                return;
+            }
+        }
+        if let Some(m) = &self.measure
+            && let Some(scene) = m.todo.last().and_then(|id| self.session.project.scene(id))
+        {
+            self.info_next = tr!("Measuring every scene · {} of {}: {} · Esc stops", m.total - m.todo.len() + 1, m.total, scene.name);
+        }
+        ctx.request_repaint();
+    }
+
+    /// The measuring over (done or stopped): the scene edited before back in the editor, and
+    /// how many of those measured are heavy here.
+    fn measured(&mut self, m: Measure) {
+        if let Some(back) = m.back.filter(|id| id == velo_core::SHARED || self.session.project.scene(id).is_some()) {
+            self.run("scene.select", json!({ "scene": back }));
+        }
+        let hz = self.output_hz();
+        if m.done.is_empty() {
+            return self.say(Tone::Action, tr!("No scene was measured"));
+        }
+        let heavies = m.done.iter().filter(|id| self.settings.scene_costs.get(*id).is_some_and(|&ms| heavy(ms, hz))).count();
+        self.say(if heavies > 0 { Tone::Action } else { Tone::Done }, tr!("Scenes measured: {} of {} heavy here", heavies, m.done.len()));
     }
 
     fn sync_live(&mut self, ctx: &egui::Context) {
         self.watch_engine(ctx.input(|i| i.time));
         self.autopilot(ctx.input(|i| i.stable_dt).min(0.1), ctx.input(|i| i.time));
+        self.measure_step(ctx);
         self.usage.sample(self.live.as_ref().map(|l| l.fps));
         let wanted = self.preview_wanted();
         let Some(live) = &mut self.live else { return };
@@ -2314,6 +2668,15 @@ impl App {
         }
         let scene = self.session.active();
         let mut error = live.sync(ctx, &self.session.project, self.session.revision(), scene, wanted);
+        // what the edited scene costs the GPU, kept for its card's heavy badge
+        if let Some((id, ms)) = live.scene_cost() {
+            // a new line only the first time: this runs every frame
+            match self.settings.scene_costs.get_mut(id) {
+                // smoothed over about a second, so a scene near the line doesn't flicker on and off
+                Some(was) => *was += (ms - *was) * 0.02,
+                None => _ = self.settings.scene_costs.insert(id.to_string(), ms),
+            }
+        }
         // sharing that stopped (no NDI runtime, no DirectX 11): said, and off
         let unshared = live.engine.status.share_error.lock().ok().and_then(|mut e| e.take());
         if unshared.is_some() {
@@ -2321,6 +2684,8 @@ impl App {
         }
         // a recording finished (stopped here, or failed on its own)
         let recorded = live.engine.status.recorded.lock().ok().and_then(|mut r| r.take());
+        // and a still or a replay saved
+        let saved = live.engine.status.saved.lock().ok().and_then(|mut s| s.take());
         // what the GPU refused that no build caught: said, never a crash
         if let Some(e) = live.engine.status.gpu_error.lock().ok().and_then(|mut e| e.take()) {
             error.get_or_insert(e);
@@ -2351,16 +2716,26 @@ impl App {
         }
         match recorded {
             Some(Ok(path)) => self.say(Tone::Done, tr!("Recorded {}", path.display())),
+            // the replay runs where a recording would: when it's on, it's what stopped
+            Some(Err(e)) if self.replay.take().is_some() => self.say(Tone::Error, tr!("The replay stopped: {}", e)),
             Some(Err(e)) => {
                 self.recording = None;
                 self.say(Tone::Error, tr!("The recording stopped: {}", e));
             }
             None => {}
         }
+        match saved {
+            Some(Ok(path)) => self.say(Tone::Done, tr!("Saved {}", path.display())),
+            Some(Err(e)) => self.say(Tone::Error, tr!("Couldn't save it: {}", e)),
+            None => {}
+        }
     }
 
     /// Records the output to a new movie in the Movies folder (Videos elsewhere), or stops it.
     fn toggle_record(&mut self) {
+        if self.replay.is_some() {
+            return self.say(Tone::Error, tr!("Turn the replay off to record: one or the other runs"));
+        }
         let name = self.file_name();
         let found = if self.recording.is_none() { ffmpeg::find() } else { None };
         let Some(live) = &mut self.live else { return };
@@ -2371,17 +2746,76 @@ impl App {
         }
         // none on the computer: Velo asks to fetch one, and records once it's in
         let Some(ffmpeg) = found else { return self.offer_ffmpeg() };
-        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-        let dir = home.map(|h| h.join(if cfg!(target_os = "macos") { "Movies" } else { "Videos" }).join("Velo"));
-        let Some(dir) = dir.filter(|d| std::fs::create_dir_all(d).is_ok()) else {
+        let Some(dir) = captures_dir() else {
             self.say(Tone::Error, tr!("No folder to record into"));
             return;
         };
         let Some(path) = (1..10_000).map(|n| dir.join(format!("{name} {n}.mp4"))).find(|p| !p.exists()) else { return };
         let canvas = &self.session.project.canvas;
-        live.record(Some((path.clone(), [canvas.width, canvas.height], canvas.fps.max(1), !self.settings.record_mute, ffmpeg)));
+        let audio = (!self.settings.record_mute).then(|| live.heard());
+        live.record(Some(velo_engine::record::Spec { path: path.clone(), size: [canvas.width, canvas.height], fps: canvas.fps.max(1), audio, ffmpeg, framing: self.settings.record_framing, replay: None }));
         self.recording = Some((path, std::time::Instant::now()));
         self.say(Tone::Action, if self.settings.record_mute { tr!("Recording the output, without sound") } else { tr!("Recording the output and its sound") });
+    }
+
+    /// A new file beside the recordings for a still or a replay: the project's name and the time.
+    fn capture_path(&self, ext: &str) -> Option<PathBuf> {
+        let (dir, name) = (captures_dir()?, format!("{} {}", self.file_name(), stamp()));
+        (1..100).map(|n| dir.join(if n == 1 { format!("{name}.{ext}") } else { format!("{name} {n}.{ext}") })).find(|p| !p.exists())
+    }
+
+    /// The output's next frame saved full size as a PNG beside the recordings, the framing's part
+    /// of it; a toast says where.
+    fn save_still(&mut self) {
+        let Some(path) = self.capture_path("png") else { return self.say(Tone::Error, tr!("No folder to record into")) };
+        if let Some(live) = &self.live {
+            live.engine.send(velo_engine::Command::Still { path, framing: self.settings.record_framing });
+        }
+    }
+
+    /// The replay buffer on (the output's last minute kept on disk, to save at any moment), or
+    /// off, its files let go. It runs where a recording would, so not beside one.
+    fn toggle_replay(&mut self) {
+        if let Some(live) = &mut self.live
+            && self.replay.take().is_some()
+        {
+            live.record(None);
+            return;
+        }
+        if self.recording.is_some() {
+            return self.say(Tone::Error, tr!("Stop the recording first: one or the other runs"));
+        }
+        if !velo_engine::record::HARDWARE {
+            return self.say(Tone::Error, tr!("The replay needs the GPU's video encoder, which Velo uses on a Mac: here it would take several CPU cores all show long"));
+        }
+        let Some(ffmpeg) = ffmpeg::find() else { return self.say(Tone::Error, tr!("The replay needs ffmpeg: Record offers to download it")) };
+        let Some(live) = &mut self.live else { return };
+        let replay = match velo_engine::record::Replay::new((!self.settings.record_mute).then(|| live.heard())) {
+            Ok(replay) => replay,
+            Err(e) => return self.say(Tone::Error, tr!("The replay couldn't start: {}", e)),
+        };
+        let canvas = &self.session.project.canvas;
+        let spec = velo_engine::record::Spec { path: replay.dir.clone(), size: [canvas.width, canvas.height], fps: canvas.fps.max(1), audio: None, ffmpeg, framing: self.settings.record_framing, replay: Some(replay.clone()) };
+        live.record(Some(spec));
+        self.replay = Some(replay);
+        self.say(Tone::Action, tr!("Keeping the output's last minute: Save the replay keeps it"));
+    }
+
+    /// The replay's last minute saved as a movie beside the recordings, on a thread of its own.
+    fn save_replay(&mut self) {
+        let Some(replay) = self.replay.clone() else { return self.say(Tone::Error, tr!("The replay is off: turn it on in Record's right-click menu")) };
+        let (Some(path), Some(ffmpeg), Some(live)) = (self.capture_path("mp4"), ffmpeg::find(), &self.live) else { return self.say(Tone::Error, tr!("No folder to record into")) };
+        let saved = live.engine.status.saved.clone();
+        let spawned = std::thread::Builder::new().name("velo replay".into()).spawn(move || {
+            let result = velo_engine::record::save_replay(&replay, &ffmpeg, &path);
+            if let Ok(mut saved) = saved.lock() {
+                *saved = Some(result);
+            }
+        });
+        match spawned {
+            Ok(_) => self.say(Tone::Action, tr!("Saving the replay…")),
+            Err(e) => self.say(Tone::Error, tr!("Couldn't save it: {}", e.to_string())),
+        }
     }
 
     /// The preview is wanted where it shows: the floating card, behind the canvas, the split
@@ -2395,6 +2829,19 @@ impl App {
     /// Where the outputs are, in the order they opened.
     fn live_outputs(&self) -> Vec<host::Target> {
         self.live.as_ref().map(|l| l.shared.borrow().outputs.clone()).unwrap_or_default()
+    }
+
+    /// The frames a second the output shows: the refresh of the display the first output is on
+    /// (it paces the engine), else the canvas's frame rate.
+    fn output_hz(&self) -> f32 {
+        let canvas = self.session.project.canvas.fps.max(1) as f32;
+        let Some(live) = &self.live else { return canvas };
+        let shared = live.shared.borrow();
+        let hz = match shared.outputs.first() {
+            Some(host::Target::Display(name)) => shared.displays.iter().find(|d| &d.name == name).and_then(|d| d.hz),
+            _ => None,
+        };
+        hz.filter(|&hz| hz >= 1.0).unwrap_or(canvas)
     }
 
     /// The output as a floating card in the canvas' top-right corner (Figma-like); P hides it.
@@ -2626,13 +3073,9 @@ impl App {
                 i => feeds[i - 1].as_ref().map_or_else(|| tr!("{} · not wired", i), |f| format!("{i} · {}", f.1)),
             };
             let r = kit::select_named(ui, t, tr!("Input"), &name(input));
-            kit::menu(t, &r).show(|ui| {
-                let names: Vec<String> = (0..=8).map(name).collect();
-                let items: Vec<(&str, &str)> = names.iter().map(|n| ("", n.as_str())).collect();
-                if let Some(i) = kit::choose(ui, t, &items, Some(input)) {
-                    sets.push((id.clone(), [i as f32, s[1], s[2], 0.0], false));
-                }
-            });
+            if let Some(i) = kit::choice_menu(t, &r, Some(input), || (0..=8).map(name)) {
+                sets.push((id.clone(), [i as f32, s[1], s[2], 0.0], false));
+            }
             let fit = (s[1].round().max(0.0) as usize).min(2);
             kit::label(ui, t, tr!("Fit"));
             if let Some(f) = kit::segmented(ui, t, fit, &[tr!("Fill"), tr!("Fit"), tr!("Stretch")]) {
@@ -2645,6 +3088,75 @@ impl App {
             }
             close |= r.drag_stopped() || r.lost_focus();
         });
+        self.set_surfaces(node, sets, close);
+    }
+
+    /// A Mapping's settings: its background and outlines, then a small map of its surfaces, each
+    /// with its picture on it as the projector gets it, and the button that opens its editor
+    /// ([`Self::mapping_editor`]), where surfaces are added and removed; then what its surfaces
+    /// do on the beat, as any node's parameters.
+    fn mapping_section(&mut self, ui: &mut egui::Ui, t: &Theme, node: &str, first: bool) {
+        let Some(list) = self.surfaces(node) else { return };
+        let Some(n) = self.session.active().and_then(|s| s.node(node)).cloned() else { return };
+        let mut sets: Vec<(String, [f32; 4], bool)> = Vec::new();
+        kit::section(ui, t, icons::FRAME_CORNERS, tr!("MAPPING"), first, |ui| {
+            ui.add_space(t.gap);
+            let (_, picked) = widgets::color(ui, t, tr!("Background"), mapping_param(&n, "background"));
+            if let Some(c) = picked {
+                sets.push(("background".into(), c, true));
+            }
+            ui.horizontal(|ui| {
+                kit::label(ui, t, tr!("Outlines"));
+                let mut on = mapping_param(&n, "outlines")[0] > 0.5;
+                if kit::right(ui, |ui| kit::switch(ui, t, &mut on, tr!("Outlines"))).on_hover_text(tr!("The surfaces' edges and corners, on the output too, to line them up")).changed() {
+                    sets.push(("outlines".into(), [f32::from(u8::from(on)), 0.0, 0.0, 0.0], false));
+                }
+            });
+        });
+        let canvas = self.session.project.canvas;
+        let (mut close, mut open) = (false, false);
+        kit::section(ui, t, icons::IMAGES, tr!("SURFACES"), false, |ui| {
+            ui.add_space(t.gap);
+            let width = ui.available_width();
+            let (map, resp) = ui.allocate_exact_size(egui::vec2(width, width * canvas.height.max(1) as f32 / canvas.width.max(1) as f32), egui::Sense::click_and_drag());
+            close = self.surface_map(ui, t, &list, mapping_param(&n, "background"), map, &resp, &mut sets);
+            if list.is_empty() {
+                kit::hint(ui, t, tr!("Wire a picture into an input, or add a surface in the editor: each one is placed by its corners."));
+            } else {
+                kit::hint(ui, t, tr!("Drag a corner to where it meets the thing; let go by another surface's corner and they join. The arrows move the picked one a pixel, Shift ten."));
+            }
+            open = kit::actions(ui, t, &[(kit::Variant::Outline, Some(icons::ARROW_SQUARE_OUT), tr!("Open the editor"))])[0]
+                .clone()
+                .on_hover_text(tr!("The surfaces in a large window: add and remove them, quads and triangles, and place their corners on the outputs themselves"))
+                .clicked();
+        });
+        self.set_surfaces(node, sets, close);
+        if open {
+            // its corners on the outputs from the start: Esc there, or its switch, takes them off
+            (self.canvas.mapping_editor, self.canvas.mapping_outputs) = (Some(node.to_string()), true);
+        }
+        self.shader_params(ui, t, node, false);
+    }
+
+    /// The surfaces a Mapping node of the edited scene has (None: no such node there).
+    fn surfaces(&self, node: &str) -> Option<Vec<Surface>> {
+        let scene = self.session.active()?;
+        let n = scene.node(node).filter(|n| n.kind == velo_core::MAPPING)?;
+        let surface = |s: usize| {
+            let triangle = velo_core::surface(scene, n, s)? == velo_core::Surface::Triangle;
+            let (top, bottom) = (mapping_param(n, &format!("top_{}", s + 1)), mapping_param(n, &format!("bottom_{}", s + 1)));
+            // as the shader goes round a quad: top_n holds its first two, bottom_n the bottom-left
+            // then the bottom-right; a triangle has top_n's first for its top
+            let quad = [[top[0], top[1]], [top[2], top[3]], [bottom[2], bottom[3]], [bottom[0], bottom[1]]];
+            let corners = if triangle { vec![quad[0], quad[2], quad[3]] } else { quad.to_vec() };
+            let feed = scene.wire_into(node, s as u8).and_then(|e| scene.node(&e.from.0)).map(|f| (f.id.clone(), f.name.clone()));
+            Some(Surface { n: s, triangle, top, bottom, corners, feed })
+        };
+        Some((0..velo_core::SURFACES).filter_map(surface).collect())
+    }
+
+    /// Drag edits share an undo step until the drag ends.
+    fn set_surfaces(&mut self, node: &str, sets: Vec<(String, [f32; 4], bool)>, ends: bool) {
         for (param, value, merge) in sets {
             let props = json!({ "node": node, "param": param, "value": value });
             if merge {
@@ -2653,122 +3165,94 @@ impl App {
                 self.run("node.set_param", props);
             }
         }
-        if close {
+        if ends {
             self.session.close_merge();
         }
     }
 
-    /// A Mapping's settings: its background and outlines, then the canvas with each surface
-    /// something is wired into, its picture on it as the projector gets it. A corner drags where
-    /// it meets the thing; while the pointer is on the map the arrows move the picked corner a
-    /// pixel (Shift: ten).
-    fn mapping_section(&mut self, ui: &mut egui::Ui, t: &Theme, node: &str, first: bool) {
+    /// A Mapping's surfaces on `map`, a rectangle of the picture's shape that `resp` senses:
+    /// each with its picture on it as the projector gets it. A corner drags to where it meets
+    /// the thing, and joins another surface's corner when let go by it; while the pointer is on
+    /// the map the arrows move the picked corner a pixel (Shift: ten). What that changes goes to
+    /// `sets` (as [`Self::set_surfaces`] takes them); true once a drag ends.
+    #[allow(clippy::too_many_arguments)]
+    fn surface_map(&mut self, ui: &egui::Ui, t: &Theme, list: &[Surface], back: [f32; 4], map: egui::Rect, resp: &egui::Response, sets: &mut Vec<(String, [f32; 4], bool)>) -> bool {
         use velo_engine::projection;
-        let Some(scene) = self.session.active().cloned() else { return };
-        let Some(n) = scene.node(node).cloned() else { return };
-        let Some(shader) = live::shader(velo_core::MAPPING, None) else { return };
-        let default = |id: &str| shader.controls.iter().find(|(p, _)| p.id == id).map_or([0.0; 4], |(p, _)| p.default);
-        let value = |id: &str| n.params.get(id).copied().unwrap_or_else(|| default(id));
-        // a surface's corners as the shader goes round them: top-left, top-right, bottom-right,
-        // bottom-left (top_n holds the first two, bottom_n bottom-left then bottom-right)
-        let corners = |s: usize| {
-            let (top, bottom) = (value(&format!("top_{}", s + 1)), value(&format!("bottom_{}", s + 1)));
-            [[top[0], top[1]], [top[2], top[3]], [bottom[2], bottom[3]], [bottom[0], bottom[1]]]
-        };
-        let moved = |s: usize, c: usize, q: [f32; 2]| {
-            let id = format!("{}_{}", if c < 2 { "top" } else { "bottom" }, s + 1);
-            let at = if c == 1 || c == 2 { 2 } else { 0 };
-            let mut v = value(&id);
-            (v[at], v[at + 1]) = (q[0].clamp(0.0, 1.0), q[1].clamp(0.0, 1.0));
-            (id, v, true)
-        };
-        // the surfaces there: those with something wired into their input, its node's id and name
-        let feeds: Vec<Option<(String, String)>> = (0..8u8).map(|p| scene.wire_into(node, p).and_then(|e| scene.node(&e.from.0)).map(|f| (f.id.clone(), f.name.clone()))).collect();
-        let there: Vec<usize> = (0..8).filter(|&s| feeds[s].is_some()).collect();
-        let mut sets: Vec<(String, [f32; 4], bool)> = Vec::new();
-        let mut close = false;
-        kit::section(ui, t, icons::FRAME_CORNERS, tr!("MAPPING"), first, |ui| {
-            ui.add_space(t.gap);
-            let (_, picked) = widgets::color(ui, t, tr!("Background"), value("background"));
-            if let Some(c) = picked {
-                sets.push(("background".into(), c, true));
-            }
-            ui.horizontal(|ui| {
-                kit::label(ui, t, tr!("Outlines"));
-                let mut on = value("outlines")[0] > 0.5;
-                if kit::right(ui, |ui| kit::switch(ui, t, &mut on, tr!("Outlines"))).on_hover_text(tr!("The surfaces' edges and corners, on the output too, to line them up")).changed() {
-                    sets.push(("outlines".into(), [f32::from(u8::from(on)), 0.0, 0.0, 0.0], false));
-                }
-            });
-        });
         let canvas = self.session.project.canvas;
         let size = egui::vec2(canvas.width.max(1) as f32, canvas.height.max(1) as f32);
         let (mut surface, mut corner) = self.canvas.mapping;
-        kit::section(ui, t, icons::IMAGES, tr!("SURFACES"), false, |ui| {
-            ui.add_space(t.gap);
-            let width = ui.available_width();
-            let (map, resp) = ui.allocate_exact_size(egui::vec2(width, width * size.y / size.x), egui::Sense::click_and_drag());
-            let on_map = |q: [f32; 2]| map.min + egui::vec2(q[0], q[1]) * map.size();
-            let off_map = |p: egui::Pos2| [(p.x - map.min.x) / map.width(), (p.y - map.min.y) / map.height()];
-            // the corner within reach of p: the picked surface's first (a box's faces share
-            // corners), else the nearest
-            let near = |p: egui::Pos2, prefer: usize| {
-                let all = there.iter().flat_map(|&s| (0..4).map(move |c| (s, c)));
-                all.map(|(s, c)| (s, c, on_map(corners(s)[c]).distance(p))).filter(|n| n.2 < 10.0).min_by(|a, b| (a.0 != prefer).cmp(&(b.0 != prefer)).then(a.2.total_cmp(&b.2))).map(|n| (n.0, n.1))
+        let on_map = |q: [f32; 2]| map.min + egui::vec2(q[0], q[1]) * map.size();
+        let off_map = |p: egui::Pos2| [(p.x - map.min.x) / map.width(), (p.y - map.min.y) / map.height()];
+        // the corner within reach of p: the picked surface's first (a box's faces share
+        // corners), else the nearest
+        let near = |p: egui::Pos2, prefer: usize| {
+            let all = list.iter().flat_map(|s| s.corners.iter().enumerate().map(move |(c, q)| (s.n, c, on_map(*q).distance(p))));
+            all.filter(|n| n.2 < 10.0).min_by(|a, b| (a.0 != prefer).cmp(&(b.0 != prefer)).then(a.2.total_cmp(&b.2))).map(|n| (n.0, n.1))
+        };
+        // pressed: that corner picked, else the surface pressed inside (the one on top)
+        if (resp.drag_started() || resp.clicked())
+            && let Some(p) = ui.input(|i| i.pointer.press_origin())
+        {
+            (surface, corner) = match near(p, surface) {
+                Some((s, c)) => (s, Some(c)),
+                None => list.iter().rev().find(|s| projection::contains(&s.corners, off_map(p))).map_or((surface, None), |s| (s.n, None)),
             };
-            // pressed: that corner picked, else the surface pressed inside (the one on top)
-            if (resp.drag_started() || resp.clicked())
-                && let Some(p) = ui.input(|i| i.pointer.press_origin())
-            {
-                (surface, corner) = match near(p, surface) {
-                    Some((s, c)) => (s, Some(c)),
-                    None => there.iter().rev().find(|&&s| projection::contains(&corners(s), off_map(p))).map_or((surface, None), |&s| (s, None)),
-                };
-            }
-            let held = corner.filter(|_| there.contains(&surface));
-            if let Some(c) = held
-                && resp.dragged()
-            {
-                let at = on_map(corners(surface)[c]) + resp.drag_delta();
-                sets.push(moved(surface, c, off_map(at)));
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            } else if resp.hover_pos().is_some_and(|p| near(p, surface).is_some()) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-            }
-            // let go near another surface's corner: on it exactly, so a box's faces meet with no gap
-            if let Some(c) = held
-                && resp.drag_stopped()
-            {
-                let at = on_map(corners(surface)[c]);
-                if let Some(o) = there.iter().filter(|&&s| s != surface).flat_map(|&s| corners(s)).find(|o| on_map(*o).distance(at) < 6.0) {
-                    sets.push(moved(surface, c, o));
+        }
+        let held = list.iter().find(|s| s.n == surface).and_then(|s| Some((s, corner.filter(|&c| c < s.corners.len())?)));
+        if let Some((s, c)) = held
+            && resp.dragged()
+        {
+            let (param, value) = s.moved(c, off_map(on_map(s.corners[c]) + resp.drag_delta()));
+            sets.push((param, value, true));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hover_pos().is_some_and(|p| near(p, surface).is_some()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        // let go near another surface's corner: on it exactly, so a box's faces meet with no gap
+        if let Some((s, c)) = held
+            && resp.drag_stopped()
+            && let Some(o) = list.iter().filter(|o| o.n != s.n).flat_map(|o| &o.corners).find(|o| on_map(**o).distance(on_map(s.corners[c])) < 6.0)
+        {
+            let (param, value) = s.moved(c, *o);
+            sets.push((param, value, true));
+        }
+        // the arrows, Shift's first (a plain arrow's pattern would take those too)
+        if let Some((s, c)) = held
+            && resp.hovered()
+        {
+            let mut nudge = egui::Vec2::ZERO;
+            for (key, d) in [(egui::Key::ArrowLeft, egui::vec2(-1.0, 0.0)), (egui::Key::ArrowRight, egui::vec2(1.0, 0.0)), (egui::Key::ArrowUp, egui::vec2(0.0, -1.0)), (egui::Key::ArrowDown, egui::vec2(0.0, 1.0))] {
+                for (modifiers, k) in [(egui::Modifiers::SHIFT, 10.0), (egui::Modifiers::NONE, 1.0)] {
+                    nudge += d * k * f32::from(u8::from(ui.input_mut(|i| i.consume_key(modifiers, key))));
                 }
             }
-            close |= resp.drag_stopped();
-            // the arrows, Shift's first (a plain arrow's pattern would take those too)
-            if let Some(c) = held
-                && resp.hovered()
-            {
-                let mut nudge = egui::Vec2::ZERO;
-                for (key, d) in [(egui::Key::ArrowLeft, egui::vec2(-1.0, 0.0)), (egui::Key::ArrowRight, egui::vec2(1.0, 0.0)), (egui::Key::ArrowUp, egui::vec2(0.0, -1.0)), (egui::Key::ArrowDown, egui::vec2(0.0, 1.0))] {
-                    for (modifiers, k) in [(egui::Modifiers::SHIFT, 10.0), (egui::Modifiers::NONE, 1.0)] {
-                        nudge += d * k * f32::from(u8::from(ui.input_mut(|i| i.consume_key(modifiers, key))));
-                    }
-                }
-                if nudge != egui::Vec2::ZERO {
-                    let q = corners(surface)[c];
-                    sets.push(moved(surface, c, [q[0] + nudge.x / size.x, q[1] + nudge.y / size.y]));
-                }
+            if nudge != egui::Vec2::ZERO {
+                let q = s.corners[c];
+                let (param, value) = s.moved(c, [q[0] + nudge.x / size.x, q[1] + nudge.y / size.y]);
+                sets.push((param, value, true));
             }
-            let painter = ui.painter_at(map);
-            let back = value("background");
-            painter.rect_filled(map, t.radius_sm, egui::Color32::from(egui::Rgba::from_rgb(back[0], back[1], back[2])));
-            // each picture on its surface through the shader's homography, on a fine grid
-            const N: u32 = 8;
-            for &s in &there {
-                let thumb = feeds[s].as_ref().and_then(|(id, _)| self.live.as_ref()?.thumb(id));
-                let (Some(h), Some((tex, uv))) = (projection::homography(&corners(s)), thumb) else { continue };
-                let mut mesh = egui::Mesh::with_texture(tex);
+        }
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tr!("Surfaces")));
+        let painter = ui.painter_at(map);
+        painter.rect_filled(map, t.radius_sm, egui::Color32::from(egui::Rgba::from_rgb(back[0], back[1], back[2])));
+        // each picture on its surface as the shader lays it: a quad's through its homography, on
+        // a fine grid; a triangle's own three corners (it is flat); white with nothing wired
+        const N: u32 = 8;
+        for s in list {
+            let q: Vec<egui::Pos2> = s.corners.iter().map(|c| on_map(*c)).collect();
+            let Some((tex, uv)) = s.feed.as_ref().and_then(|(id, _)| self.live.as_ref()?.thumb(id)) else {
+                if s.feed.is_none() {
+                    painter.add(egui::Shape::convex_polygon(q, t.picture_tint(), egui::Stroke::NONE));
+                }
+                continue;
+            };
+            let mut mesh = egui::Mesh::with_texture(tex);
+            if s.triangle {
+                for (pos, k) in q.into_iter().zip([[0.5, 0.0], [1.0, 1.0], [0.0, 1.0]]) {
+                    mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv.lerp_inside(k), color: t.picture_tint() });
+                }
+                mesh.add_triangle(0, 1, 2);
+            } else if let Some(h) = projection::homography(&[s.corners[0], s.corners[1], s.corners[2], s.corners[3]]) {
                 for j in 0..=N {
                     for i in 0..=N {
                         let k = egui::vec2(i as f32, j as f32) / N as f32;
@@ -2782,47 +3266,284 @@ impl App {
                         mesh.add_triangle(a, a + N + 2, a + N + 1);
                     }
                 }
-                painter.add(mesh);
             }
-            // the edges, the picked surface's on top with its corners
-            let mut order = there.clone();
-            order.sort_by_key(|&s| s == surface);
-            for s in order {
-                let q = corners(s).map(on_map);
-                let picked = s == surface;
-                let (stroke, dot) = if picked { (egui::Stroke::new(1.5, t.accent), 4.0) } else { (egui::Stroke::new(1.0, t.fg_muted), 2.5) };
-                painter.add(egui::Shape::closed_line(q.to_vec(), stroke));
-                let middle = q.iter().fold(egui::Vec2::ZERO, |m, p| m + p.to_vec2() / 4.0).to_pos2();
-                kit::fit_text(&painter, middle, egui::Align2::CENTER_CENTER, (s + 1).to_string(), Theme::mono(t.text_xs), t.fg_text, map.width());
-                for (c, p) in q.into_iter().enumerate() {
-                    let on = picked && corner == Some(c);
-                    painter.circle(p, if on { 5.0 } else { dot }, if on { t.accent } else { t.bg_panel }, stroke);
-                }
-            }
-            if there.is_empty() {
-                kit::hint(ui, t, tr!("Wire a picture into an input: each one gets a surface of its own."));
-            } else {
-                kit::hint(ui, t, tr!("Drag a corner to where it meets the thing; let go by another surface's corner and they join. The arrows move the picked one a pixel, Shift ten."));
-                if there.contains(&surface) && kit::ghost(ui, t, Some(icons::ARROWS_CLOCKWISE), &tr!("Reset surface {}", surface + 1)).clicked() {
-                    for id in [format!("top_{}", surface + 1), format!("bottom_{}", surface + 1)] {
-                        let v = default(&id);
-                        sets.push((id, v, false));
-                    }
-                }
-            }
-        });
-        self.canvas.mapping = (surface, corner);
-        for (param, value, merge) in sets {
-            let props = json!({ "node": node, "param": param, "value": value });
-            if merge {
-                self.run_merge("node.set_param", props, &format!("param {node} {param}"));
-            } else {
-                self.run("node.set_param", props);
+            painter.add(mesh);
+        }
+        // the edges, the picked surface's on top with its corners
+        let mut order: Vec<&Surface> = list.iter().collect();
+        order.sort_by_key(|s| s.n == surface);
+        for s in order {
+            let q: Vec<egui::Pos2> = s.corners.iter().map(|c| on_map(*c)).collect();
+            let picked = s.n == surface;
+            let (stroke, dot) = if picked { (egui::Stroke::new(1.5, t.accent), 4.0) } else { (egui::Stroke::new(1.0, t.fg_muted), 2.5) };
+            painter.add(egui::Shape::closed_line(q.clone(), stroke));
+            let middle = q.iter().fold(egui::Vec2::ZERO, |m, p| m + p.to_vec2() / q.len() as f32).to_pos2();
+            // on a surface of plain light the number is dark
+            let ink = if s.feed.is_none() { t.bg_panel } else { t.fg_text };
+            kit::fit_text(&painter, middle, egui::Align2::CENTER_CENTER, (s.n + 1).to_string(), Theme::mono(t.text_xs), ink, map.width());
+            for (c, p) in q.into_iter().enumerate() {
+                let on = picked && corner == Some(c);
+                painter.circle(p, if on { 5.0 } else { dot }, if on { t.accent } else { t.bg_panel }, stroke);
             }
         }
-        if close {
+        self.canvas.mapping = (surface, corner);
+        resp.drag_stopped()
+    }
+
+    /// A Mapping's editor, a window of its own: its surfaces over their pictures, large enough
+    /// to place a corner to the pixel; beside them the list of its surfaces (add one, remove
+    /// one, a quad or a triangle), the picked corner's place in numbers, and the switch that
+    /// puts the corners on the outputs, to be dragged there.
+    fn mapping_editor(&mut self, ctx: &egui::Context) {
+        const SIDE: f32 = 264.0;
+        let node = self.canvas.mapping_editor.clone().filter(|n| self.surfaces(n).is_some());
+        // the corners on the outputs first: what was moved there is in the list drawn below
+        // only while its scene is the one going out: corners nobody sees must not be dragged
+        let on_air = self.live.as_ref().is_some_and(|l| l.live_scene().is_some() && l.live_scene() == self.session.active().map(|s| s.id.as_str()));
+        self.corners_on_outputs(ctx, node.as_deref().filter(|_| self.canvas.mapping_outputs && on_air));
+        let Some(node) = node else {
+            self.canvas.mapping_editor = None;
+            return;
+        };
+        let (Some(list), Some(n)) = (self.surfaces(&node), self.session.active().and_then(|s| s.node(&node)).cloned()) else { return };
+        let outputs = self.live.as_ref().map_or(0, |l| l.shared.borrow().outputs.len());
+        let canvas = self.session.project.canvas;
+        let size = egui::vec2(canvas.width.max(1) as f32, canvas.height.max(1) as f32);
+        let t = self.theme.clone();
+        let mut sets: Vec<(String, [f32; 4], bool)> = Vec::new();
+        let (mut close, mut ends, mut on_outputs) = (false, false, self.canvas.mapping_outputs);
+        // asked for in the list: a surface added (true: a triangle), one removed, the picked
+        // one's shape (true: a triangle), the picked one back where it starts
+        let (mut add, mut remove, mut shape, mut reset) = (None, None, None, false);
+        egui::Window::new("mapping editor")
+            .id(Id::unique("mapping-editor"))
+            .title_bar(false)
+            .frame(kit::window_frame(ctx, &t))
+            .resizable(true)
+            .default_size([900.0, 460.0])
+            .min_size([560.0, 320.0])
+            // first at the canvas' left and low, clear of the preview card in its top-right corner
+            .default_pos(self.center_rect.map_or(egui::pos2(260.0, 260.0), |r| r.left_top() + egui::vec2(t.pad, 200.0)))
+            .show(ctx, |ui| {
+                kit::region(ui);
+                kit::bar(ui, &t, |ui| {
+                    ui.label(RichText::new(format!("{}  {}", icons::FRAME_CORNERS, tr!("{} · surfaces", n.name))).strong());
+                    kit::right(ui, |ui| close = kit::icon_button(ui, &t, icons::X, tr!("Close"), false).clicked());
+                });
+                // the map fills what the list beside it leaves, at the picture's shape
+                let body = ui.available_rect_before_wrap();
+                ui.allocate_rect(body, egui::Sense::hover());
+                let side = egui::Rect::from_min_max(egui::pos2(body.right() - SIDE, body.top()), body.max);
+                let room = egui::Rect::from_min_max(body.min, egui::pos2(side.left(), body.bottom())).shrink(t.pad);
+                let k = (room.width() / size.x).min(room.height() / size.y).max(0.0);
+                let map = egui::Rect::from_center_size(room.center(), size * k);
+                let resp = ui.interact(map, Id::unique("mapping-editor-map"), egui::Sense::click_and_drag());
+                ends = self.surface_map(ui, &t, &list, mapping_param(&n, "background"), map, &resp, &mut sets);
+                ui.painter().vline(side.left(), side.y_range(), egui::Stroke::new(1.0, t.line));
+                let (surface, corner) = self.canvas.mapping;
+                let picked = list.iter().find(|s| s.n == surface);
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(side.shrink(t.pad)));
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(t.gap, t.gap);
+                    kit::section(ui, &t, icons::IMAGES, tr!("SURFACES"), true, |ui| {
+                        ui.add_space(t.gap);
+                        for s in &list {
+                            ui.horizontal(|ui| {
+                                let what = if s.triangle { tr!("Triangle") } else { tr!("Quad") };
+                                let name = match &s.feed {
+                                    Some((_, from)) => format!("{} · {what} · {from}", s.n + 1),
+                                    None => format!("{} · {what}", s.n + 1),
+                                };
+                                if kit::button(ui, &t, None, &name, s.n == surface).clicked() {
+                                    self.canvas.mapping = (s.n, None);
+                                }
+                                if kit::right(ui, |ui| widgets::remove_button(ui, &t, &tr!("Remove surface {}", s.n + 1))).clicked() {
+                                    remove = Some(s.n);
+                                }
+                            });
+                        }
+                        if list.is_empty() {
+                            kit::hint(ui, &t, tr!("No surface yet: add one here, or wire a picture into an input."));
+                        }
+                        ui.add_enabled_ui(list.len() < velo_core::SURFACES, |ui| {
+                            let shown = kit::actions(ui, &t, &[(kit::Variant::Outline, Some(icons::PLUS), tr!("New quad")), (kit::Variant::Outline, Some(icons::PLUS), tr!("New triangle"))]);
+                            if shown[0].clone().on_hover_text(tr!("Add a surface of four corners: white until a picture is wired into the input of its number")).clicked() {
+                                add = Some(false);
+                            }
+                            if shown[1].clone().on_hover_text(tr!("Add a surface of three corners: white until a picture is wired into the input of its number")).clicked() {
+                                add = Some(true);
+                            }
+                        });
+                    });
+                    if let Some(s) = picked {
+                        kit::section(ui, &t, icons::FRAME_CORNERS, &tr!("SURFACE {}", s.n + 1), false, |ui| {
+                            ui.add_space(t.gap);
+                            // (a click on the shape it has already changes nothing)
+                            if let Some(i) = kit::segmented(ui, &t, usize::from(s.triangle), &[tr!("Quad"), tr!("Triangle")]) {
+                                shape = Some(i == 1).filter(|&triangle| triangle != s.triangle);
+                            }
+                            // the picked corner's place, in the picture's pixels
+                            if let Some(c) = corner.filter(|&c| c < s.corners.len()) {
+                                ui.add_space(t.gap);
+                                let w = (ui.available_width() - t.gap) / 2.0;
+                                ui.horizontal(|ui| {
+                                    let mut at = [s.corners[c][0] * size.x, s.corners[c][1] * size.y];
+                                    for (axis, label) in ["X", "Y"].into_iter().enumerate() {
+                                        let r = kit::scrub_with(ui, &t, label, egui::DragValue::new(&mut at[axis]).range(0.0..=size[axis]).speed(1.0).max_decimals(1), w);
+                                        if r.changed() {
+                                            let (param, value) = s.moved(c, [at[0] / size.x, at[1] / size.y]);
+                                            sets.push((param, value, true));
+                                        }
+                                        ends |= r.drag_stopped() || r.lost_focus();
+                                    }
+                                });
+                            } else {
+                                kit::hint(ui, &t, tr!("Pick a corner to move it, or to type where it is."));
+                            }
+                            reset = kit::ghost(ui, &t, Some(icons::ARROWS_CLOCKWISE), &tr!("Reset surface {}", s.n + 1)).clicked();
+                        });
+                    }
+                    kit::section(ui, &t, icons::MONITOR, tr!("ON THE OUTPUTS"), false, |ui| {
+                        ui.horizontal(|ui| {
+                            kit::label(ui, &t, tr!("Corners on the outputs"));
+                            kit::right(ui, |ui| kit::switch(ui, &t, &mut on_outputs, tr!("Corners on the outputs")));
+                        });
+                        kit::hint(
+                            ui,
+                            &t,
+                            if outputs == 0 {
+                                tr!("Open an output (the Output menu) to place the corners on it, looking at the thing itself.")
+                            } else if !on_air {
+                                tr!("This scene isn't the one going out: launch it to place the corners on the outputs.")
+                            } else {
+                                tr!("The corners show on every output: drag them there, looking at the thing itself. Arrows nudge the picked one a pixel (Shift: ten), Tab picks the next, Esc ends.")
+                            },
+                        );
+                    });
+                });
+            });
+        self.canvas.mapping_outputs = on_outputs;
+        self.set_surfaces(&node, sets, ends);
+        let key = format!("surfaces {node}");
+        let set = |app: &mut Self, param: String, value: [f32; 4]| app.run_merge("node.set_param", json!({ "node": node, "param": param, "value": value }), &key);
+        if let Some(triangle) = add {
+            self.run_merge("surface.add", json!({ "node": node, "triangle": triangle }), &key);
+            // the one that wasn't there, picked; a triangle's top in the middle of where a
+            // quad's top edge would be
+            if let Some(s) = self.surfaces(&node).and_then(|now| now.into_iter().find(|s| list.iter().all(|o| o.n != s.n))) {
+                if triangle {
+                    set(self, format!("top_{}", s.n + 1), [(s.top[0] + s.top[2]) / 2.0, (s.top[1] + s.top[3]) / 2.0, s.top[2], s.top[3]]);
+                }
+                self.canvas.mapping = (s.n, None);
+            }
             self.session.close_merge();
         }
+        if let Some(s) = remove {
+            self.run("surface.remove", json!({ "node": node, "surface": s + 1 }));
+        }
+        let picked = list.iter().find(|s| s.n == self.canvas.mapping.0);
+        if let (Some(triangle), Some(s)) = (shape, picked) {
+            // a triangle's top goes to the middle of the quad's top edge; back to a quad, the
+            // top-left comes out as far beyond it as the top-right is
+            let top = s.top;
+            let left = if triangle { [(top[0] + top[2]) / 2.0, (top[1] + top[3]) / 2.0] } else { [2.0 * top[0] - top[2], 2.0 * top[1] - top[3]] };
+            set(self, format!("shape_{}", s.n + 1), [if triangle { 2.0 } else { 1.0 }, 0.0, 0.0, 0.0]);
+            set(self, format!("top_{}", s.n + 1), [left[0].clamp(0.0, 1.0), left[1].clamp(0.0, 1.0), top[2], top[3]]);
+            self.canvas.mapping.1 = None;
+            self.session.close_merge();
+        }
+        if let (true, Some(s), Some(shader)) = (reset, picked, live::shader(velo_core::MAPPING, None)) {
+            // where it starts, in the shape it has
+            for id in [format!("top_{}", s.n + 1), format!("bottom_{}", s.n + 1)] {
+                let mut v = shader.controls.iter().find(|(p, _)| p.id == id).map_or([0.0; 4], |(p, _)| p.default);
+                if s.triangle && id.starts_with("top") {
+                    (v[0], v[1]) = ((v[0] + v[2]) / 2.0, (v[1] + v[3]) / 2.0);
+                }
+                set(self, id, v);
+            }
+            self.session.close_merge();
+        }
+        if close {
+            self.canvas.mapping_editor = None;
+        }
+    }
+
+    /// A Mapping's corners on the outputs, while its editor has them there (`node`; None takes
+    /// them off): what the mouse and keys did to them on an output's window since the last
+    /// frame goes through the operator the editor's own drags use, so it undoes; then the
+    /// corners as they are now are listed for the event loop, and the engine outlines them on
+    /// the outputs, the picked one larger.
+    fn corners_on_outputs(&mut self, ctx: &egui::Context, node: Option<&str>) {
+        let Some(shared) = self.live.as_ref().map(|l| l.shared.clone()) else { return };
+        let Some(node) = node else {
+            // closed most of the time: nothing to take off
+            if shared.borrow().corners.is_some() {
+                shared.borrow_mut().corners = None;
+            }
+            if let Some(live) = &mut self.live {
+                live.show_corners(None);
+            }
+            return;
+        };
+        let (moves, picked, dropped, ended, dragging) = {
+            let mut s = shared.borrow_mut();
+            let c = s.corners.get_or_insert_default();
+            (std::mem::take(&mut c.moves), c.picked.take(), std::mem::take(&mut c.dropped), std::mem::take(&mut c.ended), c.dragging)
+        };
+        // a drag starting is an undo step of its own, apart from the nudges before it
+        if dragging && !self.canvas.corner_drag {
+            self.session.close_merge();
+        }
+        self.canvas.corner_drag = dragging;
+        // the corners in the order the event loop has them: each surface's, going round
+        let handles = |list: &[Surface]| list.iter().flat_map(|s| (0..s.corners.len()).map(move |c| (s.n, c))).collect::<Vec<_>>();
+        for (i, q) in moves {
+            // read again for each move: two corners of one surface share a parameter
+            let Some(list) = self.surfaces(node) else { return };
+            if let Some(&(surface, c)) = handles(&list).get(i)
+                && let Some(s) = list.iter().find(|s| s.n == surface)
+            {
+                let (param, value) = s.moved(c, q);
+                self.run_merge("node.set_param", json!({ "node": node, "param": param, "value": value }), &format!("param {node} {param}"));
+            }
+        }
+        let Some(list) = self.surfaces(node) else { return };
+        let all = handles(&list);
+        if let Some(&at) = picked.and_then(|i| all.get(i)) {
+            self.canvas.mapping = (at.0, Some(at.1));
+        }
+        let (surface, corner) = self.canvas.mapping;
+        let canvas = self.session.project.canvas;
+        if dropped {
+            // let go by another surface's corner (six pixels of a 1080 picture): on it exactly
+            let far = |a: [f32; 2], b: [f32; 2]| ((a[0] - b[0]) * canvas.width as f32).hypot((a[1] - b[1]) * canvas.height as f32);
+            if let Some(s) = list.iter().find(|s| s.n == surface)
+                && let Some(c) = corner.filter(|&c| c < s.corners.len())
+                && let Some(o) = list.iter().filter(|o| o.n != s.n).flat_map(|o| &o.corners).find(|o| far(**o, s.corners[c]) < 6.0 * canvas.height as f32 / 1080.0)
+            {
+                let (param, value) = s.moved(c, *o);
+                self.run_merge("node.set_param", json!({ "node": node, "param": param, "value": value }), &format!("param {node} {param}"));
+            }
+            self.session.close_merge();
+        }
+        if ended {
+            self.canvas.mapping_outputs = false;
+            return self.corners_on_outputs(ctx, None);
+        }
+        {
+            let mut s = shared.borrow_mut();
+            let c = s.corners.get_or_insert_default();
+            c.points.clear();
+            c.points.extend(list.iter().flat_map(|s| s.corners.iter().copied()));
+            (c.picture, c.selected) = ([canvas.width, canvas.height], corner.and_then(|c| all.iter().position(|h| *h == (surface, c))));
+        }
+        // the picked corner as the shader counts it: four to a surface, from 1
+        let lit = corner.filter(|_| all.iter().any(|h| h.0 == surface)).map_or(0.0, |c| (4 * surface + c + 1) as f32);
+        if let Some(live) = &mut self.live {
+            live.show_corners(Some((node.to_string(), lit)));
+        }
+        // a drag on an output is seen here: at the engine's pace, not the idle interface's
+        ctx.request_repaint_after(Duration::from_millis(16));
     }
 
     /// An Image node's file: its name, what the engine made of it, a file or a folder to pick.
@@ -2973,32 +3694,45 @@ impl App {
         }
     }
 
-    /// A Mesh node's model: the .obj or .ply it draws, and why it can't draw it (no faces, or
-    /// more triangles than it takes).
+    /// A Mesh node's model: the .obj or .ply it draws or the shape picked from a menu beside it,
+    /// and why it can't draw it (no faces, or more triangles than it takes).
     fn mesh_section(&mut self, ui: &mut egui::Ui, t: &Theme, node: &str) {
         let path = self.session.active().and_then(|s| s.node(node)).and_then(|n| n.media.clone());
         let loading = path.as_ref().and_then(|_| self.live.as_ref()?.media(node));
         let failed = loading.as_ref().and_then(|l| l.get()?.as_ref().err().cloned());
         // how many triangles the file has, and how many corners the mesh got of them
         let faces = loading.as_ref().and_then(|l| l.get()?.as_ref().ok()?.model.as_ref().map(|m| (m.faces, m.mesh.len())));
-        let mut pick = false;
+        let (mut pick, mut shape) = (false, None);
         kit::section(ui, t, icons::POLYGON, tr!("MODEL"), false, |ui| {
-            let Some(path) = &path else {
-                pick = kit::drop_zone(ui, t, icons::POLYGON, tr!("Choose a 3D model"), tr!("An .obj or .ply with faces")).clicked();
-                return;
+            // a file to pick, or a shape made in Velo from a menu beside it
+            let shapes = match &path {
+                None => {
+                    pick = kit::drop_zone(ui, t, icons::POLYGON, tr!("Choose a 3D model"), tr!("An .obj or .ply with faces")).clicked();
+                    ui.add_space(t.gap);
+                    kit::actions(ui, t, &[(kit::Variant::Ghost, Some(icons::SHAPES), tr!("Shape"))]).remove(0)
+                }
+                Some(path) => {
+                    file_row(ui, t, icons::POLYGON, path);
+                    match (&failed, faces) {
+                        (Some(e), _) => kit::warning(ui, t, e),
+                        (None, Some((0, _))) => kit::warning(ui, t, tr!("It has no faces, only points: a Particles node can be born on them.")),
+                        (None, Some((n, 0))) => kit::warning(ui, t, &tr!("{} triangles: a Mesh draws {} at most.", n, velo_engine::model::MAX_TRIANGLES)),
+                        (None, _) => kit::hint(ui, t, tr!("Drawn solid and lit by a light; the camera settings turn it round. A picture wired into skin covers it. One mesh: no shadows or animation.")),
+                    };
+                    ui.add_space(t.gap);
+                    let mut shown = kit::actions(ui, t, &[(kit::Variant::Outline, Some(icons::ARROWS_CLOCKWISE), tr!("Replace…")), (kit::Variant::Outline, Some(icons::SHAPES), tr!("Shape"))]);
+                    pick = shown[0].clicked();
+                    shown.remove(1)
+                }
             };
-            file_row(ui, t, icons::POLYGON, path);
-            match (&failed, faces) {
-                (Some(e), _) => kit::warning(ui, t, e),
-                (None, Some((0, _))) => kit::warning(ui, t, tr!("It has no faces, only points: a Particles node can be born on them.")),
-                (None, Some((n, 0))) => kit::warning(ui, t, &tr!("{} triangles: a Mesh draws {} at most.", n, velo_engine::model::MAX_TRIANGLES)),
-                (None, _) => kit::hint(ui, t, tr!("Drawn solid and lit by a light; the camera settings turn it round. A picture wired into skin covers it. One mesh: no shadows or animation.")),
-            };
-            ui.add_space(t.gap);
-            pick = kit::actions(ui, t, &[(kit::Variant::Outline, Some(icons::ARROWS_CLOCKWISE), tr!("Replace…"))])[0].clicked();
+            let shapes = shapes.on_hover_text(tr!("A cube, a sphere, a torus… made in Velo: no file needed"));
+            shape = kit::choice_menu(t, &shapes, path.as_deref().and_then(shape_of), shape_names);
         });
         if let Some(picked) = pick.then(|| rfd::FileDialog::new().add_filter(tr!("3D models"), &velo_engine::model::EXTENSIONS).pick_file()).flatten() {
             self.run("node.set_media", json!({ "node": node, "media": picked.to_string_lossy() }));
+        }
+        if let Some(i) = shape {
+            self.run("node.set_media", json!({ "node": node, "media": format!("{}{}", velo_engine::model::SHAPE, velo_engine::model::SHAPES[i]) }));
         }
     }
 
@@ -3030,17 +3764,11 @@ impl App {
             };
             ui.add_space(t.gap);
             // one list to choose from: none, what plays under the layer, then what's there
-            let names: Vec<String> = sources.iter().map(|s| named(s)).collect();
             let r = kit::select(ui, t, Some(icons::BROADCAST), &current.as_deref().map_or(tr!("None").to_string(), named));
-            kit::menu(t, &r).show(|ui| {
-                let items: Vec<(&str, &str)> = std::iter::once(("", tr!("None"))).chain(names.iter().map(|s| ("", s.as_str()))).collect();
-                let chosen = current.as_ref().and_then(|c| sources.iter().position(|s| s == c)).map_or(0, |i| i + 1);
-                match kit::choose(ui, t, &items, Some(chosen)) {
-                    Some(0) => pick = Some(String::new()),
-                    Some(i) => pick = Some(sources[i - 1].clone()),
-                    None => {}
-                }
-            });
+            let chosen = current.as_ref().and_then(|c| sources.iter().position(|s| s == c)).map_or(0, |i| i + 1);
+            if let Some(i) = kit::choice_menu(t, &r, Some(chosen), || std::iter::once(tr!("None").to_string()).chain(sources.iter().map(|s| named(s)))) {
+                pick = Some(if i == 0 { String::new() } else { sources[i - 1].clone() });
+            }
         });
         if let Some(source) = pick {
             self.run("node.set_media", json!({ "node": node, "media": source }));
@@ -3319,6 +4047,8 @@ impl App {
                 tr!("Its parameters appear once the code's header is valid.")
             } else if kind == velo_core::CLOCK {
                 tr!("Follows the tempo in the top bar: a hit on every beat and a ramp through each bar. Drag an output onto a node to choose what it moves.")
+            } else if kind == velo_core::SECTION {
+                tr!("Hears where the music is in the track, bar by bar on the beat clock, and a drop within a beat. Drag an output onto a node to choose what it moves.")
             } else {
                 tr!("Coming soon: this node doesn't render yet, so what it feeds sees black.")
             };
@@ -3360,7 +4090,10 @@ impl App {
         let random = node_kind(kind).is_some_and(|k| matches!(k.category, Category::Generator | Category::Effect | Category::Composite)) && !velo_core::shows_media(kind) && kind != velo_core::MEDIA_LIST;
         let (mut shuffle, mut reset) = (false, false);
         // what's set apart from how the node came
-        let changed = shader.controls.iter().any(|(p, _)| set.get(&p.id).is_some_and(|v| *v != p.default));
+        // a Mapping's own sections set its surfaces, background and outlines: here, what its
+        // surfaces do on the beat (and Reset leaves the surfaces where they are)
+        let listed = |id: &str| kind != velo_core::MAPPING || ["chase", "flash", "trace"].iter().any(|p| id.starts_with(p));
+        let changed = shader.controls.iter().any(|(p, _)| listed(&p.id) && set.get(&p.id).is_some_and(|v| *v != p.default));
         kit::section(ui, t, icons::SLIDERS_HORIZONTAL, tr!("PARAMETERS"), first, |ui| {
             ui.horizontal(|ui| {
                 if random {
@@ -3380,8 +4113,11 @@ impl App {
             let order = magic.into_iter().chain(rest.clone().filter(choice)).chain(rest.filter(|i| !choice(i)));
             for index in order {
                 let (param, infos) = &shader.controls[index];
+                if !listed(&param.id) {
+                    continue;
+                }
                 // the loop's part is the file's timeline, not two sliders
-                if (still && matches!(param.id.as_str(), "speed" | "direction" | "cue" | "scrub")) || param.id == "loop_start" || param.id == "loop_end" {
+                if (still && matches!(param.id.as_str(), "speed" | "direction" | "cue" | "scrub" | "length" | "at_the_end")) || param.id == "loop_start" || param.id == "loop_end" {
                     continue;
                 }
                 // a Sequencer's steps past the ones it plays
@@ -3428,15 +4164,12 @@ impl App {
                             kit::segmented_with(ui, t, at, &choices)
                         } else {
                             let r = kit::select_named(ui, t, i18n::t(infos[0].name), choices[at]);
-                            let mut picked = None;
-                            if !learn_on {
-                                kit::menu(t, &r).show(|ui| {
-                                    let items: Vec<(&str, &str)> = choices.iter().map(|c| ("", *c)).collect();
-                                    picked = kit::choose(ui, t, &items, Some(at));
-                                });
-                            }
+                            let picked = if learn_on { None } else { kit::choice_menu(t, &r, Some(at), || choices) };
                             (picked, r)
                         };
+                        if param.id == "length" && velo_core::shows_media(kind) {
+                            r.clone().on_hover_text(tr!("A pass through the loop in this many bars of the beat clock, starting on a bar: Speed waits while it's set"));
+                        }
                         let target = Target::Param { node: node.to_string(), param: param.id.clone() };
                         if learn_on || waiting.as_ref() == Some(&target) {
                             widgets::learn_ring(ui, t, r.rect, waiting.as_ref() == Some(&target));
@@ -3648,7 +4381,7 @@ impl App {
         // one undo step
         if reset {
             let key = format!("reset {node}");
-            for (param, _) in shader.controls.iter().filter(|(p, _)| set.get(&p.id).is_some_and(|v| *v != p.default)) {
+            for (param, _) in shader.controls.iter().filter(|(p, _)| listed(&p.id) && set.get(&p.id).is_some_and(|v| *v != p.default)) {
                 self.run_merge("node.set_param", json!({ "node": node, "param": param.id, "value": param.default }), &key);
             }
             self.session.close_merge();
@@ -3665,14 +4398,7 @@ impl App {
                 Ask::Unassign(i) => maps_ops.push(("macro.unassign", json!({ "index": i, "node": node, "param": id }), None)),
             }
         }
-        for (param, value, merge) in edits {
-            let props = json!({ "node": node, "param": param, "value": value });
-            if merge {
-                self.run_merge("node.set_param", props, &format!("param {node} {param}"));
-            } else {
-                self.run("node.set_param", props);
-            }
-        }
+        self.set_surfaces(node, edits, false);
         for (key, v) in slides {
             self.set_param(node, &key, v, &format!("param {node} {key}"));
         }
@@ -3811,6 +4537,10 @@ pub(crate) fn source_label(id: &str) -> &'static str {
         "beat" => tr!("Beat"),
         "bar_phase" | "bar" => tr!("Bar"),
         "melody" => tr!("Melody"),
+        "drop" => tr!("Drop"),
+        "build" => tr!("Build"),
+        "breakdown" => tr!("Breakdown"),
+        "chill" => tr!("Chill"),
         _ => tr!("Unknown source"),
     }
 }
@@ -3847,9 +4577,21 @@ fn file_row(ui: &mut egui::Ui, t: &Theme, icon: &str, path: &str) {
     let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.control_h), egui::Sense::hover());
     ui.painter().rect_filled(row, t.radius_sm, t.bg_field);
     kit::icon_at(ui.painter(), egui::pos2(row.left() + t.pad + 7.0, row.center().y), icon, 15.0, t.accent);
-    let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    let file = || std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    let name = shape_of(path).map_or_else(file, |i| shape_names()[i].to_string());
     kit::fit_text(ui.painter(), egui::pos2(row.left() + t.pad + 22.0, row.center().y), egui::Align2::LEFT_CENTER, name, t.body(), t.fg_text, row.width() - 2.0 * t.pad - 22.0);
     resp.on_hover_text(path);
+}
+
+/// The shapes a Mesh or Particles node takes instead of a file, in
+/// [`velo_engine::model::SHAPES`]' order, as the interface names them.
+fn shape_names() -> [&'static str; velo_engine::model::SHAPES.len()] {
+    [tr!("Cube"), tr!("Sphere"), tr!("Torus"), tr!("Cylinder"), tr!("Cone"), tr!("Icosahedron"), tr!("Plane")]
+}
+
+/// Which of [`shape_names`] a node's file is, if it's a shape.
+fn shape_of(path: &str) -> Option<usize> {
+    path.strip_prefix(velo_engine::model::SHAPE).and_then(|s| velo_engine::model::SHAPES.iter().position(|n| *n == s))
 }
 
 /// What a node is, in a word: a generator, an effect, a signal…
@@ -3867,6 +4609,41 @@ fn param_name(node: &velo_core::Node, key: &str) -> String {
     let (param, axis) = key.split_once('.').map_or((key, None), |(p, a)| (p, Some(a)));
     let info = live::shader(&node.kind, node.code.as_deref()).and_then(|s| s.controls.iter().find(|(p, _)| p.id == param)).and_then(|(_, infos)| infos.get(usize::from(axis == Some("y"))));
     info.map_or_else(|| key.to_string(), |i| i18n::t(i.name).to_string())
+}
+
+/// One of a Mapping's surfaces that are there, as its editors draw and move it.
+struct Surface {
+    /// Its number, from 0: its input's, and its parameters' less one.
+    n: usize,
+    triangle: bool,
+    /// Its `top_n` and `bottom_n`, as the shader reads them.
+    top: [f32; 4],
+    bottom: [f32; 4],
+    /// Its corners going round, in 0..1 of the picture: a quad's top-left, top-right,
+    /// bottom-right and bottom-left; a triangle's top, bottom-right and bottom-left.
+    corners: Vec<[f32; 2]>,
+    /// The node wired into its input: its id and its name.
+    feed: Option<(String, String)>,
+}
+
+impl Surface {
+    /// The parameter that holds corner `c`, and its value with the corner at `q` (kept on the
+    /// picture).
+    fn moved(&self, c: usize, q: [f32; 2]) -> (String, [f32; 4]) {
+        // the corner among a quad's four: top_n holds the first two, bottom_n the bottom-left
+        // then the bottom-right
+        let slot = if self.triangle { [0, 2, 3][c] } else { c };
+        let (name, mut v) = if slot < 2 { ("top", self.top) } else { ("bottom", self.bottom) };
+        let at = if slot == 1 || slot == 2 { 2 } else { 0 };
+        (v[at], v[at + 1]) = (q[0].clamp(0.0, 1.0), q[1].clamp(0.0, 1.0));
+        (format!("{name}_{}", self.n + 1), v)
+    }
+}
+
+/// A Mapping node's parameter: as set, else as its shader starts it.
+fn mapping_param(n: &velo_core::Node, id: &str) -> [f32; 4] {
+    let start = || live::shader(velo_core::MAPPING, None).and_then(|s| s.controls.iter().find(|(p, _)| p.id == id).map(|(p, _)| p.default));
+    n.params.get(id).copied().or_else(start).unwrap_or_default()
 }
 
 /// A mapping's source by name: a shared one's, or a signal node's ("Audio In · Kick").
@@ -3907,6 +4684,13 @@ impl App {
         let ctx = ui.ctx().clone();
         self.info = std::mem::take(&mut self.info_next);
         self.handle_keys(&ctx);
+        if let Some(names) = self.canvas.copied.take() {
+            ctx.copy_text(names);
+        }
+        // the toast's Find on a project opened with files missing
+        if self.toast.as_mut().is_some_and(|t| t.acted.take_if(|a| *a == "missing").is_some()) {
+            self.find_missing_dialog();
+        }
         self.midi_frame(ctx.input(|i| i.time));
         self.follow_music();
         // pictures dropped on the AI panel go with its next message; ISF shaders dropped on the
@@ -3998,6 +4782,7 @@ impl App {
         self.node_menu(&ctx);
         self.preferences(&ctx);
         self.code_editor(&ctx);
+        self.mapping_editor(&ctx);
         self.shortcut_sheet(&ctx);
         self.rename_dialog(&ctx);
         self.palette_ui(&ctx);
@@ -4025,34 +4810,126 @@ mod projection_tests {
 
     #[test]
     fn an_outputs_projection_is_kept_with_the_preferences() {
-        let pin = velo_engine::Projection { corners: [[0.1, 0.0], [0.9, 0.05], [1.0, 1.0], [0.0, 0.95]], masks: vec![vec![[0.0, 0.0], [0.2, 0.0], [0.0, 0.3]]], soft: 0.02, crop: [0.5, 0.0, 0.5, 1.0], turn: 3 };
+        let mut pin = velo_engine::Projection {
+            corners: [[0.1, 0.0], [0.9, 0.05], [1.0, 1.0], [0.0, 0.95]],
+            masks: vec![vec![[0.0, 0.0], [0.2, 0.0], [0.0, 0.3]]],
+            soft: 0.02,
+            crop: [0.5, 0.0, 0.5, 1.0],
+            turn: 3,
+            blend: [0.0, 0.15, 0.0, 0.0],
+            gamma: 2.4,
+            ..Default::default()
+        };
+        pin.grid[4] = [0.5, 0.42];
         let mut settings = Settings::default();
         settings.projections.insert("EPSON PJ".into(), pin.clone());
+        // a stage window on the projector and a plain window open as Velo quit
+        settings.outputs = vec!["EPSON PJ".into(), String::new()];
         let back: Settings = ron::from_str(&ron::to_string(&settings).expect("saves")).expect("reads back");
         assert_eq!(back.projections.get("EPSON PJ"), Some(&pin));
-        // preferences from before projections: none, every output drawn straight
-        assert!(ron::from_str::<Settings>("(lead_ms: 40.0)").expect("reads").projections.is_empty());
+        assert_eq!(back.outputs.iter().map(|k| crate::host::target(k)).collect::<Vec<_>>(), [crate::host::Target::Display("EPSON PJ".into()), crate::host::Target::Window]);
+        // preferences from before projections: none, every output drawn straight, and none opens
+        let old = ron::from_str::<Settings>("(lead_ms: 40.0)").expect("reads");
+        assert!(old.projections.is_empty() && old.outputs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod heavy_tests {
+    use super::heavy;
+
+    #[test]
+    fn a_scene_is_heavy_past_three_quarters_of_a_frame_at_the_outputs_rate() {
+        // 60 Hz: 16.7 ms a frame, 12.5 of it the scene's
+        assert!(!heavy(12.0, 60.0) && heavy(13.0, 60.0));
+        // the same scene on a 120 Hz output: 6.25 ms
+        assert!(heavy(7.0, 120.0) && !heavy(6.0, 120.0));
+        assert!(!heavy(0.0, 0.0), "a rate of 0 divides nothing by zero");
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    #[test]
+    fn a_files_time_is_its_date_and_clock() {
+        assert_eq!(super::civil(0), "1970-01-01 00.00.00");
+        assert_eq!(super::civil(946_684_799), "1999-12-31 23.59.59");
+        assert_eq!(super::civil(1_709_210_096), "2024-02-29 12.34.56", "a leap day");
+        assert_eq!(super::civil(1_796_420_467), "2026-12-04 21.41.07");
     }
 }
 
 #[cfg(test)]
 mod pilot_tests {
-    use super::{Arc, Hush, Layer, Pilot, Scene, next_turn};
+    use super::{Arc, Hush, Layer, Measure, Measuring, Pilot, Scene, next_turn};
+    use std::collections::BTreeMap;
 
     #[test]
     fn the_autopilot_takes_turns_among_the_scenes_left_in() {
         let scene = |id: &str, layer: Layer, manual: bool| Scene { id: id.into(), layer, manual, ..Default::default() };
         let scenes = [scene("a", Layer::Scene, false), scene("t", Layer::Top, false), scene("b", Layer::Scene, false), scene("m", Layer::Scene, true), scene("c", Layer::Scene, false)].map(Arc::new);
-        assert_eq!(next_turn(&scenes, Some("a"), None).as_deref(), Some("b"), "past the layer");
-        assert_eq!(next_turn(&scenes, Some("c"), None).as_deref(), Some("a"), "past the one left out, round to the first");
-        assert_eq!(next_turn(&scenes, Some("m"), None).as_deref(), Some("a"), "from a scene out of the turns: the first");
+        let none = BTreeMap::new();
+        let next = |scenes: &[Arc<Scene>], now, random| next_turn(scenes, now, random, &none, 60.0);
+        assert_eq!(next(&scenes, Some("a"), None).as_deref(), Some("b"), "past the layer");
+        assert_eq!(next(&scenes, Some("c"), None).as_deref(), Some("a"), "past the one left out, round to the first");
+        assert_eq!(next(&scenes, Some("m"), None).as_deref(), Some("a"), "from a scene out of the turns: the first");
         for r in [0.0, 0.3, 0.6, 0.99] {
-            let next = next_turn(&scenes, Some("b"), Some(r)).unwrap();
-            assert!(next != "b" && ["a", "c"].contains(&next.as_str()), "{r}: {next}");
+            let n = next(&scenes, Some("b"), Some(r)).unwrap();
+            assert!(n != "b" && ["a", "c"].contains(&n.as_str()), "{r}: {n}");
         }
-        assert_eq!(next_turn(&scenes[..2], Some("a"), None), None, "one scene and a layer: nothing to turn to");
+        assert_eq!(next(&scenes[..2], Some("a"), None), None, "one scene and a layer: nothing to turn to");
         let quiet = [scene("a", Layer::Scene, false), Scene { silence: true, ..scene("q", Layer::Scene, false) }, scene("b", Layer::Scene, false)].map(Arc::new);
-        assert_eq!(next_turn(&quiet, Some("a"), None).as_deref(), Some("b"), "the silence scene takes no turn");
+        assert_eq!(next(&quiet, Some("a"), None).as_deref(), Some("b"), "the silence scene takes no turn");
+    }
+
+    #[test]
+    fn measuring_walks_the_editor_through_every_scene_and_averages_a_settled_second() {
+        let mut m = Measure::new(vec!["a".into(), "b".into(), "c".into()], Some("b".into()));
+        assert_eq!(m.step(Some("b"), None, 0.0), Measuring::Edit("a".into()), "the first scene first");
+        assert_eq!(m.step(Some("a"), None, 0.1), Measuring::Wait, "not timed yet");
+        // timed from 1.0: the first quarter second is left out, then a second averaged
+        assert_eq!(m.step(Some("a"), Some(("a", 99.0)), 1.0), Measuring::Wait);
+        assert_eq!(m.step(Some("a"), Some(("a", 4.0)), 1.5), Measuring::Wait);
+        assert_eq!(m.step(Some("a"), Some(("a", 6.0)), 2.25), Measuring::Measured("a".into(), 5.0));
+        assert_eq!(m.step(Some("a"), Some(("a", 6.0)), 2.3), Measuring::Edit("b".into()));
+        // b never builds: passed over after a while, unmeasured
+        assert_eq!(m.step(Some("b"), None, 5.0), Measuring::Wait);
+        assert_eq!(m.step(Some("b"), None, 2.3 + Measure::GIVE_UP + 0.1), Measuring::Wait);
+        assert_eq!(m.step(Some("b"), None, 13.0), Measuring::Edit("c".into()));
+        // the editor moved away by hand: put back
+        assert_eq!(m.step(Some("a"), None, 13.1), Measuring::Edit("c".into()));
+        assert_eq!(m.step(Some("c"), Some(("c", 2.0)), 14.0), Measuring::Wait);
+        assert_eq!(m.step(Some("c"), Some(("c", 2.0)), 15.3), Measuring::Measured("c".into(), 2.0));
+        assert_eq!(m.step(Some("c"), None, 15.4), Measuring::Done);
+        assert_eq!((m.done, m.total, m.back.as_deref()), (vec!["a".to_string(), "c".to_string()], 3, Some("b")));
+        // a gap in the timings (built again once its files loaded) starts them over
+        let mut m = Measure::new(vec!["x".into()], None);
+        m.step(None, None, 0.0);
+        m.step(Some("x"), Some(("x", 1.0)), 1.0);
+        m.step(Some("x"), Some(("x", 1.0)), 1.5);
+        assert_eq!(m.step(Some("x"), None, 1.6), Measuring::Wait, "built again");
+        m.step(Some("x"), Some(("x", 9.0)), 2.0);
+        m.step(Some("x"), Some(("x", 9.0)), 2.3);
+        assert_eq!(m.step(Some("x"), Some(("x", 9.0)), 3.3), Measuring::Measured("x".into(), 9.0), "only the graph timed after it");
+    }
+
+    #[test]
+    fn the_autopilot_passes_over_scenes_heavy_here_unless_all_are() {
+        let scenes = ["a", "b", "c", "d"].map(|id| Arc::new(Scene { id: id.into(), ..Default::default() }));
+        // at 60 Hz a scene may take 12.5 ms; c was measured at 20, b at 5, d never
+        let costs = BTreeMap::from([("b".to_string(), 5.0), ("c".to_string(), 20.0)]);
+        assert_eq!(next_turn(&scenes, Some("b"), None, &costs, 60.0).as_deref(), Some("d"), "past the heavy one");
+        assert_eq!(next_turn(&scenes, Some("b"), None, &costs, 30.0).as_deref(), Some("c"), "at 30 Hz it isn't heavy");
+        for r in [0.0, 0.3, 0.6, 0.99] {
+            let n = next_turn(&scenes, Some("a"), Some(r), &costs, 60.0).unwrap();
+            assert!(["b", "d"].contains(&n.as_str()), "{r}: {n}");
+        }
+        // every other one heavy: as if none were
+        let costs = BTreeMap::from([("b".to_string(), 20.0), ("c".to_string(), 20.0), ("d".to_string(), 20.0)]);
+        assert_eq!(next_turn(&scenes, Some("a"), None, &costs, 60.0).as_deref(), Some("b"));
+        assert_eq!(next_turn(&scenes, Some("a"), Some(0.99), &costs, 60.0).as_deref(), Some("d"));
+        // only the one going out light: still a turn, to a heavy one
+        assert_eq!(next_turn(&scenes[..2], Some("a"), None, &costs, 60.0).as_deref(), Some("b"));
     }
 
     #[test]
@@ -4192,64 +5069,41 @@ mod pilot_tests {
 }
 
 #[cfg(test)]
+fn test_node(id: &str, kind: &str, name: &str) -> velo_core::Node {
+    velo_core::Node { id: id.into(), kind: kind.into(), name: name.into(), ..Default::default() }
+}
+
+#[cfg(test)]
 impl App {
     /// An app with no window and nothing on disk, motion off: for the headless UI tests.
     pub fn for_tests() -> Self {
         let settings = Settings { reduce_motion: true, ..Default::default() };
-        Self {
-            restarted: None,
-            pilot: Pilot::default(),
-            session: Session::default(),
-            theme: settings.effective_theme(),
-            restyle: false,
-            settings,
-            canvas: canvas::State::default(),
-            center_rect: None,
-            palette: None,
-            show_settings: false,
-            show_help: false,
-            rename: None,
-            editing: None,
-            watch: files::Watch::default(),
-            agent: agent::Agent::default(),
-            chat: chat::Chat::default(),
-            gens: imagegen::Gens::default(),
-            osc: None,
-            osc_out: osc::Out::default(),
-            osc_heard: HashMap::new(),
-            auto: shell::Auto::default(),
-            frame_times: std::collections::VecDeque::new(),
-            info: String::new(),
-            info_next: String::new(),
-            toast: None,
-            updates: update::Updates::default(),
-            specimen: None,
-            cpu: Cpu::default(),
-            usage: usage::Usage::new(),
-            splash: None,
-            splash_from: None,
-            splash_bar: 0.0,
-            live: None,
-            midi: midi::Midi::default(),
-            learn: midi::Learn::default(),
-            assigning: None,
-            space: None,
-            demo_drop: None,
-            reel: None,
-            start: false,
-            painted: Instant::now(),
-            waited: 0.0,
-            file: None,
-            saved: Project::default(),
-            autosaved: Project::default(),
-            last_autosave: 0.0,
-            autosaving: None,
-            pending: None,
-            quitting: None,
-            recovery: None,
-            recording: None,
-            ffmpeg: ffmpeg::Fetch::default(),
-            hidden_pass: None,
+        let theme = settings.effective_theme();
+        Self::base(settings, theme, midi::Midi::default, None)
+    }
+}
+
+impl App {
+    /// The projections as adjusted on the output, and the outputs open, kept with the preferences.
+    fn keep_outputs(&mut self) {
+        // the projections as adjusted on the output, kept with the preferences once a drag ends
+        if let Some(live) = &self.live {
+            let mut shared = live.shared.borrow_mut();
+            if shared.adjust.is_none_or(|a| !a.dragging) && shared.projections != self.settings.projections {
+                self.settings.projections.clone_from(&shared.projections);
+            }
+            // and the outputs open, to open again at the next start: one closed by hand is
+            // forgotten, one whose display went (unplugged, or not there at the start) is kept
+            if shared.outputs != self.outputs_seen || !shared.closed.is_empty() {
+                self.outputs_seen.clone_from(&shared.outputs);
+                let closed = std::mem::take(&mut shared.closed);
+                self.settings.outputs.retain(|k| !closed.contains(k));
+                for key in shared.outputs.iter().map(host::key) {
+                    if !self.settings.outputs.iter().any(|k| k == key) {
+                        self.settings.outputs.push(key.to_string());
+                    }
+                }
+            }
         }
     }
 }
@@ -4279,13 +5133,7 @@ impl eframe::App for App {
         self.chat_poll();
         self.poll_generations(ctx);
         self.poll_updates(ctx);
-        // the projections as adjusted on the output, kept with the preferences once a drag ends
-        if let Some(live) = &self.live {
-            let shared = live.shared.borrow();
-            if shared.adjust.is_none_or(|a| !a.dragging) && shared.projections != self.settings.projections {
-                self.settings.projections.clone_from(&shared.projections);
-            }
-        }
+        self.keep_outputs();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -4371,12 +5219,12 @@ impl eframe::App for App {
             reel.frame(&ctx, picture, output);
         }
         // live: at the preview's rate (it comes at most every 16 ms) while it shows, always while the
-        // autopilot hears every frame for drops or Link leads the beat; else a few frames a second
-        // (the cards' pictures, the beat dot), fewer behind another app. At rest a frame a second,
-        // for the autosave check. MIDI, OSC and the agent wake it at once.
+        // autopilot (or Beat 1 on drops) hears every frame for drops or Link leads the beat; else a
+        // few frames a second (the cards' pictures, the beat dot), fewer behind another app. At rest
+        // a frame a second, for the autosave check. MIDI, OSC and the agent wake it at once.
         let focused = ctx.input(|i| i.focused);
         match &self.live {
-            Some(live) if self.settings.autopilot.on || live.link_peers().is_some() => ctx.request_repaint_after(Duration::from_millis(16)),
+            Some(live) if self.settings.autopilot.on || (self.settings.beat_one_on_drops && self.settings.auto_bpm) || live.link_peers().is_some() => ctx.request_repaint_after(Duration::from_millis(16)),
             Some(live) if live.picture().is_some() && self.preview_wanted() => kit::animate(&ctx),
             Some(_) => ctx.request_repaint_after(Duration::from_millis(if focused { 100 } else { 250 })),
             None => ctx.request_repaint_after(Duration::from_secs(1)),
@@ -4428,6 +5276,13 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // a screenshot run dresses the preferences up (VELO_DEMO_PIN's leaning projection, the
+        // compact scenes): kept, they would be the user's own at the next start
+        if std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("VELO_DEMO_")) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| eprintln!("velo: a VELO_DEMO_ run, the preferences aren't saved"));
+            return;
+        }
         eframe::set_value(storage, "settings", &self.settings);
     }
 
@@ -4442,6 +5297,18 @@ impl eframe::App for App {
             live.record(None);
             let asked = std::time::Instant::now();
             while live.engine.status.recorded.lock().is_ok_and(|r| r.is_none()) && asked.elapsed() < std::time::Duration::from_secs(60) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        // a replay's segments go with it, once its ffmpeg (and a save under way) let go of them
+        if let Some(replay) = self.replay.take() {
+            let dir = replay.dir.clone();
+            if let Some(live) = &mut self.live {
+                live.record(None);
+            }
+            drop(replay);
+            let asked = std::time::Instant::now();
+            while dir.exists() && asked.elapsed() < std::time::Duration::from_secs(10) {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }

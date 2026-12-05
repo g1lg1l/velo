@@ -130,11 +130,6 @@ impl Media {
         self.ends.len()
     }
 
-    /// A Hap Q movie: its texels hold scaled YCoCg, the Image shader turns them to RGB.
-    pub fn ycocg(&self) -> bool {
-        self.movie.as_ref().is_some_and(|m| m.format == Format::YCoCg)
-    }
-
     /// A frame more, ending at `end`: as big as the first, within the budget.
     fn push(&mut self, picture: image::RgbaImage, end: f64) -> Result<(), String> {
         let size = [picture.width(), picture.height()];
@@ -389,6 +384,23 @@ pub fn playhead(secs: f64, from: f64, span: f64, direction: i32) -> f64 {
     }
 }
 
+/// How many seconds of the clock playback started `from` seconds into a loop `span` long takes,
+/// as [`playhead`] plays it, to come to the loop's end: its end going forward, its start going
+/// back (a whole loop from its start, which going back is its end), its start again there and
+/// back. A part with no length never ends.
+pub fn pass(from: f64, span: f64, direction: i32) -> f64 {
+    if span <= 1e-6 {
+        return f64::INFINITY;
+    }
+    let from = from.rem_euclid(span);
+    match direction {
+        1 if from > 0.0 => from,
+        1 => span,
+        2 => 2.0 * span - from,
+        _ => span - from,
+    }
+}
+
 /// How an Image node's file plays this frame: its parameters as they stand (mappable like any).
 #[derive(Clone, Copy, Debug)]
 pub struct Transport {
@@ -403,11 +415,19 @@ pub struct Transport {
     /// Where in the loop playback runs from (0..1 of it), added to the clock: at speed 0 it is the
     /// playhead, otherwise the clock plays on from wherever it puts it.
     pub scrub: f32,
+    /// 0: the loop plays at `speed`; 1 to 6: a pass through it lasts 1, 2, 4, 8, 16 or 32 bars of
+    /// the beat clock, `speed` aside.
+    pub length: i32,
+    /// At the loop's end: go round (0), hold its last frame (1), or stop, showing nothing (2).
+    pub end: i32,
+    /// The beat clock: beats counted so far, and the tempo.
+    pub beats: f64,
+    pub bpm: f32,
 }
 
 impl Default for Transport {
     fn default() -> Self {
-        Self { speed: 1.0, window: (0.0, 1.0), direction: 0, cue: 0.0, scrub: 0.0 }
+        Self { speed: 1.0, window: (0.0, 1.0), direction: 0, cue: 0.0, scrub: 0.0, length: 0, end: 0, beats: 0.0, bpm: 120.0 }
     }
 }
 
@@ -418,15 +438,21 @@ pub struct Playing {
     pub speed: Option<usize>,
     /// Its `loop_start` and `loop_end` parameters' indices: the part of the clip that loops.
     pub range: Option<(usize, usize)>,
-    /// Its `direction`, `cue` and `scrub` parameters' indices.
-    pub transport: Option<[usize; 3]>,
+    /// Its `direction`, `cue`, `scrub`, `length` and `at_the_end` parameters' indices.
+    pub transport: [Option<usize>; 5],
+    /// Its `_stop` parameter's index: the engine sets it once playback has stopped at its end.
+    pub stop: Option<usize>,
     pub media: Arc<Media>,
     pub texture: wgpu::Texture,
+    pub(crate) alpha: Option<wgpu::Texture>,
     shown: usize,
     /// Seconds of the clock (at its speed) since playback started, or was cued last.
     at: f64,
     /// Whether `cue` was past a half the last frame: it cues again once it has come back down.
     cued: bool,
+    /// The beat a pass of a `length` in bars started on: the last cue's (true), else the bar a
+    /// pass that ends began in (false; dropped once it loops again), else the clock's own bars.
+    origin: Option<(f64, bool)>,
     /// A movie's reader, on its own thread.
     reader: Option<(Arc<Reader>, std::thread::Thread)>,
     /// What its frames go up through (a reader's are staged on its own thread).
@@ -460,44 +486,76 @@ const COPYING: u8 = 2;
 /// movies playing). None is made per frame.
 struct Uploads {
     buffers: [(wgpu::Buffer, Arc<AtomicU8>); 3],
+    layout: FrameLayout,
+}
+
+/// Both planes share a staging buffer so a skipped frame always skips its alpha too.
+#[derive(Clone, Copy)]
+struct FrameLayout {
     row: usize,
+    alpha_row: usize,
     rows: u32,
 }
 
+impl FrameLayout {
+    fn planes(self) -> impl Iterator<Item = (usize, usize)> {
+        [self.row, self.alpha_row].into_iter().filter(|&row| row != 0).map(|row| (row, row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)))
+    }
+
+    fn buffer(self, device: &wgpu::Device, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        let size = self.planes().map(|(_, padded)| padded as u64 * u64::from(self.rows)).sum();
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame upload"), size, usage: usage | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true })
+    }
+
+    fn stage(self, buffer: &wgpu::Buffer, bytes: &[u8]) -> Option<()> {
+        // a frame longer than its blocks (padding after them) plays; a short one doesn't
+        let mut bytes = bytes.get(..(self.row + self.alpha_row) * self.rows as usize)?;
+        let mut offset = 0;
+        {
+            let mut view = buffer.slice(..).get_mapped_range_mut().ok()?;
+            for (row, padded) in self.planes() {
+                let (plane, rest) = bytes.split_at(row * self.rows as usize);
+                for line in plane.chunks_exact(row) {
+                    view.slice(offset..offset + row).copy_from_slice(line);
+                    offset += padded;
+                }
+                bytes = rest;
+            }
+        }
+        buffer.unmap();
+        Some(())
+    }
+
+    fn copy(self, device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer, texture: &wgpu::Texture, alpha: Option<&wgpu::Texture>) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut offset = 0;
+        for ((_, padded), plane) in self.planes().zip(std::iter::once(texture).chain(alpha)) {
+            let layout = wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(padded as u32), rows_per_image: Some(self.rows) };
+            encoder.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer, layout }, plane.as_image_copy(), plane.size());
+            offset += padded as u64 * u64::from(self.rows);
+        }
+        queue.submit([encoder.finish()]);
+    }
+}
+
 impl Uploads {
-    fn new(device: &wgpu::Device, (row, rows): (usize, u32)) -> Self {
-        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let buffer = || device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame upload"), size: (padded * rows as usize) as u64, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
-        Self { buffers: std::array::from_fn(|_| (buffer(), Arc::new(AtomicU8::new(WRITABLE)))), row, rows }
+    fn new(device: &wgpu::Device, layout: FrameLayout) -> Self {
+        Self { buffers: std::array::from_fn(|_| (layout.buffer(device, wgpu::BufferUsages::MAP_WRITE), Arc::new(AtomicU8::new(WRITABLE)))), layout }
     }
 
     /// `bytes` (rows of `row` bytes) into a free buffer, unmapped for the copy: which one, or
     /// none while all three are in use (the frame is skipped).
     fn put(&self, bytes: &[u8]) -> Option<usize> {
-        let bytes = bytes.get(..self.row * self.rows as usize)?;
         let i = self.buffers.iter().position(|(_, state)| state.load(Relaxed) == WRITABLE)?;
-        let buffer = &self.buffers[i].0;
-        let padded = self.row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        {
-            let Ok(mut view) = buffer.slice(..).get_mapped_range_mut() else { return None };
-            for (r, line) in bytes.chunks_exact(self.row).enumerate() {
-                view.slice(r * padded..r * padded + self.row).copy_from_slice(line);
-            }
-        }
-        buffer.unmap();
+        self.layout.stage(&self.buffers[i].0, bytes)?;
         self.buffers[i].1.store(FULL, Relaxed);
         Some(i)
     }
 
     /// Buffer `i`'s frame copied into `texture` (one submit), then mapped again for the next:
     /// free once the GPU is done with it (the render thread's poll says so).
-    fn copy(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, i: usize) {
-        let buffer = &self.buffers[i].0;
-        let padded = self.row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded as u32), rows_per_image: Some(self.rows) };
-        encoder.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer, layout }, texture.as_image_copy(), texture.size());
-        queue.submit([encoder.finish()]);
+    fn copy(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, alpha: Option<&wgpu::Texture>, i: usize) {
+        self.layout.copy(device, queue, &self.buffers[i].0, texture, alpha);
         self.release(i);
     }
 
@@ -508,21 +566,6 @@ impl Uploads {
         let state = state.clone();
         buffer.map_async(wgpu::MapMode::Write, .., move |r| state.store(if r.is_ok() { WRITABLE } else { COPYING }, Relaxed));
     }
-}
-
-/// `bytes` (`rows` of `row` bytes) in a buffer of their own, rows padded as a copy to a texture
-/// takes them: made where the frame was read, so no thread that renders copies it.
-fn staged(device: &wgpu::Device, bytes: &[u8], row: usize, rows: u32) -> Option<wgpu::Buffer> {
-    let bytes = bytes.get(..row * rows as usize)?;
-    let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame upload"), size: (padded * rows as usize) as u64, usage: wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
-    if let Ok(mut view) = buffer.slice(..).get_mapped_range_mut() {
-        for (r, line) in bytes.chunks_exact(row).enumerate() {
-            view.slice(r * padded..r * padded + row).copy_from_slice(line);
-        }
-    }
-    buffer.unmap();
-    Some(buffer)
 }
 
 impl Playing {
@@ -539,7 +582,7 @@ impl Playing {
             (None, None) if media.live.is_some() => (wgpu::TextureFormat::Bgra8Unorm, media.size),
             (None, None) => (wgpu::TextureFormat::Rgba8Unorm, media.size),
         };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let desc = wgpu::TextureDescriptor {
             label: Some("image"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -549,14 +592,16 @@ impl Playing {
             // (a copy out too: a graph built again takes the frame on show)
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
-        let mut playing = Self { node, speed, range: None, transport: None, media, texture, shown: 0, at: 0.0, cued: false, reader: None, device: device.clone(), scratch: Vec::new() };
+        };
+        let texture = device.create_texture(&desc);
+        let alpha = media.movie.as_ref().filter(|m| m.format == Format::YCoCgAlpha).map(|_| device.create_texture(&wgpu::TextureDescriptor { format: Format::Bc4.texture(), ..desc }));
+        let mut playing = Self { node, speed, range: None, transport: [None; 5], stop: None, media, texture, alpha, shown: 0, at: 0.0, cued: false, origin: None, reader: None, device: device.clone(), scratch: Vec::new() };
         // a movie's first frame now, the rest on the reader's thread as they come due
         let mut first = Vec::new();
         match (&playing.media.movie, &playing.media.video) {
             (Some(movie), _) => {
                 if let Ok(mut file) = std::fs::File::open(&movie.path)
-                    && movie.read(&mut file, 0, &mut Vec::new(), &mut first).is_ok()
+                    && movie.read(&mut file, 0, &mut Vec::new(), &mut first) == Ok(movie.format)
                 {
                     playing.upload_staged(device, queue, &first);
                 }
@@ -575,7 +620,7 @@ impl Playing {
             }
         }
         if playing.media.count() > 1 {
-            let uploads = Uploads::new(device, playing.rows());
+            let uploads = Uploads::new(device, playing.layout());
             let (shared, media) = (Arc::new(Reader { want: AtomicUsize::new(0), ready: Mutex::new((0, 0, false)), stop: AtomicBool::new(false), uploads, seam: [usize::MAX, usize::MAX].map(AtomicUsize::new) }), playing.media.clone());
             let thread = {
                 let shared = shared.clone();
@@ -586,9 +631,6 @@ impl Playing {
         playing
     }
 
-    /// `dt` seconds later as `t` says (its speed, direction, the part looped, a cue, a scrub): the
-    /// frame due, if it changed. A movie's frame is read ahead, for the next frame; one that isn't
-    /// read yet waits a frame.
     /// Whether the reader has a frame waiting: what a test waits for instead of the clock.
     #[cfg(test)]
     pub fn ready(&self) -> bool {
@@ -601,32 +643,60 @@ impl Playing {
         self.shown
     }
 
-    pub fn step(&mut self, queue: &wgpu::Queue, dt: f32, t: Transport) {
+    /// `dt` seconds later as `t` says (its speed or length in bars, direction, the part looped,
+    /// a cue, a scrub, what happens at the end): the frame due, if it changed, and whether it has
+    /// stopped at its end. A movie's frame is read ahead, for the next frame; one that isn't read
+    /// yet waits a frame.
+    pub fn step(&mut self, queue: &wgpu::Queue, dt: f32, t: Transport) -> bool {
         // a live source's newest frame, if one came since the last: never waited for
         if let Some(feed) = self.media.live.clone() {
             if feed.take(&mut self.scratch) {
                 self.upload(queue, &self.scratch);
             }
-            return;
+            return false;
         }
         let (from, to) = (f64::from(t.window.0), f64::from(t.window.1));
         if self.media.count() < 2 {
-            return;
+            return false;
         }
         let cued = t.cue > 0.5;
         if cued && !self.cued {
-            self.at = 0.0;
+            (self.at, self.origin) = (0.0, Some((t.beats, true)));
         }
         self.cued = cued;
+        // the count going back (a resync puts beat 0 on now) starts a pass in bars over
+        if self.origin.is_some_and(|(o, _)| t.beats < o) {
+            self.origin = None;
+        }
         let step = f64::from(dt) * f64::from(t.speed.max(0.0));
         self.at += step;
         let span = self.media.span(from, to);
         let start = f64::from(t.scrub.clamp(0.0, 1.0)) * span;
+        // the clock playback runs on, and how far it goes by the next frame: in bars, the beat
+        // clock's, a pass from where it started (a cue; else, looping, every so many bars from
+        // beat 0; ending, from the bar it began in), so the tempo moving keeps it on the beat
+        let (clock, ahead) = if t.length > 0 {
+            let beats = 4.0 * f64::from(1u8 << (t.length.min(6) - 1));
+            // set back to Loop, a pass that ended goes back on the clock's bars
+            if t.end == 0 && self.origin.is_some_and(|(_, cued)| !cued) {
+                self.origin = None;
+            }
+            let origin = match self.origin {
+                Some((o, _)) => o,
+                None if t.end > 0 => self.origin.insert(((t.beats / 4.0).floor() * 4.0, false)).0,
+                None => 0.0,
+            };
+            ((t.beats - origin) * span / beats, f64::from(dt) * f64::from(t.bpm) / 60.0 * span / beats)
+        } else {
+            (self.at, step)
+        };
+        // held, or stopped, a hair before the end: its last frame that way
+        let end = if t.end > 0 { pass(start, span, t.direction) - 1e-6 } else { f64::INFINITY };
         let media = &self.media;
-        let due = |at: f64| media.frame_in(playhead(at, start, span, t.direction), from, to);
+        let due = |at: f64| media.frame_in(playhead(at.min(end), start, span, t.direction), from, to);
         match &self.reader {
             Some((reader, thread)) => {
-                let next = due(self.at + step);
+                let next = due(clock + ahead);
                 // a hair before the loop's start is its end
                 let seam = if t.direction == 0 { [media.frame_in(0.0, from, to), media.frame_in(-1e-9, from, to)] } else { [usize::MAX; 2] };
                 for (at, frame) in reader.seam.iter().zip(seam) {
@@ -641,25 +711,29 @@ impl Playing {
                 {
                     ready.2 = false;
                     self.shown = ready.0;
-                    reader.uploads.copy(&self.device, queue, &self.texture, ready.1);
+                    reader.uploads.copy(&self.device, queue, &self.texture, self.alpha.as_ref(), ready.1);
                 }
             }
             None => {
-                let due = due(self.at);
+                let due = due(clock);
                 if due != self.shown {
                     self.shown = due;
                     self.upload(queue, &self.media.frames[due]);
                 }
             }
         }
+        t.end == 2 && clock >= end
     }
 
     /// A frame's bytes a row, and how many rows.
-    fn rows(&self) -> (usize, u32) {
+    fn layout(&self) -> FrameLayout {
         let size = self.texture.size();
         match &self.media.movie {
-            Some(m) => ((size.width / 4) as usize * m.format.block(), size.height / 4),
-            None => (size.width as usize * 4, size.height),
+            Some(m) => {
+                let blocks = (size.width / 4) as usize;
+                FrameLayout { row: blocks * m.format.block(), alpha_row: if self.alpha.is_some() { blocks * Format::Bc4.block() } else { 0 }, rows: size.height / 4 }
+            }
+            None => FrameLayout { row: size.width as usize * 4, alpha_row: 0, rows: size.height },
         }
     }
 
@@ -667,9 +741,10 @@ impl Playing {
     /// there, so the queue, which the render thread takes every frame, is held only to send the
     /// copy and never while a 4K picture is copied.
     fn upload_staged(&self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) {
-        let (row, rows) = self.rows();
-        if let Some(buffer) = staged(device, bytes, row, rows) {
-            self.copy_in(queue, &buffer);
+        let layout = self.layout();
+        let buffer = layout.buffer(device, wgpu::BufferUsages::empty());
+        if layout.stage(&buffer, bytes).is_some() {
+            layout.copy(device, queue, &buffer, &self.texture, self.alpha.as_ref());
         }
     }
 
@@ -680,22 +755,15 @@ impl Playing {
             return;
         }
         encoder.copy_texture_to_texture(was.texture.as_image_copy(), self.texture.as_image_copy(), self.texture.size());
-        (self.shown, self.at, self.cued) = (was.shown, was.at, was.cued);
-    }
-
-    /// A frame [`staged`] for this texture, copied in.
-    fn copy_in(&self, queue: &wgpu::Queue, buffer: &wgpu::Buffer) {
-        let (row, rows) = self.rows();
-        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded as u32), rows_per_image: Some(rows) };
-        encoder.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer, layout }, self.texture.as_image_copy(), self.texture.size());
-        queue.submit([encoder.finish()]);
+        if let (Some(src), Some(dst)) = (&was.alpha, &self.alpha) {
+            encoder.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), dst.size());
+        }
+        (self.shown, self.at, self.cued, self.origin) = (was.shown, was.at, was.cued, was.origin);
     }
 
     fn upload(&self, queue: &wgpu::Queue, bytes: &[u8]) {
         let size = self.texture.size();
-        let (row, rows) = self.rows();
+        let FrameLayout { row, rows, .. } = self.layout();
         let Some(bytes) = bytes.get(..row * rows as usize) else { return };
         let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(rows) };
         queue.write_texture(self.texture.as_image_copy(), bytes, layout, size);
@@ -744,7 +812,7 @@ fn read(media: &Media, shared: &Reader) {
         }
         done = want;
         // a frame that won't read is skipped: the last one stays up
-        if movie.read(&mut file, want, &mut packed, &mut blocks).is_err() {
+        if movie.read(&mut file, want, &mut packed, &mut blocks) != Ok(movie.format) {
             continue;
         }
         let Some(i) = put(shared, &blocks) else { continue };
@@ -1070,7 +1138,7 @@ impl Reel {
             let (slot, f) = (at.rem_euclid(SLOTS as i64) as usize, file(at));
             let shown = self.cache[f].as_ref();
             if self.bound[slot] != Some((at, f, shown.is_some())) {
-                runner.set_file(device, programs, self.slots[slot], shown.map(|p| p.texture.create_view(&Default::default())).as_ref());
+                runner.set_playing(device, programs, self.slots[slot], shown);
                 self.bound[slot] = Some((at, f, shown.is_some()));
             }
         }
@@ -1450,6 +1518,20 @@ mod tests {
         assert_eq!(shown(0, span * 0.5), [4, 5, 2, 3, 4, 5, 2, 3, 4, 5], "from half way in");
         assert_eq!(media.frame_in(playhead(0.0, 0.0, span, 1), 0.2, 0.6), 5, "reverse at the start shows the last frame");
         assert_eq!(playhead(3.0, 0.0, 0.0, 1), 0.0, "a part with no length holds");
+    }
+
+    #[test]
+    fn a_pass_ends_on_the_last_frame_its_direction_plays() {
+        // frames 2 to 5 again, 0.4 s; held a hair before the end, as Hold and Stop are
+        let media = Media { size: [1, 1], frames: vec![Vec::new(); 10], ends: (1..=10).map(|k| f64::from(k) / 10.0).collect(), movie: None, video: None, live: None, model: None };
+        let span = media.span(0.2, 0.6);
+        let held = |from: f64, direction: i32| media.frame_in(playhead(pass(from, span, direction) - 1e-6, from, span, direction), 0.2, 0.6);
+        assert_eq!((pass(0.0, span, 0), held(0.0, 0)), (span, 5), "forward: a whole loop, to its last frame");
+        assert!((pass(0.1, span, 0) - 0.3).abs() < 1e-9 && held(0.1, 0) == 5, "from a quarter in, the rest");
+        assert_eq!((pass(0.0, span, 1), held(0.0, 1)), (span, 2), "reverse from its end back to its first");
+        assert!((pass(0.1, span, 1) - 0.1).abs() < 1e-9 && held(0.1, 1) == 2, "from a quarter in, back to the start");
+        assert_eq!((pass(0.0, span, 2), held(0.0, 2)), (2.0 * span, 2), "ping-pong: there and back");
+        assert_eq!(pass(0.0, 0.0, 0), f64::INFINITY, "a part with no length never ends");
     }
 
     fn dir(name: &str) -> PathBuf {

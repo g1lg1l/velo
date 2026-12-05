@@ -10,6 +10,10 @@ The picture fills that display in a borderless stage window, above other windows
 
 Each display in the menu is a switch: pick another and the picture goes there too, as many as you have plugged in. An open one has a tick and a cross: the cross closes it, **Close output** (**Close every output** with several) closes them all. Clicking an open one never closes it, so a misclick on stage can't put a projector out. <kbd>Esc</kbd> on an output closes only that one, and only when it has the keyboard.
 
+The outputs you leave open come back the next time Velo starts, on the same displays. One whose display isn't plugged in is skipped and tried again at the next start; one you close yourself is forgotten. Quitting while an output shows asks first, so a stray quit can't put the projectors out. With unsaved work too, it is one question.
+
+On a display with 8 bits a color (most of them), the picture gets a faint noise of one step either way, new every frame, so slow fades in the dark don't show bands. Black stays black.
+
 The menu holds where the picture goes and nothing else. Setting a projector up has its panel (below), recording its button in the top bar.
 
 Two projectors of the same model have the same name: the menu tells them apart from left to right, as `EPSON PJ` and `EPSON PJ (2)`.
@@ -34,12 +38,31 @@ A projector hung off to the side, or a cloth that isn't square, makes the pictur
 - **Drag each corner** to where that corner of the screen is. The picture follows in perspective, black around it.
 - For the last pixel, click a corner and nudge it with the **arrow keys**, one pixel at a time (ten with <kbd>Shift</kbd>). <kbd>Tab</kbd> picks the next handle.
 - Turn on the **Test pattern** in the panel while you do it: it is pinned too, and its circle and square cells show when the corners are right.
+- **A curved screen**: between the corners are five more handles, the middle of each edge and the middle of the picture, on a grid drawn over it. Drag them to bend the picture onto the curve; it bends smoothly through them, and they move with the corners. **Flatten the grid** in the panel straightens it again.
 - **Draw a mask** (in the panel) blacks out a shape over the picture, so no light falls on the DJ or past the cloth: click its points on the output, then <kbd>Enter</kbd> or click its first point again. Masks can be any shape. Drag their points to change them; click inside one and press <kbd>Delete</kbd>, or use its bin in the panel, to remove it. **Soft edge** fades the black in from the mask's edge.
-- <kbd>Esc</kbd> on the output ends it, and closes the panel. **Reset the projection** puts the whole picture back square, unturned, with no masks.
+- **Edge blend**, for two projectors whose pictures overlap so they read as one: crop each to its part with the overlap in both, line them up, then set how far in from each edge the picture fades (**Left**, **Right**, **Top**, **Bottom**, in percent of the output). Where one fades out the other fades in, and the overlap is as bright as the rest. **Gamma** is the projectors' own, 2.2 for most: raise it if the overlap still looks darker than the rest, lower it if brighter. For example, two projectors side by side whose pictures overlap by a tenth of the canvas: crop the left one to X 0, W 55 and the right one to X 45, W 55. The overlap is 18% of each (10 of 55), so set Right to 18 on the left one and Left to 18 on the right one.
+- <kbd>Esc</kbd> on the output ends it, and closes the panel. **Reset the projection** puts the whole picture back square and flat, unturned, with no masks or edge blend.
 
-While you adjust, the preview shows the output as it lands, handles and all. The crop, rotation, corners and masks stay with this computer, one set for each display, not with the show: plug into the same projector next week and they are as you left them. Spout and NDI still send the picture square; the app on the other end maps it.
+While you adjust, the preview shows the output as it lands, handles and all. The crop, rotation, corners, grid, masks and edge blend stay with this computer, one set for each display, not with the show: plug into the same projector next week and they are as you left them. Spout and NDI still send the picture square; the app on the other end maps it.
 
-If a projector is unplugged, the picture keeps running; Velo tells you, and recovers when it's back. A GPU driver reset is recovered from the same way.
+If a projector is unplugged, its output closes and the picture keeps running; Velo tells you. Plug it back in, at the same place among the displays and at the same resolution, and its output opens again by itself, with its corners, masks and crop. Closing outputs by hand in the meantime stops it waiting. A GPU driver reset is recovered from too.
+
+## Mapping onto a box, panels, a window
+
+Fitting the picture to the screen moves the whole picture. To put a different picture on each face of a thing, use a **Mapping** node (Control group) before the Output. It has up to sixteen **surfaces**, each a quad of four corners or a triangle of three, and input 1 fills surface 1, input 2 surface 2, and so on.
+
+- Wire a picture into an input and its surface is there. Or click **Open the editor** in the node's inspector and add surfaces with **New quad** and **New triangle**: one with nothing wired shows white, so you can place it first and wire it later. The bin on a surface's row removes it.
+- **In the editor**, drag a surface's corners over the pictures. Let a corner go beside another surface's corner and the two join, so a box's faces meet with no gap. The arrows move the picked corner a pixel (ten with <kbd>Shift</kbd>) while the pointer is on the map, and **X** and **Y** take its place in pixels. **Quad** and **Triangle** change the picked surface's shape.
+- **On the outputs**: while the editor's **Corners on the outputs** is on, every output shows the surfaces' edges and corners, the picked corner larger. Drag a corner there with the mouse, looking at the thing itself. The arrows nudge the picked corner a pixel of that output (ten with <kbd>Shift</kbd>), <kbd>Tab</kbd> picks the next, <kbd>Esc</kbd> ends. It works through that output's crop, rotation and corners; where its grid bends the picture, the corner lands a little off, so flatten the grid while you map. Every move undoes with <kbd>Ctrl</kbd> <kbd>Z</kbd>.
+- **Outlines** in the inspector keeps the edges and corners on the picture without the editor.
+
+The surfaces can move with the music, from the node's parameters, all off at first:
+
+- **Chase** lights the surfaces one at a time and darkens the rest by its amount. **Chase order** is forward, back, bounce or random; **Chase beats** is how many beats each one stays lit.
+- **Flash** turns every surface white on the kick.
+- **Trace** runs a light round each surface's edge, once every **Trace beats**.
+
+A surface with nothing wired is plain white light, so a chase or a flash over a few of them needs no picture at all. Like any value, the amounts take a signal: drag Kick onto Flash's slider, or an LFO onto Chase.
 
 ## The picture's size
 
@@ -62,6 +85,23 @@ The dot in the top bar, beside Freeze (<kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>R</
 The sound Velo hears goes in too: the computer's, an app's, a microphone's or the audio file's, put as late as **Speaker lag** says, so it lines up with the pictures as it did in the room. For a silent movie, right-click the dot and untick **With the sound Velo hears**.
 
 Recording needs [ffmpeg](https://ffmpeg.org). Velo uses the one on the computer if there is one (`brew install ffmpeg` on a Mac, `winget install ffmpeg` on Windows, your package manager on Linux). If there isn't, the first recording asks before downloading one: about 28 MB on a Mac, 119 MB on Windows, 33 MB on Linux (x86-64), a pinned build checked against its published checksum, kept in Velo's own folder and used from then on. Nothing is downloaded unless you say so. On a Mac it encodes on the GPU. Quitting Velo while it records finishes the movie first.
+
+### Framing for phones
+
+Right-click the dot and pick a **Framing**: **Whole picture** (as it starts), **9:16** for stories and reels, **1:1** or **4:5** for a feed. The movie keeps that part from the middle of the picture, at the canvas's resolution: a 1920×1080 canvas gives 606×1080 in 9:16. Stills keep the same part. It's set before a recording starts and stays the same until it ends.
+
+### Stills
+
+The picture button beside the dot (<kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>S</kbd>) saves the output's next frame as a PNG at full size, in the same folder as the recordings. Its name is the project's and the time (local time on a Mac, UTC elsewhere). A message says where it went. It works while a recording runs, and it needs no ffmpeg.
+
+### Replay
+
+Turn on **Keep the last minute (replay)** in the dot's right-click menu, and Velo keeps the output's last minute, with its sound, ready to save. Something good just happened: **Save the replay** (the clock button beside the dot, or <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>R</kbd>) writes it as an MP4 beside the recordings, named by the time. It holds up to the last couple of seconds before you pressed, and saving it doesn't stop it.
+
+- The replay runs where a recording would: while it's on, the dot doesn't record, and while a recording runs, the replay can't start. Turn one off for the other.
+- It writes short pieces of the movie to a folder in the system's temporary files, overwriting the oldest, and keeps the sound in memory (about 24 MB). Turning it off or quitting Velo deletes them.
+- It's only on a Mac, where the GPU encodes it: on Windows and Linux it would take several CPU cores all show long, and the menu says so.
+- The sound and the framing are the ones set when it's turned on.
 
 ## On stage
 

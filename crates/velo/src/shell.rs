@@ -419,14 +419,10 @@ impl App {
     /// confident estimate that agrees with the one before sets the tempo and nudges the beat
     /// onto the music's. Setting the tempo by hand turns it off: that's the lock.
     pub fn follow_music(&mut self) {
-        if !self.settings.auto_bpm || self.midi.clock_seen.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+        if !self.music_leads() {
             return;
         }
         let Some(live) = &self.live else { return };
-        // others on Link lead the tempo: the music's estimate steps back
-        if live.link_peers().is_some_and(|n| n > 0) {
-            return;
-        }
         let Some(heard) = live.audio.state.lock().ok().and_then(|s| s.tempo) else { return };
         if self.auto.taken == Some(heard.beat) {
             return;
@@ -440,12 +436,18 @@ impl App {
         }
     }
 
+    /// Whether the music leads the beat clock: auto-BPM on, no MIDI clock driving it, no one else
+    /// on Link (whose tempo leads: the music's estimate steps back).
+    pub fn music_leads(&self) -> bool {
+        self.settings.auto_bpm && self.midi.clock_seen.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) && self.live.as_ref().is_some_and(|l| l.link_peers().is_none_or(|n| n == 0))
+    }
+
     fn tempo_chip(&mut self, ui: &mut Ui, t: &Theme) {
         let Some(live) = &self.live else {
             ui.add_enabled_ui(false, |ui| kit::button(ui, t, Some(icons::METRONOME), "-- BPM", false));
             return;
         };
-        let [bpm, beat, _] = live.clock();
+        let ([bpm, beat, _], speed) = (live.clock(), live.speed);
         // what leads the tempo: a MIDI clock while its beats come, else Link's peers, else the
         // music (the default), else a hand
         let following = self.midi.clock_seen.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
@@ -466,7 +468,9 @@ impl App {
         } else {
             heard.map_or_else(|| tr!("BY HAND").to_string(), |h| tr!("{} HEARD", format!("{:.1}", h.bpm)))
         };
-        let r = kit::button(ui, t, Some(icons::METRONOME), &format!("{bpm:.1} BPM  {}", icons::CARET_DOWN), following || sure || linked);
+        // a master speed other than 1 shows here: a look held still must not pass for a stuck show
+        let label = if speed == 1.0 { format!("{bpm:.1} BPM  {}", icons::CARET_DOWN) } else { format!("{bpm:.1} BPM · {speed:.2}×  {}", icons::CARET_DOWN) };
+        let r = kit::button(ui, t, Some(icons::METRONOME), &label, following || sure || linked);
         let tip = if following {
             tr!("Following a MIDI clock: its tempo and its beats (Start puts the downbeat)").to_string()
         } else if let Some(n) = peers {
@@ -486,7 +490,6 @@ impl App {
             }
         }
         let learned = self.learnable(ui, &r, &velo_core::Target::TapTempo);
-        let Some(live) = &self.live else { return };
         // the beat, and who leads
         let (dot, _) = ui.allocate_exact_size(vec2(8.0 + t.gap, t.control_h), Sense::hover());
         let dot = dot.with_min_x(dot.left() + t.gap);
@@ -502,8 +505,8 @@ impl App {
         if let Some(b) = badge {
             ui.put(egui::Rect::from_center_size(pos2(text.right() + t.gap + b.x / 2.0, slot.center().y), b), |ui: &mut Ui| widgets::model_badge(ui, t));
         }
-        let (mut set, mut resync, mut tap) = (None, false, false);
-        let (mut auto_bpm, mut link) = (self.settings.auto_bpm, self.settings.link);
+        let (mut set, mut resync, mut tap, mut new_speed) = (None, false, false, None);
+        let (mut auto_bpm, mut link, mut beat_one) = (self.settings.auto_bpm, self.settings.link, self.settings.beat_one_on_drops);
         if !learned {
             let popup = Popup::menu(&r).frame(kit::popover_frame(ui.ctx(), t).inner_margin(0)).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(300.0);
             popup.show(|ui| {
@@ -528,6 +531,7 @@ impl App {
                         None => tr!("Listening… (8 s of music to tell)").to_string(),
                     };
                     kit::setting(ui, t, tr!("Follow the music"), &hearing, |ui| kit::switch(ui, t, &mut auto_bpm, tr!("Follow the music")));
+                    kit::setting(ui, t, tr!("Beat 1 on drops"), tr!("While it follows the music, a drop after 8 bars or more without bass is a bar's first beat"), |ui| kit::switch(ui, t, &mut beat_one, tr!("Beat 1 on drops")));
                     // in builds with Ableton's SDK (the `link` feature)
                     if cfg!(feature = "link") {
                         let text = match peers {
@@ -536,6 +540,25 @@ impl App {
                         };
                         kit::setting(ui, t, tr!("Ableton Link"), &text, |ui| kit::switch(ui, t, &mut link, tr!("Ableton Link")));
                     }
+                });
+                kit::menu_line(ui, t);
+                // how fast every look's time runs; the beat and the music keep theirs
+                egui::Frame::new().inner_margin(pad).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    kit::heading(ui, t, icons::SPEEDOMETER, tr!("MASTER SPEED"));
+                    ui.horizontal(|ui| {
+                        let mut typed = speed;
+                        let w = ui.available_width() - t.control_h - t.gap;
+                        let drag = egui::DragValue::new(&mut typed).range(0.0..=velo_core::MAX_SPEED).speed(0.01).fixed_decimals(2).suffix("×");
+                        let r = kit::scrub_with(ui, t, tr!("Speed"), drag, w).on_hover_text(tr!("How fast every look moves: 0 holds them still, the beat goes on"));
+                        if !self.learnable(ui, &r, &velo_core::Target::Speed) && r.changed() {
+                            new_speed = Some(typed);
+                        }
+                        kit::context_menu(t, &r).show(|ui| self.learn_items(ui, &velo_core::Target::Speed));
+                        if ui.add_enabled_ui(speed != 1.0, |ui| kit::icon_button(ui, t, icons::ARROW_U_UP_LEFT, tr!("Back to 1×"), false)).inner.clicked() {
+                            new_speed = Some(1.0);
+                        }
+                    });
                 });
                 kit::menu_line(ui, t);
                 // by hand: a step either way, typed, tapped, the downbeat put
@@ -563,6 +586,10 @@ impl App {
                 kit::menu_footer(ui, t, tr!("Setting it by hand stops following the music"));
             });
         }
+        let Some(live) = &mut self.live else { return };
+        if let Some(speed) = new_speed {
+            live.set_speed(speed);
+        }
         if tap {
             live.tap();
         }
@@ -578,6 +605,7 @@ impl App {
         }
         // a hand on the tempo locks it: following the music steps back
         self.settings.auto_bpm = auto_bpm && set.is_none() && !resync && !tap;
+        self.settings.beat_one_on_drops = beat_one;
     }
 
     fn midi_chip(&mut self, ui: &mut Ui, t: &Theme, icon_only: bool) {
@@ -667,13 +695,9 @@ impl App {
                                 let choices = midi::behaviors(b);
                                 if choices.len() > 1 {
                                     let r = kit::button(ui, t, None, &format!("{}  {}", midi::behavior_name(b.behavior), icons::CARET_DOWN), false);
-                                    kit::menu(t, &r).show(|ui| {
-                                        let items: Vec<String> = choices.iter().map(|c| midi::behavior_name(*c)).collect();
-                                        let list: Vec<(&str, &str)> = items.iter().map(|s| ("", s.as_str())).collect();
-                                        if let Some(k) = kit::choose(ui, t, &list, choices.iter().position(|c| *c == b.behavior)) {
-                                            behave = Some((i, choices[k]));
-                                        }
-                                    });
+                                    if let Some(k) = kit::choice_menu(t, &r, choices.iter().position(|c| *c == b.behavior), || choices.iter().map(|c| midi::behavior_name(*c))) {
+                                        behave = Some((i, choices[k]));
+                                    }
                                 }
                             });
                         });
@@ -731,7 +755,7 @@ impl App {
             shared.borrow_mut().requests.push(Request::Displays);
         }
         let (mut request, mut stage, mut share) = (None, None, None);
-        let (recording, mut mute) = (self.recording.is_some(), self.settings.record_mute);
+        let (recording, replaying, mut mute) = (self.recording.is_some(), self.replay.is_some(), self.settings.record_mute);
         let (sharing, frozen) = (live.sharing, live.frozen);
         let keys = |id| self.settings.keymap.keys(id).first().map(keymap::text).unwrap_or_default();
         // where the picture goes, and only that: setting a projector up has a panel of its own
@@ -791,14 +815,16 @@ impl App {
                 ui.separator();
                 let items = [
                     ("stage.record", icons::FILM_STRIP, if recording { tr!("Stop recording") } else { tr!("Record the output") }, recording),
+                    ("stage.still", icons::IMAGE, tr!("Save a still"), false),
+                    ("stage.replay", icons::CLOCK_COUNTER_CLOCKWISE, tr!("Save the replay"), false),
                     ("stage.freeze", icons::SNOWFLAKE, tr!("Freeze"), frozen),
                     ("stage.blackout", icons::POWER, tr!("Blackout"), dark),
                 ];
-                for (id, icon, name, on) in items {
+                for (id, icon, name, on) in items.into_iter().filter(|i| i.0 != "stage.replay" || replaying) {
                     if ui.add(egui::Button::selectable(on, format!("{icon}  {name}")).shortcut_text(keys(id))).clicked() {
                         stage = Some(id);
                     }
-                    if id == "stage.record" && ui.add_enabled_ui(!recording, |ui| kit::menu_tick(ui, t, !mute, tr!("With the sound Velo hears"))).inner.clicked() {
+                    if id == "stage.record" && ui.add_enabled_ui(!recording && !replaying, |ui| kit::menu_tick(ui, t, !mute, tr!("With the sound Velo hears"))).inner.clicked() {
                         mute = !mute;
                     }
                 }
@@ -896,6 +922,15 @@ impl App {
                             edit(&|p| p.turn = k as u8);
                         }
                     });
+                    // the points between the corners bend the picture, for a curved screen
+                    kit::section(ui, &t, icons::DOTS_NINE, tr!("GRID"), false, |ui| {
+                        kit::hint(ui, &t, tr!("Drag the points between the corners on the output to bend the picture onto a curved screen."));
+                        ui.add_space(t.gap);
+                        let flat = projection.grid == velo_engine::projection::FLAT;
+                        if ui.add_enabled_ui(!flat, |ui| kit::action(ui, &t, kit::Variant::Outline, Some(icons::ARROW_U_UP_LEFT), tr!("Flatten the grid"))).inner.clicked() {
+                            edit(&|p| p.grid = velo_engine::projection::FLAT);
+                        }
+                    });
                     // black shapes over the picture, so no light falls past the screen
                     kit::section(ui, &t, icons::POLYGON, tr!("MASKS"), false, |ui| {
                         let mut gone = None;
@@ -935,6 +970,32 @@ impl App {
                             }
                         }
                     });
+                    // two projectors overlapping: each picture fades out where the other fades in
+                    kit::section(ui, &t, icons::GRADIENT, tr!("EDGE BLEND"), false, |ui| {
+                        let mut blend = projection.blend.map(|v| v * 100.0);
+                        let width = (ui.available_width() - t.gap) / 2.0;
+                        let mut typed = false;
+                        let labels = [tr!("LEFT"), tr!("RIGHT"), tr!("TOP"), tr!("BOTTOM")];
+                        for (labels, values) in labels.chunks(2).zip(blend.chunks_mut(2)) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = t.gap;
+                                for (label, v) in labels.iter().zip(values) {
+                                    let drag = egui::DragValue::new(v).range(0.0..=50.0).speed(0.25).fixed_decimals(1).suffix("%");
+                                    typed |= kit::scrub_with(ui, &t, label, drag, width).changed();
+                                }
+                            });
+                            ui.add_space(t.gap);
+                        }
+                        if typed {
+                            edit(&|p| p.blend = blend.map(|v| v / 100.0));
+                        }
+                        let mut gamma = projection.gamma;
+                        let drag = egui::DragValue::new(&mut gamma).range(1.0..=3.0).speed(0.01).fixed_decimals(2);
+                        if kit::scrub_with(ui, &t, tr!("GAMMA"), drag, ui.available_width()).changed() {
+                            edit(&|p| p.gamma = gamma);
+                        }
+                        kit::hint(ui, &t, tr!("How far in from each edge the picture fades, where it overlaps another projector's. Raise the gamma if the overlap looks darker than the rest, lower it if brighter."));
+                    });
                     // for every output: the pattern to line them up, and how late they show the picture
                     kit::section(ui, &t, icons::CROSSHAIR, tr!("LINING UP"), false, |ui| {
                         ui.horizontal(|ui| {
@@ -948,7 +1009,7 @@ impl App {
                     });
                     ui.add_space(t.pad);
                     let r = ui.add_enabled_ui(projection != velo_engine::Projection::default(), |ui| kit::action(ui, &t, kit::Variant::Ghost, Some(icons::ARROW_U_UP_LEFT), tr!("Reset the projection"))).inner;
-                    if r.on_hover_text(tr!("The whole picture square on the output again, unturned, with no masks")).clicked() {
+                    if r.on_hover_text(tr!("The whole picture square and flat on the output again, unturned, with no masks or edge blend")).clicked() {
                         let mut s = shared.borrow_mut();
                         if let Some(o) = s.current().map(|c| crate::host::key(c).to_string()) {
                             s.projections.remove(&o);
@@ -973,23 +1034,69 @@ impl App {
         }
     }
 
-    /// Recording the output: a dot, red with how long it's been while it records. A right-click
-    /// says whether what Velo hears goes in too.
+    /// Recording the output: a dot, red with how long it's been while it records; a still beside
+    /// it, and while the replay keeps the last minute, the button that saves it. A right-click
+    /// picks the sound, the framing and the replay.
     fn record_button(&mut self, ui: &mut Ui, t: &Theme) {
+        use velo_engine::record::{Framing, HARDWARE};
         let since = self.recording.as_ref().map(|(_, at)| at.elapsed().as_secs());
-        let tip = if since.is_some() { tr!("Stop recording") } else { tr!("Record the output: a movie (MP4) in your Movies folder, at the canvas's size and frame rate. Right-click: with or without the sound") };
+        let replaying = self.replay.is_some();
+        let tip = match since {
+            Some(_) => tr!("Stop recording"),
+            None if replaying => tr!("The replay is on and takes the recording's place: turn it off (right-click) to record"),
+            None => tr!("Record the output: a movie (MP4) in your Movies folder, at the canvas's size and frame rate. Right-click: the sound, the framing, the replay"),
+        };
         let tip = self.tip(tip, "stage.record");
         let r = ui.add_enabled_ui(self.live.is_some(), |ui| kit::record_button(ui, t, since, &tip)).inner;
         if r.clicked() {
             self.command("stage.record");
         }
-        let mut mute = self.settings.record_mute;
+        // what a recording keeps is set before it starts
+        let (mut mute, mut framing, mut pick, busy) = (self.settings.record_mute, self.settings.record_framing, None, since.is_some() || replaying);
+        let keys = |id| self.settings.keymap.keys(id).first().map(keymap::text).unwrap_or_default();
         kit::context_menu(t, &r).show(|ui| {
-            if ui.add_enabled_ui(since.is_none(), |ui| kit::menu_tick(ui, t, !mute, tr!("With the sound Velo hears"))).inner.clicked() {
+            if ui.add_enabled_ui(!busy, |ui| kit::menu_tick(ui, t, !mute, tr!("With the sound Velo hears"))).inner.clicked() {
                 mute = !mute;
             }
+            kit::menu_title(ui, t, tr!("FRAMING"));
+            for (f, name) in Framing::ALL.into_iter().zip([tr!("Whole picture"), "9:16", "1:1", "4:5"]) {
+                if ui.add_enabled_ui(!busy, |ui| kit::menu_tick(ui, t, framing == f, name)).inner.on_hover_text(tr!("The part of the output recordings and stills keep: a frame in its middle for phones")).clicked() {
+                    framing = f;
+                }
+            }
+            ui.separator();
+            if ui.add(egui::Button::new(format!("{}  {}", icons::IMAGE, tr!("Save a still"))).shortcut_text(keys("stage.still"))).clicked() {
+                pick = Some("stage.still");
+            }
+            ui.separator();
+            // the last minute kept on disk to save at any moment: all show long, so only on the GPU's encoder
+            let r = ui.add_enabled_ui(HARDWARE && since.is_none(), |ui| ui.add(kit::tick_button(ui, t, replaying, tr!("Keep the last minute (replay)")).shortcut_text(keys("stage.keep_replay")))).inner;
+            let r = match since {
+                _ if !HARDWARE => r.on_disabled_hover_text(tr!("The replay needs the GPU's video encoder, which Velo uses on a Mac: here it would take several CPU cores all show long")),
+                Some(_) => r.on_disabled_hover_text(tr!("Stop the recording first: one or the other runs")),
+                None => r.on_hover_text(tr!("Keeps the output's last minute on disk while it's on, to save as a movie at any moment. It takes the recording's place")),
+            };
+            if r.clicked() {
+                pick = Some("stage.keep_replay");
+            }
+            if ui.add_enabled(replaying, egui::Button::new(format!("{}  {}", icons::CLOCK_COUNTER_CLOCKWISE, tr!("Save the replay"))).shortcut_text(keys("stage.replay"))).clicked() {
+                pick = Some("stage.replay");
+            }
         });
-        self.settings.record_mute = mute;
+        (self.settings.record_mute, self.settings.record_framing) = (mute, framing);
+        if let Some(id) = pick {
+            self.command(id);
+        }
+        let tip = self.tip(tr!("Save a still: the output full size as a PNG beside the recordings"), "stage.still");
+        if ui.add_enabled_ui(self.live.is_some(), |ui| kit::icon_button(ui, t, icons::IMAGE, &tip, false)).inner.clicked() {
+            self.command("stage.still");
+        }
+        if replaying {
+            let tip = self.tip(tr!("Save the replay: the output's last minute, as a movie beside the recordings"), "stage.replay");
+            if kit::icon_button(ui, t, icons::CLOCK_COUNTER_CLOCKWISE, &tip, true).clicked() {
+                self.command("stage.replay");
+            }
+        }
     }
 
     /// Where the picture shows now.
@@ -1063,6 +1170,11 @@ impl App {
         ui.separator();
         self.menu_command(ui, icons::FOLDER_OPEN, tr!("Import Scenes…"), "app.import");
         self.menu_command(ui, icons::FLOPPY_DISK, tr!("Export with Media…"), "app.export");
+        // while files the project shows were missing
+        if self.missing > 0 && ui.button(format!("{}  {}", icons::MAGNIFYING_GLASS, tr!("Find missing files…"))).clicked() {
+            self.find_missing_dialog();
+            ui.close();
+        }
         self.menu_command(ui, icons::SPARKLE, tr!("Open the demo"), "app.demo");
         ui.separator();
         self.menu_command(ui, icons::KEYBOARD, tr!("Keyboard shortcuts"), "app.shortcuts");
@@ -1680,11 +1792,7 @@ impl App {
             let current = Lang::ALL.iter().position(|l| *l == self.settings.language).unwrap_or(0);
             // a list to pick from: it stays one row however many languages there are
             let r = kit::select(ui, t, Some(icons::TRANSLATE), Lang::ALL[current].name());
-            let mut picked = None;
-            kit::menu(t, &r).show(|ui| {
-                let items: Vec<(&str, &str)> = Lang::ALL.iter().map(|l| ("", l.name())).collect();
-                picked = kit::choose(ui, t, &items, Some(current));
-            });
+            let picked = kit::choice_menu(t, &r, Some(current), || Lang::ALL.iter().map(|l| l.name()));
             if let Some(i) = picked {
                 self.settings.language = Lang::ALL[i];
                 i18n::set(Lang::ALL[i]);
@@ -1728,6 +1836,19 @@ impl App {
             kit::hint(ui, t, tr!("Free and open source: the app under GPL-3.0-or-later, its libraries MIT or Apache-2.0."));
             ui.add_space(t.pad);
         });
+        // where a crash leaves its report, to send with a bug
+        if let Some(dir) = crate::files::data_dir() {
+            kit::card(ui, t, tr!("IF VELO CRASHES"), |ui| {
+                kit::hint(ui, t, &tr!("What happened is added to {}: attach it to a bug report.", dir.join(crate::files::CRASH_LOG).display()));
+                ui.add_space(t.gap);
+                if kit::button(ui, t, Some(icons::FOLDER_OPEN), tr!("Open the crash log folder"), false).clicked()
+                    && let Err(e) = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| crate::files::launch("", &dir))
+                {
+                    self.say(Tone::Error, e);
+                }
+                ui.add_space(t.pad);
+            });
+        }
         kit::card(ui, t, tr!("SISTER PROJECT"), |ui| {
             kit::para(ui, t, tr!("Making the beats too? Ravune, from the same maker, is a modular DAW for deep sound design."), t.fg_text);
             ui.hyperlink_to(format!("{}  {}", icons::ARROW_SQUARE_OUT, tr!("Ravune · a modular DAW")), "https://github.com/g1lg1l/ravune");

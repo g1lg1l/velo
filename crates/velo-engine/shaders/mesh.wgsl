@@ -1,7 +1,7 @@
 /*{
   "name": "Mesh",
   "category": "generator",
-  "description": "A 3D model (an .obj or .ply with faces, set as its file) drawn solid, with a depth test, lit by a light, and seen from a camera turning round it: smooth or faceted shading, a shine, a studio reflection, a rim light; the surface breathes with the bass and everything flashes on the kick. A picture wired into skin covers it (a photo, a movie, a camera, another node), by the model's own texture coordinates when its file has them, else laid on from the six sides, under the light, the shine, the rim and the tint. One mesh, no shadows",
+  "description": "A 3D model (an .obj or .ply with faces set as its file, or a built-in shape: cube, sphere, torus…) drawn solid, with a depth test, lit by a light, and seen from a camera turning round it: smooth or faceted shading, a shine, a studio reflection, a rim light; the surface breathes with the bass and everything flashes on the kick. A picture wired into skin covers it (a photo, a movie, a camera, another node), by the model's own texture coordinates when its file has them, else laid on from the six sides, under the light, the shine, the rim and the tint. One mesh, no shadows",
   "mesh": true,
   "inputs": [{ "id": "skin" }],
   "params": [

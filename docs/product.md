@@ -26,8 +26,8 @@ The first two set the defaults, the third the extension model.
 **Is:** a realtime 2D visual instrument (GPU textures in, textures out) with audio analysis built in, live control (MIDI, keyboard, OSC), scenes with musical transitions, and output to displays, Spout and NDI.
 
 **Is not:**
-- **A 3D engine.** No scene graph, materials, shadows, animation or PBR. 3D looks come from shaders (raymarching), from Particles (a camera turning round a sphere or the points of a model) and from the Mesh node: one model (.obj, .ply) drawn solid and lit by a light, wearing the picture wired into it. Notch and TouchDesigner own the rest of this space.
-- **A projection-mapping suite.** The output keeps the picture's shape on any display, and its four corners can be pinned to a screen that isn't square to the projector, with black masks over it; mesh warping and edge blending are for MadMapper.
+- **A 3D engine.** No scene graph, materials, shadows, animation or PBR. 3D looks come from shaders (raymarching), from Particles (a camera turning round a sphere or the points of a model) and from the Mesh node: one model (.obj, .ply, or a cube, sphere, torus… made in Velo) drawn solid and lit by a light, wearing the picture wired into it. Notch and TouchDesigner own the rest of this space.
+- **A projection-mapping suite.** The output keeps the picture's shape on any display, and its four corners can be pinned to a screen that isn't square to the projector, with black masks over it, a 3 × 3 grid to bend it onto a curved screen and edge blending for projectors that overlap; fine meshes and domes are for MadMapper.
 - **A general programming environment.** No tables, no Python, no DATs. Logic beyond modulation goes to outside tools over OSC or MCP.
 - **A video editor or timeline sequencer.** Shows are played live (scenes, macros, variations), not rendered from a timeline.
 - **A lighting controller.** No DMX or Art-Net.
@@ -128,7 +128,7 @@ After Bitwig's modulators and Serum's drag-to-modulate.
 
 - **MIDI learn** on everything that plays: right-click → Learn MIDI or a key, or `L` for learn mode (control.md §3).
 - **Macros.** Each scene has eight. Map the controller to the eight macros once; each scene decides what they do, so one controller layout works across the show. Variations store where the macros are; Shift+click morphs there over a bar.
-- **Scene launch.** Click, number keys, MIDI pads, OSC. A launch waits for the next beat, bar or four bars, with Cut, Crossfade, Wipe, Zoom, Glitch or Flash. The autopilot launches the next scene by itself.
+- **Scene launch.** Click, number keys, MIDI pads, OSC. A launch waits for the next beat, bar or four bars, with Cut, Crossfade, Wipe, Zoom, Glitch, Flash, Luma or Dissolve. The autopilot launches the next scene by itself.
 - **Panic controls.** Blackout (`B`), Freeze (`F`), and a test pattern (`Cmd+Shift+T`) for lining up a projector.
 
 ### 7.5 Progressive disclosure
@@ -148,7 +148,7 @@ A project can give a key another job: in MIDI learn a letter, a digit or `F1` to
 
 Everywhere: `Cmd+K` command palette · `Cmd+S` save · `Cmd+Shift+S` save as · `Cmd+O` open · `Cmd+N` new · `Cmd+Z` undo · `Cmd+Shift+Z` or `Cmd+Y` redo · `Cmd+I` the AI · `Cmd+Shift+H` frame-time HUD · `Cmd+Shift+T` test pattern · `Cmd+,` preferences · `F1` the shortcut sheet.
 
-On the node canvas: `Tab` node menu · `H` or `Shift+1` zoom to fit · `Shift+2` zoom to selection · `Shift+0` 100 % · `Cmd+=` / `Cmd+-` zoom · `E` turn the selection off or on · `Cmd+D` duplicate · `Delete` delete · `Cmd+A` select all · `Cmd+Shift+I` import an ISF shader · `Esc` deselect · `Space`+drag pan. Bare keys work where the canvas has the keyboard or the pointer; chords whenever it shows.
+On the node canvas: `Tab` node menu · `H` or `Shift+1` zoom to fit · `Shift+2` zoom to selection · `Shift+0` 100 % · `Cmd+=` / `Cmd+-` zoom · `E` turn the selection off or on · `Cmd+D` duplicate · `Cmd+C` / `Cmd+X` / `Cmd+V` copy, cut, paste at the pointer (into any scene) · `Delete` delete · `Cmd+A` select all · `Cmd+Shift+I` import an ISF shader · `Esc` deselect · `Space`+drag pan. Bare keys work where the canvas has the keyboard or the pointer; chords whenever it shows.
 
 Scenes: `Cmd+Shift+N` new · `F2` rename · `Cmd+Backspace` delete. Panels: `Cmd+B` scenes · `Cmd+Alt+B` inspector · `Cmd+J` the deck · `\` all of them · `Cmd+Shift+P` split the canvas · `Cmd+Shift+B` inspector in its own window.
 
@@ -169,6 +169,7 @@ A calm, shadcn-like look for a dark room.
 ### 7.8 Safety rails
 
 - `Esc` closes the output window only when that window has the keyboard; a stray `Esc` in the main window never does.
+- Quitting (`Cmd+Q`, the window's close button, Project → Quit) while an output shows asks first; with work unsaved too, it is one question. The outputs left open open again at the next start; one closed by hand is forgotten, one whose display went (unplugged, or not there) is kept.
 - A lost audio device is asked for again every second; the visuals keep running. A MIDI port that comes back is reconnected and its bindings work again.
 - A shader error shows in the editor; the output keeps the last code that compiled.
-- Unsaved work is snapshotted every 60 s; after a crash Velo offers to restore it.
+- Unsaved work is snapshotted every 60 s; after a crash Velo offers to restore it, and `crash.log` in Velo's data folder says what happened (Preferences → About opens its folder).

@@ -12,8 +12,9 @@ use serde_json::Value;
 
 /// What `g` holds, in buffer order. The host writes these as consecutive f32s: `resolution` is
 /// a vec2 (two floats), every other field one float.
-pub const GLOBALS: [&str; 21] =
-    ["resolution", "time", "delta", "frame", "aspect", "bpm", "beat_phase", "bar_phase", "level", "bass", "mid", "high", "kick", "snare", "hat", "bass_time", "mid_time", "high_time", "level_time", "melody", "beats"];
+/// `step` is how far `time` moved since the last frame: `delta` at the master speed.
+pub const GLOBALS: [&str; 22] =
+    ["resolution", "time", "delta", "frame", "aspect", "bpm", "beat_phase", "bar_phase", "level", "bass", "mid", "high", "kick", "snare", "hat", "bass_time", "mid_time", "high_time", "level_time", "melody", "beats", "step"];
 /// Floats the globals take in the buffer (`resolution` counts two), a multiple of four.
 pub const GLOBAL_FLOATS: usize = 24;
 
@@ -358,7 +359,8 @@ impl ShaderNode {
         }
         let preamble_lines = pre.lines().count();
         let load: String = params.iter().enumerate().map(|(slot, p)| format!("    {} = {};\n", p.id, p.ty.read(slot))).collect();
-        if header.mesh {
+        // a mesh and particles have entry points of their own: only the parameters are added (a mesh it is, should a header ask for both)
+        if header.mesh || header.particles {
             let wgsl = format!("{pre}{source}\n// Velo: the parameters\nfn velo_load() {{\n{load}}}\n");
             return Ok(ShaderNode {
                 name: header.name,
@@ -370,26 +372,8 @@ impl ShaderNode {
                 audio: false,
                 history: false,
                 buffers: Vec::new(),
-                particles: false,
-                mesh: true,
-                wgsl,
-                preamble_lines,
-            });
-        }
-        if header.particles {
-            let wgsl = format!("{pre}{source}\n// Velo: the parameters\nfn velo_load() {{\n{load}}}\n");
-            return Ok(ShaderNode {
-                name: header.name,
-                category: header.category,
-                description: header.description,
-                params,
-                inputs,
-                feedback: false,
-                audio: false,
-                history: false,
-                buffers: Vec::new(),
-                particles: true,
-                mesh: false,
+                particles: !header.mesh,
+                mesh: header.mesh,
                 wgsl,
                 preamble_lines,
             });

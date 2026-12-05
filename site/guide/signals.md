@@ -46,9 +46,11 @@ The tempo chip in the top bar shows the BPM and a dot on every beat. The tempo c
 
 - **Tap**: click the chip on the beat, or press <kbd>T</kbd>. The first tap is a downbeat.
 - **Typed**: the chip's menu sets the BPM by hand and puts the downbeat on now. Setting it by hand stops following the music.
-- **Follow the music**: Velo hears the tempo and shows how sure it is.
+- **Follow the music**: Velo hears the tempo and shows how sure it is. With **Beat 1 on drops** on as well, a drop after 8 bars or more without bass puts the bar's first beat on it, so launches and patterns line up with the music's bars.
 - **Ableton Link**: shares tempo and bar with Live, DJ apps and phones on the same network. The chip says how many peers it found.
 - **MIDI clock**: from any port, picked up when it arrives.
+
+**Master speed**, at the bottom of the chip's menu, sets how fast every look moves: 1 as made, 0.5 at half time for a breakdown, 0 holds them still, up to 4. Only the looks' time changes: the beat, the bar and the music go on as they were, and moving the speed never makes the picture jump. The arrow puts it back to 1. Right-click it to learn a knob for it; a knob's middle is 1. It starts at 1 every time Velo starts.
 
 The **Beat** node turns the tempo into signals: a hit on every beat and a ramp through the bar.
 
@@ -138,7 +140,8 @@ Signals and logic nodes turn numbers into other numbers. A few to start with:
 - **LFO**: a shape that repeats over a number of beats.
 - **Time**: a ramp or a wave over a number of seconds.
 - **Sequencer**: a value a step on each beat.
-- **Envelope**: a rise and a fall on each hit.
+- **Envelope**: a rise and a fall on each hit. Lower its **Sustain** and it falls there over **Decay** first; in **Gate** mode it stays there while what comes in stays over the threshold, as long as a pad is held.
+- **Section**: where the music is in the track, as four outputs: **Drop**, **Build**, **Breakdown** and **Chill**, each 1 while it lasts. It hears the bass, the body and the top against how loud they have been lately, so the input's gain doesn't matter, and catches a drop within a beat. Put it in the shared signals and map Drop onto anything that should go big.
 - **Remap**: brings a signal into the range you want, smoothed.
 - **Math**: two signals made one: added, multiplied, the larger.
 - **Gain**: what comes in made stronger, up to 16 times and never past 1: for a signal too faint to move much.

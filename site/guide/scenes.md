@@ -14,6 +14,7 @@ A **scene** is one look you can launch: "Intro", "Build", "Drop". Each scene has
 - Right-click a card for more: launch it, duplicate it, give it an icon, delete it (<kbd>Ctrl</kbd> <kbd>Backspace</kbd>).
 - The green **Shared signals** entry at the top isn't a scene: it holds the signal nodes every scene can use, such as one kick for the whole show ([Signals](./signals#shared-signals)). It never goes out on its own.
 - **File → Import Scenes** brings every scene of another show into this one, with the shared signals they use.
+- A card that says **HEAVY HERE** was too much for this computer's GPU the last time you edited it: it took more than three quarters of a frame at the output's refresh rate, so it may drop frames. Hover it for the numbers. This is kept per computer, not in the show. To check a whole show on a new computer, right-click any card and pick **Measure every scene** (<kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>M</kbd>): each scene goes into the editor for a second or two while the output plays on, then you're back where you were, with a count of the heavy ones. <kbd>Esc</kbd> stops it.
 
 ## Live and selected
 
@@ -55,6 +56,8 @@ One launch waits at a time: a new one replaces it.
 | **Zoom** | Each picture read nearer or further as they swap |
 | **Glitch** | Blocks turning over at random, colors split |
 | **Flash** | Through white |
+| **Luma** | The new scene's light parts first, its darkest last |
+| **Dissolve** | Pixel by pixel, each at its own moment |
 
 Every transition but Cut takes the length in beats. During it both scenes render, and the mix happens in the same pass that draws the outputs, so it costs almost nothing extra.
 
@@ -64,9 +67,10 @@ The airplane at the top of the scenes panel turns on the **autopilot**, for nigh
 
 - every **4, 8, 16 or 32 bars**, or every so many seconds;
 - in order, or at random (never the scene that's going out);
-- and, if you ask, **on a drop**: when the bass comes back after a breakdown, at least 4 bars after the last drop. It listens to the bass, not the volume, so a breakdown as loud as the rest still counts.
+- and, if you ask, **on a drop**: when the bass comes back after a breakdown, at least 4 bars after the last drop. It listens to the bass, not the volume, so a breakdown as loud as the rest still counts;
+- and, if you ask, **on sections**: when a drop, a build, a breakdown or a chill comes in, as the Section node hears it.
 
-The autopilot launches a beat ahead, so each scene's own boundary lands on the turn. It's off every time Velo starts; its settings stay.
+The autopilot skips scenes marked **HEAVY HERE**, unless every scene it could turn to is heavy. The autopilot launches a beat ahead, so each scene's own boundary lands on the turn. It's off every time Velo starts; its settings stay.
 
 **When silent** picks a scene to hold while the music stops: a DJ changeover, the minutes before the set. After that many seconds of silence (8 to start with; silence is everything under the Audio In's gate) the autopilot launches it, takes no turns while it lasts, and when the music returns launches the scene that was out before, each launch on its own boundary. The silence scene is saved with the project and takes no turns of its own; with the autopilot off it never goes out by itself.
 

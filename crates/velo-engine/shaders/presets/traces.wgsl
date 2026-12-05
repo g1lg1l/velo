@@ -1,95 +1,79 @@
 /*{
   "name": "Traces",
   "category": "generator",
-  "description": "Thin glowing lines drawn across the dark, straight or as box outlines, each wavering a while and then redrawn somewhere else; the hats shake them, the kick flares them",
+  "description": "Violet circuit traces grow from etched dies and fork into plated contacts as amber signals race down the branches on each beat",
   "params": [
     { "id": "style", "type": "int", "default": 0, "names": ["Lines", "Boxes"] },
     { "id": "lines", "type": "int", "default": 20, "min": 1, "max": 48 },
     { "id": "rate", "type": "float", "default": 0.5, "min": 0.05, "max": 4.0 },
-    { "id": "reach", "type": "float", "default": 0.6, "min": 0.1, "max": 1.0 },
-    { "id": "wiggle", "type": "float", "default": 0.3, "min": 0.0, "max": 1.0 },
+    { "id": "reach", "type": "float", "default": 0.8, "min": 0.1, "max": 1.0 },
+    { "id": "wiggle", "type": "float", "default": 0.55, "min": 0.0, "max": 1.0 },
     { "id": "width", "type": "float", "default": 1.4, "min": 0.2, "max": 4.0 },
-    { "id": "glow", "type": "float", "default": 0.8, "min": 0.0, "max": 2.0 },
-    { "id": "tint", "type": "color", "default": [0.45, 0.75, 1.0, 1.0] },
-    { "id": "background", "type": "color", "default": [0.0, 0.0, 0.01, 1.0] },
+    { "id": "glow", "type": "float", "default": 0.95, "min": 0.0, "max": 2.0 },
+    { "id": "tint", "type": "color", "default": [0.41, 0.34, 1.0, 1.0] },
+    { "id": "color_b", "type": "color", "default": [1.0, 0.64, 0.15, 1.0] },
+    { "id": "background", "type": "color", "default": [0.009, 0.009, 0.023, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/
 
-// a random number 0..1 for each whole cell
-fn hash(c: vec2f) -> f32 {
-    let n = bitcast<vec2u>(vec2i(floor(c)));
-    var h = (n.x * 1597334677u) ^ (n.y * 3812015801u);
-    h = (h ^ (h >> 16u)) * 2246822519u;
-    return f32(h ^ (h >> 13u)) / 4294967296.0;
-}
-
-// smooth along x, a different curve for each s
-fn noise(x: f32, s: f32) -> f32 {
-    let i = floor(x);
-    let f = x - i;
-    let u = f * f * (3.0 - 2.0 * f);
-    return mix(hash(vec2f(i, s)), hash(vec2f(i + 1.0, s)), u);
-}
-
-// -0.5..0.5: big bends and fine kinks
-fn wander(x: f32, s: f32) -> f32 {
-    return 0.6 * (noise(x, s) - 0.5) + 0.3 * (noise(x * 2.7 + 5.0, s) - 0.5) + 0.2 * (noise(x * 7.1 + 9.0, s) - 0.5);
-}
-
 fn main_image(uv: vec2f, px: vec2f) -> vec4f {
-    // x runs 0..aspect, y down 0..1
-    let p = uv * vec2f(g.aspect, 1.0);
-    let aa = 1.0 / g.resolution.y;
-    let w = width * 0.0012;
-    let shake = wiggle * (1.0 + 3.0 * audio * g.hat);
-    var core = 0.0;
-    var halo = 0.0;
-    for (var i = 0; i < lines; i++) {
-        let f = f32(i);
-        // each one lives for a while, then is drawn again somewhere else
-        let phase = g.time * rate + hash(vec2f(f, 1.0));
-        let n = floor(phase);
-        let t = phase - n;
-        let r = vec4f(hash(vec2f(f + 11.0, n)), hash(vec2f(f + 23.0, n)), hash(vec2f(f + 37.0, n)), hash(vec2f(f + 51.0, n)));
-        let seed = f * 7.0 + n;
-        // drawn on over the first third, held, gone at the end
-        let grow = smoothstep(0.0, 0.3, t);
-        let life = grow * (1.0 - smoothstep(0.7, 1.0, t));
-        var d = 1.0;
-        var lit = 1.0;
-        // how far past either end of a line (the glow rounds off there instead of stopping dead)
-        var past = 0.0;
-        if style == 0 {
-            // a horizontal or a vertical one, growing from its start
-            let horizontal = r.w < 0.5;
-            let along = select(vec2f(0.0, 1.0), vec2f(1.0, 0.0), horizontal);
-            let span = select(1.0, g.aspect, horizontal);
-            let across_range = select(g.aspect, 1.0, horizontal);
-            let a = dot(p, along);
-            let c = dot(p, along.yx);
-            let dir = select(-1.0, 1.0, r.z < 0.5);
-            let total = reach * span * mix(0.3, 1.0, hash(vec2f(f + 61.0, n)));
-            let at = (a - r.y * span) * dir;
-            let head = total * grow;
-            let bend = shake * 0.04 * wander(a * 5.0 + g.time * 1.5, seed);
-            d = abs(c - r.x * across_range - bend);
-            lit = smoothstep(0.0, 0.01, at) * (1.0 - smoothstep(head - 0.01, head, at));
-            past = max(max(-at, at - head), 0.0);
-            // the tip burns brighter while it's drawn
-            lit += 2.0 * (1.0 - grow) * exp(-abs(at - head) * 40.0) * step(0.0, at);
-        } else {
-            // a box outline, swelling out from its middle
-            let centre = vec2f(r.x * g.aspect, r.y);
-            let half = reach * 0.3 * vec2f(mix(0.25, 1.0, r.z), mix(0.25, 1.0, r.w)) * mix(0.6, 1.0, grow);
-            let q = p - centre + shake * 0.02 * vec2f(wander(p.y * 7.0 + g.time * 1.5, seed), wander(p.x * 7.0 + g.time * 1.5, seed + 3.0));
-            let e = abs(q) - half;
-            d = abs(length(max(e, vec2f(0.0))) + min(max(e.x, e.y), 0.0));
-        }
-        core += (1.0 - smoothstep(w, w + aa, d)) * life * lit;
-        halo += exp(-length(vec2f(d, past)) / (w * 10.0)) * life * max(lit, 1.0);
-    }
-    let flare = 1.0 + 1.5 * audio * g.kick;
-    let col = background.rgb + (tint.rgb * halo * glow * 0.3 + mix(tint.rgb, vec3f(1.0), 0.6) * core) * flare;
+    let v = (uv - 0.5) * vec2f(g.aspect, 1.0);
+    let t = g.time * rate;
+    let board = vec2f(0.96 * v.x + 0.28 * v.y, -0.28 * v.x + 0.96 * v.y) * 1.28 + vec2f(0.33 + 0.033 * t, 0.60 - 0.019 * t);
+    let tile = floor(board);
+    let p = fract(board) - 0.5;
+    let seed = fract(dot(tile, vec2f(0.618, 0.414)));
+    let horizontal = abs(p.x) > abs(p.y);
+    let x = max(abs(p.x), abs(p.y));
+    let y = min(abs(p.x), abs(p.y));
+    let side = select(0.0, 2.0, horizontal) + select(0.0, 1.0, p.x * p.y < 0.0);
+    let tracks = ceil(sqrt(f32(lines)) * 1.36);
+    let pitch = 0.13 / tracks;
+    let bend = 0.245 + 0.04 * wiggle * sin(side * 3.8 + seed * 8.0);
+    // Invert the fan-out to find the nearest pin in its straight, diagonal or outer run.
+    let pin = min(y, max(y / 2.7, (y - x + bend) * 0.5));
+    let lane = floor(pin / pitch);
+    let origin = (lane + 0.5) * pitch;
+    let fan = clamp(x - bend + origin, 0.0, 1.7 * origin);
+    let offset = y - origin - fan;
+    let route = fract(lane * 0.618 + seed + side * 0.321);
+    let linked = fract(lane / 3.0) > 0.6;
+    let end = select(0.22 + reach * (0.17 + 0.15 * route), 0.54, linked);
+    let fork = min(end - 0.045, bend + origin + 0.022);
+    let branch = min(max(x - fork, 0.0), 0.97 * pitch);
+    let spur = min(end, 0.22 + reach * 0.26) - 0.023 - 0.016 * route;
+    let d_main = length(vec2f(max(0.0, x - end), offset));
+    let d_spur = length(vec2f(max(fork - x, max(x - spur, 0.0)), offset - branch));
+    let d = min(d_main, d_spur);
+    let hole = select(vec2f(x - end, offset), vec2f(x - spur, offset - branch), linked);
+    let via = select(length(hole), max(abs(hole.x), abs(hole.y)), style == 1);
+    let aa = 1.28 / g.resolution.y;
+    let w = min(0.19 * pitch, 0.0016 * width);
+    let track = 1.0 - smoothstep(w, w + aa, d);
+    let plating = 1.0 - smoothstep(w * 0.55, w * 0.55 + aa, abs(via - 0.33 * pitch));
+    let phase = fract(t * 0.21 + route);
+    let growth = mix(0.13, end + 0.023, smoothstep(0.0, 0.37, phase));
+    let draw = (1.0 - smoothstep(growth, growth + aa, x)) * (1.0 - smoothstep(0.83, 1.0, phase));
+    let visible = draw * select(0.0, 1.0, lane < tracks);
+    let distance = x - 0.135 + fan * 0.414 + select(0.0, branch * 0.414, d_spur < d_main);
+    let leap = audio * (floor(g.beats) + smoothstep(0.0, 0.22, g.beat_phase)) * 0.23;
+    let behind = fract(t * 0.83 + leap + route - distance * 2.8);
+    let pulse = exp(-behind * 10.0) * (1.0 + audio * g.kick);
+    let copper = max(track, plating);
+    let spill = exp(-d / (w + 0.007)) * glow;
+    let substrate = select(0.0, 0.19 * copper, linked && lane < tracks);
+    var col = background.rgb + tint.rgb * substrate + visible * (tint.rgb * (0.53 * copper + 0.24 * spill) + color_b.rgb * pulse * (1.55 * copper + 0.70 * spill));
+
+    // The bond pads and die share the pin pitch, so every trace meets a visible terminal.
+    let pads = (1.0 - smoothstep(0.17 * pitch, 0.17 * pitch + aa, abs(y - origin))) * (1.0 - smoothstep(0.011, 0.011 + aa, abs(x - 0.143))) * select(0.0, 1.0, lane < tracks);
+    let bevel = exp(-abs(x - 0.13) / (0.0015 + aa)) + 0.5 * exp(-abs(x - 0.111) / (0.001 + aa));
+    let die = max(x, (abs(p.x) + abs(p.y)) * 0.61);
+    let cell = fract((p + 0.12) * 38.0) - 0.5;
+    let gates = smoothstep(0.08, 0.32, min(abs(cell.x), abs(cell.y))) * (1.0 - smoothstep(0.075, 0.08, die));
+    let load = 0.5 + 0.5 * cos(floor((p.x + 0.12) * 38.0) * 0.9 - t * 2.7 + seed * 8.0);
+    let die_color = tint.rgb * (0.046 + 0.45 * bevel + 0.33 * gates) + color_b.rgb * gates * load * load;
+    col = mix(col, die_color, 1.0 - smoothstep(0.13, 0.13 + aa, x));
+    col += pads * mix(tint.rgb, color_b.rgb, min(1.0, pulse * 0.72)) * 0.8;
     return vec4f(col, 1.0);
 }

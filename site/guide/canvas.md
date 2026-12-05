@@ -28,17 +28,21 @@ The groups in the node menu:
 
 | Group | Nodes |
 |---|---|
-| **Generators** | Noise, Gradient, Shapes, Waveform, Shader (with 76 presets), Image, Video, Live (NDI, Spout and cameras in), Media List, AI Image, Text, Text List, Particles, Mesh |
-| **Effects** | Transform, Kaleido, Color, Blur, Feedback, Displace, Opacity, Levels, Threshold, Edges, Channels, Crop, Polar, UV Map, Lookup, Freeze, Time Machine, Key, Luma Blur, Shader FX (with 41 presets, from Glitch and VHS to LED Wall, God Rays, Motion, Pixel Sort, Scramble and Rolling) |
+| **Generators** | Noise, Gradient, Shapes, Waveform, Shader (with 73 presets), Image, Video, Live (NDI, Spout and cameras in), Media List, AI Image, Text, Text List, Particles, Mesh |
+| **Effects** | Transform, Kaleido, Color, Blur, Feedback, Displace, Opacity, Levels, Threshold, Edges, Channels, Crop, Polar, UV Map, Lookup, Freeze, Time Machine, Key, Luma Blur, Shader FX (with 68 presets, from Glitch and VHS to LED Wall, God Rays, Motion, Pixel Sort, Datamosh, Shatter, Tracker, Neon and Thermal) |
 | **Composite** | Blend, Mask, Merge |
 | **Control** | Switch, Grid, Mapping, Layer Stack |
 | **Output** | Output |
-| **Signals** | Audio In, Beat, Beat Kick, LFO, Time, Random, Probe |
+| **Signals** | Audio In, Beat, Beat Kick, Band, Section, LFO, Time, Random, Probe |
 | **Logic** | Remap, Math, Gain, Envelope, Counter, Sequencer, Sample & Hold, Toggle, Compare, Timer, Smooth, Quantize, Speed, Delay, Spring, Slope |
 
 Each node's line in the menu says what it does, and the inspector shows its values once it's selected. Generators, effects and composites make pictures; signals and logic make numbers, which move values (see [Signals and jacks](./signals)).
 
+**Text** shows its words as typed, except three that change by themselves: `{time}` is the time (21:05), `{bpm}` the tempo (128), and `{to 23:00}` counts down to 23:00 (4:59, or 1:04:59 over an hour). The countdown stays at 0:00 for six hours after, then counts to the next day's. Anything else in braces stays as you typed it. The time is local on macOS, UTC elsewhere for now.
+
 **Time Machine** shows its input as it was a moment ago: up to 119 frames back, two seconds at 60 fps. Wire a Gradient into its map for a slit-scan: each row or column comes from its own moment, the dark parts now, the bright ones further back. Any picture works as the map, a shape or a noise too. It keeps those frames at a quarter size, about 124 MB of video memory at 1080p, so what it shows from the past is a little softer than the input.
+
+**Image** and **Video** play a clip at its own speed, or, with **Length** set to a number of bars, make each pass through it last that many bars of the tempo, starting on a bar: it stays on the beat when the tempo changes. **At the end** loops it, holds its last frame, or stops it (nothing shows); a **Cue** plays it again.
 
 ### Adding one
 
@@ -47,6 +51,7 @@ Each node's line in the menu says what it does, and the inspector shows its valu
 - Double-click the empty canvas to add a node where you clicked.
 - Drag a wire out of an output and let it go on empty canvas: the menu opens, and the node you pick is wired from it.
 - Drop a picture, a GIF or a folder of frames on the window to add it as an Image node; several files at once come in together. An ISF shader (`.fs`, `.frag` or `.glsl`) dropped the same way becomes a Shader node.
+- A show keeps its pictures, movies and fonts where they are on disk. If some aren't there when it opens (another computer, a drive renamed), Velo says how many, and their nodes show black. **Find them…** on that message, or **File → Find missing files…**, searches a folder you pick and its folders for files of the same names, and points the nodes at them, in one undo step. Hidden folders are skipped, and the search stops after 50,000 entries: pick the folder nearest the files.
 
 ### Changing one
 
@@ -54,8 +59,10 @@ Each node's line in the menu says what it does, and the inspector shows its valu
 - Double-click a node, or click its name in the inspector, to rename it.
 - <kbd>E</kbd> turns the selection off or on, as does a card's power button. A picture node that's off passes its first input through (black if nothing is wired in); a signal that's off moves nothing. The Output stays on.
 - <kbd>Ctrl</kbd> <kbd>D</kbd> duplicates the selection, <kbd>Delete</kbd> deletes it.
-- Right-click a node for its menu: **Parameters** (its values dropped down on the canvas), **Rename…**, **Duplicate**, **Turn off**, **Replace with…**, **Disconnect** and **Delete**.
+- <kbd>Ctrl</kbd> <kbd>C</kbd> copies the selection and <kbd>Ctrl</kbd> <kbd>X</kbd> cuts it. <kbd>Ctrl</kbd> <kbd>V</kbd> pastes it at the pointer, in this scene or another: values, files and the wires among the nodes come along. A wire to a node that stayed behind is left out; a signal's line from one stays if that node is in the scene it lands in. Undo takes the paste back in one step. While you type in a field, these keys copy and paste its text.
+- Right-click a node for its menu: **Parameters** (its values dropped down on the canvas), **Rename…**, **Duplicate**, **Turn off**, **Replace with…**, **Edit as shader**, **Disconnect** and **Delete**.
 - **Replace with…** turns a node into another kind where it stands. Its values and links stay where they fit.
+- **Edit as shader** turns a built-in node (Noise, Gradient, Shapes, Waveform, Mask or an effect other than Feedback) into a Shader or Shader FX running the built-in's own code, so you can change it from there. Its name, values, links, macros and bindings stay. Undo brings the built-in back.
 - Every node shows what it costs the GPU, in milliseconds, in its footer.
 
 ## Wires
@@ -92,7 +99,7 @@ Arrange lays the cables out too. A cable that would run under a column of cards 
 ## Keeping a big graph in order
 
 - **Groups.** Select a few nodes and press <kbd>Ctrl</kbd> <kbd>G</kbd> (or right-click one, **Group**): a frame goes round them, with a name. The frame follows its nodes. Drag its title to move them all, click it to select them, double-click it to rename, right-click it to ungroup. A group changes nothing in the picture.
-- **Notes.** Right-click the empty canvas, **Write a note here**: words straight on the canvas, a title over a part of the graph or a note to self. Drag a note to move it, double-click it to edit, right-click it for its size (Large, Heading, Label) or to delete it.
+- **Notes.** Right-click the empty canvas, **Write a note here**: words straight on the canvas, a title over a part of the graph or a note to self. Drag a note to move it, double-click it to edit, right-click it for its size (Large, Heading, Label) or to delete it. Click a note to choose it: it gets an outline, and the Inspector shows its words, size, font (Inter or Mono), **Bold** and **Italic**. Delete takes it off.
 - **Bends.** Double-click a cable (or right-click it, **Add a bend here**): it gets a point there, to drag it round whatever is in its way. Double-click the point to take it off. A bend is a [cable tie](./cable-ties) holding one cable, shown as a small dot of the cable's colour where it holds it, turned or straight. With the toolbar's **Traces** on, a cable turns at its bends and runs level, upright or at 45° between them: put two bends level or one above the other for a straight run, anywhere else for a 45° slope. A bend you drag lines up with the ports its cable joins and with its other bends when it comes near; hold <kbd>Alt</kbd> to put it anywhere.
 
 ### Hide the nodes

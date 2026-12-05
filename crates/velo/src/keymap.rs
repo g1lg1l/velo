@@ -22,7 +22,7 @@ const fn cmd(group: &'static str, id: &'static str, label: &'static str) -> Comm
 }
 
 /// In the shortcut sheet's order: the canvas first, it's where you work.
-pub const COMMANDS: [Command; 59] = [
+pub const COMMANDS: [Command; 66] = [
     cmd("Nodes", "canvas.add", "Add a node"),
     cmd("Nodes", "canvas.find", "Find a node"),
     cmd("Nodes", "canvas.home", "Zoom to fit"),
@@ -33,6 +33,9 @@ pub const COMMANDS: [Command; 59] = [
     cmd("Nodes", "canvas.select_all", "Select all nodes"),
     cmd("Nodes", "canvas.toggle", "Turn the selection off or on"),
     cmd("Nodes", "canvas.duplicate", "Duplicate the selection"),
+    cmd("Nodes", "canvas.copy", "Copy the selection"),
+    cmd("Nodes", "canvas.cut", "Cut the selection"),
+    cmd("Nodes", "canvas.paste", "Paste the copied nodes"),
     cmd("Nodes", "canvas.group", "Group the selection"),
     cmd("Nodes", "canvas.delete", "Delete the selection"),
     cmd("Nodes", "canvas.import_isf", "Import an ISF shader"),
@@ -42,6 +45,9 @@ pub const COMMANDS: [Command; 59] = [
     cmd("Stage", "stage.pattern", "Test pattern"),
     cmd("Stage", "stage.adjust", "Set up the outputs"),
     cmd("Stage", "stage.record", "Record the output"),
+    cmd("Stage", "stage.still", "Save a still of the output"),
+    cmd("Stage", "stage.replay", "Save the replay: the output's last minute"),
+    cmd("Stage", "stage.keep_replay", "Keep the last minute (replay)"),
     cmd("Stage", "stage.tap", "Tap tempo"),
     cmd("Stage", "stage.learn", "MIDI learn"),
     cmd("Stage", "stage.launch", "Launch the selected scene"),
@@ -78,6 +84,7 @@ pub const COMMANDS: [Command; 59] = [
     cmd("Scenes", "scene.add", "New scene"),
     cmd("Scenes", "app.rename", "Rename the scene"),
     cmd("Scenes", "scene.remove", "Delete the scene"),
+    cmd("Scenes", "app.measure", "Measure every scene: what each costs this computer"),
     cmd("Find", "app.palette", "Command palette"),
     cmd("Find", "app.shortcuts", "Keyboard shortcuts"),
     cmd("Find", "app.preferences", "Preferences"),
@@ -132,6 +139,8 @@ impl Preset {
             (Preset::Velo, "scene.add") => vec![k(CS, Key::N)],
             (Preset::Velo, "app.rename") => vec![k(N, Key::F2)],
             (Preset::Velo, "scene.remove") => vec![k(C, Key::Backspace)],
+            // M for measure
+            (Preset::Velo, "app.measure") => vec![k(CS, Key::M)],
             // TouchDesigner's: Tab for the node menu, H for home; then Figma's view keys
             (Preset::Velo, "canvas.add") => vec![k(N, Key::Tab)],
             // Cmd F, and Ctrl F on a Mac too
@@ -145,6 +154,9 @@ impl Preset {
             (Preset::Velo, "canvas.select_all") => vec![k(C, Key::A)],
             (Preset::Velo, "canvas.toggle") => vec![k(N, Key::E)],
             (Preset::Velo, "canvas.duplicate") => vec![k(C, Key::D)],
+            (Preset::Velo, "canvas.copy") => vec![k(C, Key::C)],
+            (Preset::Velo, "canvas.cut") => vec![k(C, Key::X)],
+            (Preset::Velo, "canvas.paste") => vec![k(C, Key::V)],
             (Preset::Velo, "canvas.group") => vec![k(C, Key::G)],
             (Preset::Velo, "canvas.delete") => vec![k(N, Key::Delete), k(N, Key::Backspace)],
             (Preset::Velo, "canvas.import_isf") => vec![k(CS, Key::I)],
@@ -155,6 +167,10 @@ impl Preset {
             (Preset::Velo, "stage.pattern") => vec![k(CS, Key::T)],
             (Preset::Velo, "stage.adjust") => vec![k(CS, Key::K)],
             (Preset::Velo, "stage.record") => vec![k(CS, Key::R)],
+            // beside Record: S for still, R for replay
+            (Preset::Velo, "stage.still") => vec![k(CA, Key::S)],
+            (Preset::Velo, "stage.replay") => vec![k(CA, Key::R)],
+            (Preset::Velo, "stage.keep_replay") => vec![k(CA, Key::K)],
             (Preset::Velo, "stage.tap") => vec![k(N, Key::T)],
             (Preset::Velo, "stage.learn") => vec![k(N, Key::L)],
             (Preset::Velo, "stage.launch") => vec![k(N, Key::Space)],

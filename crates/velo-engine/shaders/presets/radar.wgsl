@@ -1,57 +1,68 @@
 /*{
   "name": "Radar",
   "category": "generator",
-  "description": "A radar scope: the sweep goes round leaving a fading glow, and contacts light up as it passes over them; the kick pings a ring out, the hats add static",
+  "description": "A sea-green sweep picks out contour lines on a phosphor chart, with amber echoes that flare on the kick and linger behind the beam",
   "params": [
-    { "id": "speed", "type": "float", "default": 0.25, "min": -2.0, "max": 2.0 },
-    { "id": "rings", "type": "int", "default": 4, "min": 1, "max": 10 },
-    { "id": "contacts", "type": "int", "default": 8, "min": 0, "max": 24 },
-    { "id": "afterglow", "type": "float", "default": 0.5, "min": 0.05, "max": 1.0 },
-    { "id": "size", "type": "float", "default": 0.44, "min": 0.1, "max": 1.0 },
-    { "id": "tint", "type": "color", "default": [0.25, 1.0, 0.5, 1.0] },
-    { "id": "background", "type": "color", "default": [0.0, 0.03, 0.02, 1.0] },
+    { "id": "speed", "type": "float", "default": 0.157, "min": -2.0, "max": 2.0 },
+    { "id": "rings", "type": "int", "default": 5, "min": 1, "max": 10 },
+    { "id": "contacts", "type": "int", "default": 12, "min": 0, "max": 24 },
+    { "id": "afterglow", "type": "float", "default": 0.64, "min": 0.05, "max": 1.0 },
+    { "id": "size", "type": "float", "default": 0.79, "min": 0.1, "max": 1.0 },
+    { "id": "tint", "type": "color", "default": [0.14, 0.92, 0.73, 1.0] },
+    { "id": "color_b", "type": "color", "default": [1.0, 0.58, 0.19, 1.0] },
+    { "id": "background", "type": "color", "default": [0.005, 0.019, 0.024, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/
 
-// Velo's own, after React Bits' Radar (its code isn't used: MIT + Commons Clause).
-
-// a random number 0..1 for each whole cell
-fn hash(c: vec2f) -> f32 {
-    let n = bitcast<vec2u>(vec2i(floor(c)));
-    var h = (n.x * 1597334677u) ^ (n.y * 3812015801u);
-    h = (h ^ (h >> 16u)) * 2246822519u;
-    return f32(h ^ (h >> 13u)) / 4294967296.0;
-}
-
 fn main_image(uv: vec2f, px: vec2f) -> vec4f {
-    // in the scope's radii from its middle
-    let s = (uv - 0.5) * vec2f(g.aspect, 1.0) / size;
-    let r = length(s);
-    let aa = 1.0 / (g.resolution.y * size);
-    let turns = g.time * speed;
-    // how long ago the sweep passed here, in turns
-    let ago = fract(turns - atan2(s.y, s.x) / 6.2831853);
-    let fade = 4.0 / afterglow;
-    let trail = exp(-ago * fade);
-    // range rings, the cross, the rim
+    let p = (uv - vec2f(0.44, 0.54)) * vec2f(g.aspect, 1.0) / size;
+    let r = length(p);
+    let tau = 6.2831853;
+    let bearing = atan2(p.y, p.x) / tau;
+    let sweep = g.time * speed - 0.18;
+    let direction = select(1.0, -1.0, speed < 0.0);
+    let age = fract((sweep - bearing) * direction);
+    let aa = 1.0 / (size * g.resolution.y);
+    let trail = exp(-age * 5.0 / afterglow);
+    let beam_dist = min(age, 1.0 - age) * tau * r;
+    let beam = exp(-beam_dist / (0.002 + aa)) + 0.35 * exp(-beam_dist * 65.0);
+    let scope = 1.0 - smoothstep(0.98, 1.0, r);
     let n = f32(rings);
-    let ring = 1.0 - smoothstep(aa * n, aa * n * 2.5, abs(fract(r * n + 0.5) - 0.5));
-    let cross = 1.0 - smoothstep(aa, aa * 2.5, min(abs(s.x), abs(s.y)));
-    var light = (ring + cross) * 0.22 * (0.5 + trail) + trail * 0.3 + exp(-ago * 250.0) * 1.2;
-    // contacts drifting slowly: each lights as the sweep crosses it, then fades
-    for (var i = 0; i < contacts; i++) {
-        let k = f32(i);
-        let way = hash(vec2f(k, 2.0)) + g.time * 0.01 * (hash(vec2f(k, 3.0)) - 0.5);
-        let at = (0.2 + 0.7 * hash(vec2f(k, 1.0))) * vec2f(cos(way * 6.2831853), sin(way * 6.2831853));
-        let d = length(s - at);
-        let seen = exp(-fract(turns - way) * fade * 0.7);
-        light += seen * ((1.0 - smoothstep(0.012, 0.03, d)) * 2.0 + exp(-d * 30.0) * 0.6);
-    }
-    // the kick's ping
-    light += audio * g.kick * exp(-abs(r - (1.0 - g.kick)) * 25.0);
-    light += audio * g.hat * 0.1 * hash(px + floor(g.time * 30.0) * 17.0);
-    let scope = 1.0 - smoothstep(1.0, 1.0 + aa * 2.0, r);
-    let rim = 1.0 - smoothstep(aa * 1.5, aa * 4.0, abs(r - 1.0));
-    return vec4f(background.rgb * scope + tint.rgb * (light * scope + rim * 0.8), 1.0);
+    let range = abs(fract(r * n + 0.5) - 0.5) / n;
+    let ring = 1.0 - smoothstep(0.001, 0.001 + aa, range);
+    let ticks = abs(fract(bearing * 120.0 + 0.5) - 0.5);
+    let major = abs(fract(bearing * 24.0 + 0.5) - 0.5) < 0.07;
+    let ticks_band = 1.0 - smoothstep(0.001, aa + 0.001, abs(r - 1.0) - select(0.009, 0.024, major));
+    let inner_scale = (1.0 - smoothstep(0.004, 0.004 + aa, abs(r - 0.6))) * (1.0 - smoothstep(0.08, 0.14, ticks));
+    let bezel = ticks_band * (1.0 - smoothstep(0.09, 0.12 + aa * 16.0, ticks));
+    let grid = abs(fract(p * 4.0 + 0.5) - 0.5);
+    let crosses = (1.0 - smoothstep(0.005, 0.005 + aa * 4.0, min(grid.x, grid.y))) * (1.0 - smoothstep(0.05, 0.07, max(grid.x, grid.y)));
+
+    // The survey contours stay on the glass between passes of the sweep.
+    let bend = sin(p.y * 5.1 + 1.4 * cos(p.x * 4.0));
+    let land = sin(p.x * 7.4 + bend * 2.1) + 0.54 * cos(p.y * 6.6 - 1.7 * bend) + 0.21 * sin(p.x * 16.0 + p.y * 10.0);
+    let contour = abs(fract(land * 2.0 + 0.5) - 0.5);
+    let iso = 1.0 - smoothstep(0.02, 0.02 + max(fwidth(land), 0.008) * 1.5, contour);
+    let coast = smoothstep(-0.2, 0.25, land) * (0.17 + 0.83 * iso);
+    let grit = fract(52.9829 * fract(dot(floor(px), vec2f(0.06711, 0.00584))));
+    var green = 0.09 * crosses + 0.32 * inner_scale + 0.61 * bezel + 0.27 * exp(-abs(r - 0.973) / (aa + 0.001));
+    green += coast * (0.19 + 0.78 * trail * scope) + scope * (0.29 * ring + trail * (0.15 + 0.13 * grit) + beam * 0.9);
+    green += 0.74 * exp(-abs(r - 0.018) / (aa + 0.001));
+    green += grit * (0.015 + 0.025 * audio * g.hat);
+
+    // One return per angular sector bounds the work even at the maximum contact count.
+    let sectors = f32(max(contacts, 1));
+    let sector = floor(fract(bearing) * sectors);
+    let drift = 0.12 * sin(g.time * 0.24 + sector * 1.81);
+    let way = (sector + 0.5 + drift) / sectors;
+    let radius = 0.28 + 0.62 * fract(0.17 + sector * 0.618034);
+    let delta = p - radius * vec2f(cos(tau * way), sin(tau * way));
+    let d = length(delta);
+    let echo = exp(-fract((sweep - way) * direction) * 2.6 / afterglow);
+    let hit = audio * g.kick * (0.35 + 0.65 * fract(sector * 0.75488 + 0.23));
+    let blip = (0.12 + echo + hit) * (1.3 * exp(-d / (0.006 + aa)) + 0.44 * exp(-d * 41.0));
+    let ripple = (echo + hit) * exp(-abs(d - 0.017 - 0.036 * (1.0 - min(1.0, echo + hit))) / (0.002 + aa));
+    let col = background.rgb + tint.rgb * green + color_b.rgb * select(0.0, blip + 0.65 * ripple, contacts > 0);
+    return vec4f(col, 1.0);
 }

@@ -1057,11 +1057,16 @@ pub fn unmenu(ui: &mut Ui) {
 /// A menu line that is one of a set, or a switch: a tick in the icon column while it's on, its
 /// label starting where the lines with an icon start theirs.
 pub fn menu_tick(ui: &mut Ui, t: &Theme, on: bool, label: &str) -> Response {
+    ui.add(tick_button(ui, t, on, label))
+}
+
+/// [`menu_tick`]'s button, for a row that adds its shortcut.
+pub fn tick_button(ui: &Ui, t: &Theme, on: bool, label: &str) -> egui::Button<'static> {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
     job.append(crate::icons::CHECK, 0.0, egui::TextFormat::simple(font.clone(), if on { t.accent } else { Color32::TRANSPARENT }));
     job.append(&format!("  {label}"), 0.0, egui::TextFormat::simple(font, Color32::PLACEHOLDER));
-    ui.add(egui::Button::new(job))
+    egui::Button::new(job)
 }
 
 pub fn menu_title(ui: &mut Ui, t: &Theme, text: &str) {
@@ -1084,11 +1089,20 @@ pub fn menu_footer(ui: &mut Ui, t: &Theme, text: &str) {
     });
 }
 
+pub fn choice_menu<I: IntoIterator<Item: AsRef<str>>>(t: &Theme, button: &Response, current: Option<usize>, labels: impl FnOnce() -> I) -> Option<usize> {
+    menu(t, button).show(|ui| choose_labels(ui, t, labels(), current))?.inner
+}
+
+pub fn choose_labels(ui: &mut Ui, t: &Theme, labels: impl IntoIterator<Item: AsRef<str>>, current: Option<usize>) -> Option<usize> {
+    let items: Vec<_> = labels.into_iter().map(|label| ("", label)).collect();
+    choose(ui, t, &items, current)
+}
+
 /// A list to choose one from, in a [`menu`], laid out as the node menu: the search on top
 /// (typing filters, ↑ ↓ walk, Enter picks), the list (`items` are (group, label), each group
 /// under its title, "" has none), what the keys do at the foot. The index picked; the menu
 /// closes.
-pub fn choose(ui: &mut Ui, t: &Theme, items: &[(&str, &str)], current: Option<usize>) -> Option<usize> {
+pub fn choose(ui: &mut Ui, t: &Theme, items: &[(&str, impl AsRef<str>)], current: Option<usize>) -> Option<usize> {
     let id = ui.make_persistent_id("choose");
     let pass = ui.ctx().cumulative_pass_nr();
     // the search and the line walked to start over each time the menu opens
@@ -1104,7 +1118,7 @@ pub fn choose(ui: &mut Ui, t: &Theme, items: &[(&str, &str)], current: Option<us
     menu_line(ui, t);
     let (up, down, enter) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)));
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
-    let shown: Vec<usize> = (0..items.len()).filter(|&i| words.iter().all(|w| format!("{} {}", items[i].0, items[i].1).to_lowercase().contains(w.as_str()))).collect();
+    let shown: Vec<usize> = (0..items.len()).filter(|&i| words.iter().all(|w| format!("{} {}", items[i].0, items[i].1.as_ref()).to_lowercase().contains(w.as_str()))).collect();
     let last = shown.len().saturating_sub(1);
     let mut k = at.unwrap_or_else(|| shown.iter().position(|&i| Some(i) == current).unwrap_or(0)).min(last);
     if down {
@@ -1125,7 +1139,7 @@ pub fn choose(ui: &mut Ui, t: &Theme, items: &[(&str, &str)], current: Option<us
             ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                 let mut group = "";
                 for (n, &i) in shown.iter().enumerate() {
-                    let (g, label) = items[i];
+                    let (g, label) = (items[i].0, items[i].1.as_ref());
                     if g != group {
                         group = g;
                         if !g.is_empty() {

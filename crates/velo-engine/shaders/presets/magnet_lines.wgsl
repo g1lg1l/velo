@@ -9,9 +9,9 @@
     { "id": "speed", "type": "float", "default": 0.4, "min": 0.0, "max": 3.0 },
     { "id": "wander", "type": "float", "default": 1.0, "min": 0.0, "max": 1.0 },
     { "id": "magnet", "type": "vec2", "default": [0.0, 0.0], "min": -1.0, "max": 1.0 },
-    { "id": "color_a", "type": "color", "default": [0.45, 0.5, 1.0, 1.0] },
-    { "id": "color_b", "type": "color", "default": [1.0, 0.4, 0.7, 1.0] },
-    { "id": "background", "type": "color", "default": [0.0, 0.0, 0.02, 1.0] },
+    { "id": "color_a", "type": "color", "default": [0.05, 0.75, 0.7, 1.0] },
+    { "id": "color_b", "type": "color", "default": [0.85, 1.0, 0.35, 1.0] },
+    { "id": "background", "type": "color", "default": [0.0, 0.01, 0.02, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/

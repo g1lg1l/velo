@@ -14,6 +14,7 @@
 //! /velo/tempo/bpm                f
 //! /velo/tempo/resync                      a downbeat now
 //! /velo/blackout                 [i|f|T|F] on or off; nothing flips it
+//! /velo/speed                    f 0..4   the master speed: how fast every look's time runs
 //! /velo/op/<operator>            [s]      any operator, its props as JSON (only when allowed)
 //! /any/other/address             [f]      what a binding learned for it does
 //! ```
@@ -463,6 +464,10 @@ impl App {
                 Some(k) => self.set_travel(&Target::Freeze, if k >= 0.5 { 1.0 } else { 0.0 }, now),
                 None => self.trigger(&Target::Freeze, m.at, now),
             },
+            ["velo", "speed"] => match (number, &mut self.live) {
+                (Some(speed), Some(live)) if speed.is_finite() => live.set_speed(speed as f32),
+                _ => return false,
+            },
             ["velo", "op", id] => {
                 if !self.settings.osc.ops {
                     return false;
@@ -580,6 +585,7 @@ impl App {
                 ("/velo/tempo/resync", tr!("The downbeat is now")),
                 ("/velo/blackout [f]", tr!("Flips blackout, or 1 on and 0 off")),
                 ("/velo/freeze [f]", tr!("Flips freeze, or 1 on and 0 off")),
+                ("/velo/speed f", tr!("The master speed, 0 (still) to 4")),
                 ("/velo/op/<operator> s", tr!("Runs an operator, its settings as JSON")),
                 ("/any/address f", tr!("Any other: learned on a control, as MIDI is")),
             ];

@@ -7,7 +7,7 @@
     { "id": "scale", "type": "float", "default": 1.5, "min": 0.4, "max": 6.0 },
     { "id": "threads", "type": "float", "default": 6.0, "min": 0.0, "max": 20.0 },
     { "id": "glow", "type": "float", "default": 1.0, "min": 0.0, "max": 3.0 },
-    { "id": "color_a", "type": "color", "default": [0.45, 0.3, 1.0, 1.0] },
+    { "id": "color_a", "type": "color", "default": [0.15, 0.35, 1.0, 1.0] },
     { "id": "color_b", "type": "color", "default": [0.1, 0.8, 0.9, 1.0] },
     { "id": "background", "type": "color", "default": [0.01, 0.0, 0.03, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }

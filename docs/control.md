@@ -29,7 +29,7 @@ pub enum Control  { Midi { port: Option<String>, channel: u8, msg: MidiMsg },  /
                     Osc(String) }                                              // "/1/fader1", outside /velo/
 pub enum MidiMsg  { Cc(u8), Note(u8), ProgramChange, Cc14(u8) }
 pub enum Target   { Macro(u8), Param { node, param }, LaunchScene(usize), LaunchSelected,
-                    Variation(usize), Blackout, Freeze, TapTempo }
+                    Variation(usize), Blackout, Freeze, TapTempo, Speed }
 pub enum Behavior { Absolute { takeover: Takeover }, Relative { mode: RelMode, step: f32 }, Trigger, Toggle,
                     Momentary }
 pub enum Takeover { Jump, Pickup }
@@ -43,9 +43,9 @@ pub enum Takeover { Jump, Pickup }
 | Relative | endless encoder | Turns the value by `step` of its travel a click (1/128 when learned). Three dialects: two's complement (1 / 127), binary offset (65 / 63), sign-magnitude (1 / 65). A frame's clicks add up. |
 | Trigger | pad, key | Fires on a press: a note-on, a CC rising past 64, a program change, a key going down. |
 | Toggle | pad, key | Each press flips it. |
-| Momentary | pad | At its top end while held, at its bottom once let go: a note-off or a note-on at 0, a CC under 64, an OSC value under a half. On a macro, a parameter, blackout or freeze, from a note, a CC or an OSC address (not a key). Chosen in the bindings list; a pad is learned as Toggle. A tap shorter than a UI frame is over before the next sync and shows nothing. |
+| Momentary | pad | At its top end while held, at its bottom once let go: a note-off or a note-on at 0, a CC under 64, an OSC value under a half. On a macro, a parameter, the master speed, blackout or freeze, from a note, a CC or an OSC address (not a key). Chosen in the bindings list; a pad is learned as Toggle. A tap shorter than a UI frame is over before the next sync and shows nothing. |
 
-On a press, continuous targets (a macro, a parameter, blackout, freeze) flip between their ends and the rest fire. A latching pad (127 on, 0 off) flips only on its 127. A **program change** launches scene `index + program`: `LaunchScene(0)`, what learn makes, maps program 0 to the first scene.
+On a press, continuous targets (a macro, a parameter, the master speed, blackout, freeze) flip between their ends and the rest fire. A latching pad (127 on, 0 off) flips only on its 127. A **program change** launches scene `index + program`: `LaunchScene(0)`, what learn makes, maps program 0 to the first scene.
 
 **Keys.** `Control::Key` is a key of the computer's keyboard pressed alone, by the name on it: a letter, a digit or `F1` to `F12`. It has no travel, so `binding.add` takes it with Trigger or Toggle only, on any target; as JSON (the agents' bridge, OSC's `/velo/op/binding.add`) it is `{"Key": "4"}`.
 
@@ -54,7 +54,7 @@ On a press, continuous targets (a macro, a parameter, blackout, freeze) flip bet
 - **Never while typing.** As for the stage keys, nothing fires while a text field or the code editor has the keyboard, or a dialog, the command palette or the node menu is open.
 - **Which keys.** Not Esc, Space, Tab, Enter, the arrows or Delete: they move around the interface. The key is the one the keymap sees (the letter or digit the layout types), so a binding and a command on the same key are always about the same key.
 
-**The output window** takes Esc (it closes) and, while its projection is adjusted ([rendering.md](rendering.md) §5; the setup panel, from the Output menu or Shift+Cmd+K, `stage.adjust`; closing the panel ends it), the mouse and these keys, none of them bindings: drag a corner or a mask's point; a click away from them picks the mask under it; Tab picks the next handle; the arrows nudge the picked one a pixel, ten with Shift; Delete removes the picked one's mask; Esc ends adjusting. **Draw a mask** in the menu starts a mask: each click adds a point, Enter or a click on its first point closes it, Esc drops it. The event loop owns the window, so it edits the projection in what it shares with the UI and sends the engine the one in use when it changes; the UI keeps it with the preferences once a drag ends.
+**The output window** takes Esc (it closes) and, while its projection is adjusted ([rendering.md](rendering.md) §5; the setup panel, from the Output menu or Shift+Cmd+K, `stage.adjust`; closing the panel ends it), the mouse and these keys, none of them bindings: drag a corner, a grid point or a mask's point; a click away from them picks the mask under it; Tab picks the next handle; the arrows nudge the picked one a pixel, ten with Shift; Delete removes the picked one's mask; Esc ends adjusting. **Draw a mask** in the menu starts a mask: each click adds a point, Enter or a click on its first point closes it, Esc drops it. The event loop owns the window, so it edits the projection in what it shares with the UI and sends the engine the one in use when it changes; the UI keeps it with the preferences once a drag ends.
 
 **Soft takeover.** After a scene launch a physical knob at 20 % may drive a macro now at 70 %. `Pickup` moves the value only once the knob is within 1.5 steps of it or has crossed it since its last message; a knob that set the value last time is on it, so it keeps driving. `Jump` applies at once. Learn makes macro knobs Pickup and parameter knobs Jump.
 
@@ -97,6 +97,8 @@ One beat clock on the render thread drives everything on the beat. Its tempo com
 
 The clock gives `bpm`, `beat_phase` and `bar_phase` to shaders, and `beat` and `bar_phase` as sources for mappings. **Projector lag** (the output setup panel, 0 to 250 ms, kept with the preferences: it belongs to the computer's output, not the show): a projector or an LED processor shows a picture 30 to 100 ms after it's drawn, so everything the clock drives is drawn that much ahead (launches and their transitions, the beat, the bar, Beat Kick's trigger, LFOs, sequencers, a Media List's turns), and lands on the beat on the wall. Taps, resyncs, a MIDI clock's beats and Link's stay where they happened: only what the clock shows moves. What the music itself makes (a kick heard, the bass) can't be drawn before it's heard, so it still shows the projector's lag. The preview and the laptop's own screen run that much early too.
 
+**Master speed** (the tempo chip's menu, `Target::Speed`, `/velo/speed`): how fast every look's `time` runs, 0 (still) to 4 (`velo_core::MAX_SPEED`), 1 as made. The render thread adds each frame's seconds times the speed (`runtime::advance`), so a new speed bends the motion and never jumps it. Only `time` runs at it (with `step`, how far it moved, which ISF's `TIMEDELTA` reads), what counts on it (a Media List's or Text List's seconds), and the films playing at their own speed (in bars they keep the beat): `delta`, the beat clock, the bar, the music's `_time` clocks, LFOs and launches keep the real time, so a look moved by `delta` (Particles, trails) and the beat go on as before. A knob drives it along a square curve (its middle is 1: `travel` in midi.rs); a pad flips it between 0 and 4. Like Freeze it's a performance state: not saved, 1 at every start, kept when the engine restarts.
+
 Not yet: Pioneer Pro DJ Link and Denon StageLinq.
 
 ## 5. Threading and timing
@@ -121,6 +123,7 @@ OSC in, on a UDP port (9000 by default), off until Preferences → Control turns
 /velo/tempo/resync                       the downbeat is now
 /velo/blackout                 [i|f|T|F] on or off; no argument flips it
 /velo/freeze                   [i|f|T|F] the same
+/velo/speed                    f 0..4    the master speed (§4)
 /velo/op/<operator>            [s]       any operator, its props as JSON (only when allowed)
 /any/other/address             [f|i|T|F] what its binding does (below)
 ```

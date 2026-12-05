@@ -65,7 +65,7 @@ Unknown keys are an error, so a typo doesn't pass silently.
 ### What Velo writes around the body
 | Name | Content |
 |---|---|
-| `g` | The globals: `resolution` (vec2), `time`, `delta`, `frame`, `aspect`, `bpm`, `beat_phase`, `bar_phase`, `level`, `bass`, `mid`, `high`, `kick`, `snare`, `hat` (0..1, the hits as envelopes), `bass_time`, `mid_time`, `high_time`, `level_time` (clocks that run faster when a band is busy), `melody`, `beats` (beats counted so far) |
+| `g` | The globals: `resolution` (vec2), `time` (seconds, run at the master speed, docs/control.md §4), `delta` (the frame's real seconds), `frame`, `aspect`, `bpm`, `beat_phase`, `bar_phase`, `level`, `bass`, `mid`, `high`, `kick`, `snare`, `hat` (0..1, the hits as envelopes), `bass_time`, `mid_time`, `high_time`, `level_time` (clocks that run faster when a band is busy), `melody`, `beats` (beats counted so far), `step` (how far `time` moved since the last frame: `delta` at the master speed, for a look that ticks on `time`) |
 | `<param id>` | Each parameter as a plain variable named by its id: write `speed`, not `params.speed` |
 | `<input id>` | One `texture_2d<f32>` per input |
 | `<buffer id>` | One `texture_2d<f32>` per buffer, after the inputs. In a buffer's pass `px` still counts the canvas's pixels: use `textureDimensions(id)` for the buffer's own |

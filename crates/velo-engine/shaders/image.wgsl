@@ -2,7 +2,7 @@
   "name": "Image",
   "category": "generator",
   "description": "A picture from a file: a still, an animated GIF, a folder of frames or a HAP movie",
-  "inputs": [{ "id": "src", "type": "texture" }],
+  "inputs": [{ "id": "src", "type": "texture" }, { "id": "hap_alpha", "type": "texture" }],
   "params": [
     { "id": "fit", "type": "int", "default": 0, "names": ["Fill", "Fit", "Stretch"] },
     { "id": "speed", "type": "float", "default": 1.0, "min": 0.0, "max": 4.0 },
@@ -19,12 +19,16 @@
     { "id": "loop_end", "type": "float", "default": 1.0, "min": 0.0, "max": 1.0 },
     { "id": "direction", "type": "int", "default": 0, "names": ["Forward", "Reverse", "Ping-pong"] },
     { "id": "cue", "type": "float", "default": 0.0, "min": 0.0, "max": 1.0 },
-    { "id": "scrub", "type": "float", "default": 0.0, "min": 0.0, "max": 1.0 }
+    { "id": "scrub", "type": "float", "default": 0.0, "min": 0.0, "max": 1.0 },
+    { "id": "length", "type": "int", "default": 0, "names": ["Free", "1 bar", "2 bars", "4 bars", "8 bars", "16 bars", "32 bars"] },
+    { "id": "at_the_end", "type": "int", "default": 0, "names": ["Loop", "Hold", "Stop"] },
+    { "id": "_stop", "type": "float", "default": 0.0, "min": 0.0, "max": 1.0 }
   ]
 }*/
 
-// a Hap Q movie's texels hold scaled YCoCg: the engine builds this shader with it true
-const YCOCG: bool = false;
+// a HAP movie whose channels need turning gets this shader with its format here: Hap Q (0x0F),
+// Hap Q Alpha (0x0D, its alpha in hap_alpha) or Hap Alpha-Only (0x01, a white matte)
+const HAP_FORMAT: i32 = 0;
 
 // scaled YCoCg (Co, Cg, scale, Y) to RGB, as HAP's reference shader does it
 fn ycocg(c: vec4f) -> vec4f {
@@ -41,8 +45,13 @@ fn ycocg(c: vec4f) -> vec4f {
 // (smooth on GIFs, frame folders and HAP, whose frames read in any order; an H.264 or HEVC movie
 // opens again at every frame going back and stutters); cue, each rise past a half starts playback
 // over from scrub; scrub, where in the loop playback runs from, added to the clock (at speed 0 it
-// is the playhead)
+// is the playhead); length, Free at speed, else a pass through the loop in so many bars of the
+// beat clock; at_the_end, loop, hold the last frame or stop. _stop is the engine's: stopped
 fn main_image(uv: vec2f, px: vec2f) -> vec4f {
+    // stopped at its end: nothing, as with no file
+    if _stop > 0.5 {
+        return vec4f(0.0);
+    }
     // the part of the picture kept, its edges cropped off
     let lo = vec2f(crop_left, crop_top);
     let hi = max(vec2f(1.0 - crop_right, 1.0 - crop_bottom), lo + 0.001);
@@ -69,8 +78,15 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
     if any(q < vec2f(0.0)) || any(q > vec2f(1.0)) {
         return vec4f(0.0);
     }
-    let c = textureSample(src, smp, mix(lo, hi, q));
-    if YCOCG {
+    let coord = mix(lo, hi, q);
+    let c = textureSample(src, smp, coord);
+    if HAP_FORMAT == 0x01 {
+        return vec4f(c.r);
+    }
+    if HAP_FORMAT == 0x0D {
+        return ycocg(c) * textureSample(hap_alpha, smp, coord).r;
+    }
+    if HAP_FORMAT == 0x0F {
         return ycocg(c);
     }
     return c;

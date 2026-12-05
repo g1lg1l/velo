@@ -33,8 +33,25 @@ pub fn template(kind: &str) -> Option<&'static str> {
 const BROKEN: &str = include_str!("../shaders/broken.wgsl");
 /// A Probe node's picture side ([`crate::gpu::Probe`]).
 const PROBE_SHADER: &str = include_str!("../shaders/probe.wgsl");
-/// The Image shader for Hap Q movies: their YCoCg to RGB.
-pub(crate) static IMAGE_YCOCG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| include_str!("../shaders/image.wgsl").replace("const YCOCG: bool = false;", "const YCOCG: bool = true;"));
+/// The Image shader for a file of `format`, its name and code: a HAP format whose channels need
+/// turning (Hap Q's YCoCg, an alpha of its own, a matte) gets a variant of its own.
+pub(crate) fn image_shader(format: Option<crate::hap::Format>) -> (&'static str, &'static str) {
+    use crate::hap::Format;
+    use std::sync::LazyLock;
+    const IMAGE: &str = include_str!("../shaders/image.wgsl");
+    fn variant(mode: &str) -> String {
+        IMAGE.replace("const HAP_FORMAT: i32 = 0;", &format!("const HAP_FORMAT: i32 = {mode};"))
+    }
+    static ALPHA: LazyLock<String> = LazyLock::new(|| variant("0x01"));
+    static Q_ALPHA: LazyLock<String> = LazyLock::new(|| variant("0x0D"));
+    static Q: LazyLock<String> = LazyLock::new(|| variant("0x0F"));
+    match format {
+        Some(Format::Bc4) => ("image-alpha", &ALPHA),
+        Some(Format::YCoCgAlpha) => ("image-ycocg-alpha", &Q_ALPHA),
+        Some(Format::YCoCg) => ("image-ycocg", &Q),
+        _ => ("image", IMAGE),
+    }
+}
 
 /// The built-in shader a node kind runs ("velo.kaleido" → "kaleido"), if it has one yet.
 /// A Shader node runs its own code.
@@ -43,6 +60,22 @@ pub fn builtin(kind: &str) -> Option<&'static str> {
     // a Video node runs the Image shader: the same picture, from a movie; a Live node too, from a feed
     let name = if name == "video" || name == "live" { "image" } else { name };
     BUILTINS.iter().find(|b| b.0 == name).map(|b| b.0)
+}
+
+/// What a built-in node becomes when edited as a shader: a Shader (a generator) or a Shader FX
+/// running the built-in's own code, whose header names its parameters as the node's. Only the
+/// built-ins that are a plain shader node: not a Feedback (the one node a loop may go through),
+/// nor those that play files, set words, draw particles or meshes, or take more than two inputs.
+pub fn as_shader(kind: &str) -> Option<(&'static str, &'static str)> {
+    let shader = match kind {
+        "velo.noise" | "velo.gradient" | "velo.shapes" | "velo.waveform" => SHADER,
+        "velo.mask" => SHADER_FX,
+        FEEDBACK | SHADER_FX => return None,
+        _ if node_kind(kind)?.category == Category::Effect => SHADER_FX,
+        _ => return None,
+    };
+    let name = builtin(kind)?;
+    Some((shader, BUILTINS.iter().find(|b| b.0 == name)?.1))
 }
 
 /// A scene's graph as the engine runs it: on nodes that have a shader, in scene order.
@@ -103,8 +136,7 @@ fn expand(scene: &Scene) -> Cow<'_, Scene> {
     for n in scene.nodes.iter().filter(lists) {
         for k in 0..SLOTS {
             let id = format!("{}#{k}", n.id);
-            let file =
-                Node { id: id.clone(), kind: IMAGE.into(), name: String::new(), off: n.off, pos: n.pos, params: Default::default(), mappings: Vec::new(), code: None, file: None, media: None, text: None, icon: String::new(), link: None };
+            let file = Node { id: id.clone(), kind: IMAGE.into(), off: n.off, pos: n.pos, ..Default::default() };
             s.nodes.push(file);
             s.edges.push(Edge { from: (id, 0), to: (n.id.clone(), k as u8) });
         }
@@ -298,6 +330,14 @@ fn build(
             n.media.as_deref().filter(|_| shows_media(&n.kind) || n.kind == PARTICLES || n.kind == MESH).map(|path| library.get(path))
         })
         .collect();
+    // words set in a few hundredths of a second: waited for (half a second at most), as a graph
+    // built without them shows none until the next, and a Text's clock sets new ones every second
+    let by = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    for (l, _) in files.iter().zip(&plan.nodes).filter(|(_, (id, _))| scene.node(id).is_some_and(|n| velo_core::sets_text(&n.kind))) {
+        while l.as_ref().is_some_and(|l| l.get().is_none()) && std::time::Instant::now() < by {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
     // the files in before anything is built from them
     let was_in: Vec<bool> = files.iter().map(|l| l.as_ref().is_some_and(|l| l.get().is_some())).collect();
     let file = |n: usize| files[n].as_ref().and_then(|l| l.get()).and_then(|r| r.as_ref().ok());
@@ -306,13 +346,13 @@ fn build(
     for (n, (id, code)) in plan.nodes.iter().enumerate() {
         let program = match code {
             Code::Builtin(shader) => {
-                let shader = if file(n).is_some_and(|m| m.ycocg()) { "image-ycocg" } else { shader };
+                let (shader, source) =
+                    if *shader == "image" { image_shader(file(n).and_then(|m| m.movie.as_ref()).map(|m| m.format)) } else { BUILTINS.iter().copied().find(|b| b.0 == *shader).ok_or_else(|| format!("no shader {shader}"))? };
                 if let Some(&slot) = slots.get(shader) {
                     uses.push(slot);
                     continue;
                 }
                 slots.insert(shader, programs.len());
-                let source = if shader == "image-ycocg" { IMAGE_YCOCG.as_str() } else { BUILTINS.iter().find(|b| b.0 == shader).map(|b| b.1).ok_or_else(|| format!("no shader {shader}"))? };
                 cached(device, cache, shader, source)?
             }
             // a broken Shader node never stops the scene: it keeps its last good code
@@ -355,13 +395,14 @@ fn build(
             let node = &programs[specs[n].program].node;
             p.range = crate::modulate::slot(node, "loop_start").zip(crate::modulate::slot(node, "loop_end")).map(|(a, b)| (a.0, b.0));
             let at = |id| crate::modulate::slot(node, id).map(|s| s.0);
-            p.transport = at("direction").zip(at("cue")).zip(at("scrub")).map(|((d, c), s)| [d, c, s]);
+            p.transport = ["direction", "cue", "scrub", "length", "at_the_end"].map(at);
+            p.stop = at("_stop");
             playing.push(p);
         }
     }
     let models: Vec<(usize, std::sync::Arc<crate::media::Media>)> = (0..plan.nodes.len()).filter_map(|n| file(n).filter(|m| m.model.is_some()).map(|m| (n, m.clone()))).collect();
     let media = plan.nodes.iter().zip(files).zip(was_in).filter_map(|(((id, _), l), was_in)| Some((id.clone(), l?, was_in))).collect();
-    let mut views: Vec<(usize, wgpu::TextureView)> = playing.iter().map(|p| (p.node, p.texture.create_view(&Default::default()))).collect();
+    let mut views: Vec<(usize, wgpu::TextureView)> = playing.iter().flat_map(|p| std::iter::once(&p.texture).chain(&p.alpha).map(|t| (p.node, t.create_view(&Default::default())))).collect();
     // what plays under the layer: one picture the render thread fills each frame, read by every
     // node that shows it as an Image node reads its file
     let under = (!plan.under.is_empty()).then(|| crate::gpu::texture_for(device, size, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST));
@@ -427,7 +468,23 @@ fn build(
             let files = velo_core::media_list(list).into_iter().map(String::from).collect();
             Reel::new(device, queue, id.clone(), n, &programs[specs[n].program].node, [a?, b?, c?], files, bc)
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // A list learns each file's format on its loader thread. Its slot can switch shaders on
+    // the render thread once the programs are built here.
+    if !lists.is_empty() && bc {
+        use crate::hap::Format;
+        for format in [None, Some(Format::Bc4), Some(Format::YCoCg), Some(Format::YCoCgAlpha)] {
+            let (name, source) = image_shader(format);
+            let slot = match slots.get(name) {
+                Some(&i) => i,
+                None => {
+                    programs.push(cached(device, cache, name, source)?);
+                    programs.len() - 1
+                }
+            };
+            runner.list_images.insert(name, slot);
+        }
+    }
     // each Text List's items, counted: the line showing is picked for its shader every frame
     let lines = plan
         .nodes
@@ -489,6 +546,23 @@ mod tests {
         assert_eq!(builtin("velo.output"), Some("output"));
         for none in ["velo.shader", "user.tunnel"] {
             assert_eq!(builtin(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn a_built_in_edited_as_a_shader_runs_its_own_code_as_one() {
+        for k in velo_core::NODE_KINDS {
+            let Some((shader, code)) = as_shader(k.id) else { continue };
+            let node = own(code).unwrap_or_else(|e| panic!("{}: {}", k.id, e.message));
+            assert_eq!(shader, if k.inputs.is_empty() { SHADER } else { SHADER_FX }, "{}", k.id);
+            assert_eq!(node.inputs.len(), k.inputs.len(), "{}: its wires fit the shader's by port", k.id);
+        }
+        assert_eq!(as_shader("velo.kaleido").map(|s| s.0), Some(SHADER_FX));
+        assert_eq!(as_shader("velo.waveform").map(|s| s.0), Some(SHADER));
+        assert!(as_shader("velo.mask").is_some() && as_shader("velo.timemachine").is_some());
+        let never = ["feedback", "shader", "shader_fx", "image", "video", "live", "text", "textlist", "medialist", "ai_image", "particles", "mesh", "blend", "grid", "mapping", "switch", "layers", "merge", "output", "lfo"];
+        for kind in never.map(|k| format!("velo.{k}")) {
+            assert_eq!(as_shader(&kind), None, "{kind}");
         }
     }
 
@@ -682,12 +756,7 @@ mod tests {
 
     #[test]
     fn the_compiler_builds_on_its_thread_with_the_values_set() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok().and_then(|a| pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let wave = crate::gpu::wave_texture(&device);
         let compiler = Compiler::new(device, queue, wave);
         let mut s = scene(&["velo.noise", "velo.kaleido", "velo.kaleido", "velo.output"], &[(0, 1, 0), (1, 2, 0), (2, 3, 0)]);
@@ -714,60 +783,62 @@ mod tests {
         assert_eq!(built.graph.mods.iter().map(Modulator::active).collect::<Vec<_>>(), [true, false], "the noise is driven");
         assert_eq!(built.graph.macros.values(0.0)[3], 0.5);
         assert_eq!(built.graph.macros.routes.len(), 1);
+        // a Text's words are in when its graph is: new ones (a clock's) never blink
+        let mut s = scene(&[velo_core::TEXT], &[]);
+        s.nodes[0].text = Some("21:05".into());
+        compiler.build(10, s, [64, 36]);
+        let built = compiler.built.recv_timeout(std::time::Duration::from_secs(20)).expect("a build").1.expect("it compiles");
+        assert_eq!((built.media.len(), built.media[0].2, built.graph.media.len()), (1, true, 1));
+    }
+
+    /// What the first probe of `g` reads as its signal, measuring `measure` over `size` at `position`.
+    fn probed(device: &wgpu::Device, queue: &wgpu::Queue, g: &mut Graph, measure: u8, position: [f32; 2], size: f32) -> f32 {
+        use crate::signal::{Kind, Probe};
+        let (signal, slot) = (g.probes[0].signal, g.signals[g.probes[0].signal].slot);
+        g.signals[signal].kind = Kind::Probe(Probe { measure, position, size });
+        // a frame drawn and probed, read back after it's done; the signal pass on the next
+        let mut encoder = device.create_command_encoder(&Default::default());
+        g.runner.render(queue, &mut encoder, &g.programs, &[0.0, 1.0 / 60.0, 0.0, 16.0 / 9.0]);
+        g.probes[0].encode(queue, &mut encoder, &g.runner, position, size);
+        queue.submit([encoder.finish()]);
+        g.probes[0].read();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        g.signals[signal].feed(g.probes[0].color());
+        let mut sources = [0.0f32; velo_core::SOURCES.len() + crate::signal::MAX_SIGNALS];
+        crate::signal::run(&mut g.signals, &mut sources, 0.0, 1.0 / 60.0);
+        sources[slot]
     }
 
     #[test]
     fn a_mesh_node_draws_the_model_its_file_holds() {
-        use crate::signal::{Kind, Probe};
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok().and_then(|a| pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let dir = std::env::temp_dir().join(format!("velo-mesh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("quad.obj");
         std::fs::write(&path, "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nf 1 2 3 4\n").unwrap();
         let compiler = Compiler::new(device.clone(), queue.clone(), crate::gpu::wave_texture(&device));
-        let mut s = scene(&[velo_core::MESH, PROBE], &[(0, 1, 0)]);
-        s.nodes[0].media = Some(path.to_string_lossy().into_owned());
-        // the file loads on a thread of its own: the graph built before it's in draws nothing, the next one the model
-        compiler.build(1, s.clone(), [64, 36]);
-        // held, as the app holds its graph: the library drops a file nobody holds
-        let _first = compiler.built.recv_timeout(std::time::Duration::from_secs(20)).expect("a build").1.expect("it compiles");
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        compiler.build(2, s, [64, 36]);
-        let mut built = compiler.built.recv_timeout(std::time::Duration::from_secs(20)).expect("a build").1.expect("it compiles");
-        let g = &mut built.graph;
-        let (signal, slot) = (g.probes[0].signal, g.signals[g.probes[0].signal].slot);
-        let mut read = |position: [f32; 2], size: f32| {
-            g.signals[signal].kind = Kind::Probe(Probe { measure: 0, position, size });
-            let mut encoder = device.create_command_encoder(&Default::default());
-            g.runner.render(&queue, &mut encoder, &g.programs, &[0.0, 1.0 / 60.0, 0.0, 16.0 / 9.0]);
-            g.probes[0].encode(&queue, &mut encoder, &g.runner, position, size);
-            queue.submit([encoder.finish()]);
-            g.probes[0].read();
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            g.signals[signal].feed(g.probes[0].color());
-            let mut sources = [0.0f32; velo_core::SOURCES.len() + crate::signal::MAX_SIGNALS];
-            crate::signal::run(&mut g.signals, &mut sources, 0.0, 1.0 / 60.0);
-            sources[slot]
-        };
-        assert!(read([0.0, 0.0], 0.2) > 0.1, "the model lit in the middle");
-        assert!(read([-0.95, 0.9], 0.05) < 0.01, "nothing in the corner");
+        // a file, and a shape made rather than read
+        for media in [path.to_string_lossy().into_owned(), "shape:sphere".into()] {
+            let mut s = scene(&[velo_core::MESH, PROBE], &[(0, 1, 0)]);
+            s.nodes[0].media = Some(media);
+            // the file loads on a thread of its own: the graph built before it's in draws nothing, the next one the model
+            compiler.build(1, s.clone(), [64, 36]);
+            // held, as the app holds its graph: the library drops a file nobody holds
+            let _first = compiler.built.recv_timeout(std::time::Duration::from_secs(20)).expect("a build").1.expect("it compiles");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            compiler.build(2, s, [64, 36]);
+            let mut built = compiler.built.recv_timeout(std::time::Duration::from_secs(20)).expect("a build").1.expect("it compiles");
+            let g = &mut built.graph;
+            let mut read = |position: [f32; 2], size: f32| probed(&device, &queue, g, 0, position, size);
+            assert!(read([0.0, 0.0], 0.2) > 0.1, "the model lit in the middle");
+            assert!(read([-0.95, 0.9], 0.05) < 0.01, "nothing in the corner");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_probe_reads_the_picture_wired_into_it_as_a_signal() {
-        use crate::signal::{Kind, Probe};
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok().and_then(|a| pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let compiler = Compiler::new(device.clone(), queue.clone(), crate::gpu::wave_texture(&device));
         // white on the left half, black on the right
         let mut s = scene(&[SHADER, PROBE], &[(0, 1, 0)]);
@@ -777,21 +848,7 @@ mod tests {
         let mut built = compiler.built.recv_timeout(std::time::Duration::from_secs(20)).expect("a build").1.expect("it compiles");
         let g = &mut built.graph;
         assert_eq!(g.probes.len(), 1);
-        let (signal, slot) = (g.probes[0].signal, g.signals[g.probes[0].signal].slot);
-        let mut read = |measure: u8, position: [f32; 2], size: f32| {
-            g.signals[signal].kind = Kind::Probe(Probe { measure, position, size });
-            // a frame drawn and probed, read back after it's done; the signal pass on the next
-            let mut encoder = device.create_command_encoder(&Default::default());
-            g.runner.render(&queue, &mut encoder, &g.programs, &[0.0, 1.0 / 60.0, 0.0, 16.0 / 9.0]);
-            g.probes[0].encode(&queue, &mut encoder, &g.runner, position, size);
-            queue.submit([encoder.finish()]);
-            g.probes[0].read();
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            g.signals[signal].feed(g.probes[0].color());
-            let mut sources = [0.0f32; velo_core::SOURCES.len() + crate::signal::MAX_SIGNALS];
-            crate::signal::run(&mut g.signals, &mut sources, 0.0, 1.0 / 60.0);
-            sources[slot]
-        };
+        let mut read = |measure: u8, position: [f32; 2], size: f32| probed(&device, &queue, g, measure, position, size);
         let near = |a: f32, b: f32| (a - b).abs() < 0.02;
         assert!(near(read(0, [0.0, 0.0], 1.0), 0.5), "the whole picture: half white");
         assert!(near(read(0, [-0.5, 0.0], 0.4), 1.0), "the left: white");

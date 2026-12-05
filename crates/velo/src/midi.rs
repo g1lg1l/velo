@@ -164,7 +164,7 @@ pub fn encoder_name(mode: RelMode) -> String {
 pub fn behavior_for(target: &Target, msg: MidiMsg) -> Behavior {
     match (target, msg) {
         (Target::Macro(_), MidiMsg::Cc(_) | MidiMsg::Cc14(_)) => Behavior::Absolute { takeover: Takeover::Pickup },
-        (Target::Param { .. }, MidiMsg::Cc(_) | MidiMsg::Cc14(_)) => Behavior::Absolute { takeover: Takeover::Jump },
+        (Target::Param { .. } | Target::Speed, MidiMsg::Cc(_) | MidiMsg::Cc14(_)) => Behavior::Absolute { takeover: Takeover::Jump },
         _ => press_behavior(target),
     }
 }
@@ -172,7 +172,7 @@ pub fn behavior_for(target: &Target, msg: MidiMsg) -> Behavior {
 /// How a pad or a key learned for `target` behaves: it flips what has two ends and fires the rest.
 pub fn press_behavior(target: &Target) -> Behavior {
     match target {
-        Target::Macro(_) | Target::Param { .. } | Target::Blackout | Target::Freeze => Behavior::Toggle,
+        Target::Macro(_) | Target::Param { .. } | Target::Speed | Target::Blackout | Target::Freeze => Behavior::Toggle,
         _ => Behavior::Trigger,
     }
 }
@@ -181,7 +181,7 @@ pub fn press_behavior(target: &Target) -> Behavior {
 /// value, a knob for an OSC address on one, Toggle or Momentary for a pad on anything with two
 /// ends. Nothing to choose for the rest.
 pub fn behaviors(b: &Binding) -> Vec<Behavior> {
-    let value = matches!(b.target, Target::Macro(_) | Target::Param { .. });
+    let value = matches!(b.target, Target::Macro(_) | Target::Param { .. } | Target::Speed);
     if !value && !matches!(b.target, Target::Blackout | Target::Freeze) {
         return Vec::new();
     }
@@ -586,7 +586,7 @@ impl App {
         let target = if input.msg == MidiMsg::ProgramChange && matches!(target, Target::LaunchScene(_)) { Target::LaunchScene(0) } else { target };
         let control = Control::Midi { port: Some(input.port.to_string()), channel: input.channel, msg: input.msg };
         let behavior = match encoder {
-            Some(mode) if matches!(target, Target::Macro(_) | Target::Param { .. }) => Behavior::Relative { mode, step: 1.0 / 128.0 },
+            Some(mode) if matches!(target, Target::Macro(_) | Target::Param { .. } | Target::Speed) => Behavior::Relative { mode, step: 1.0 / 128.0 },
             _ => behavior_for(&target, input.msg),
         };
         self.bind(Binding { behavior, control, target });
@@ -677,6 +677,8 @@ impl App {
             }
             Target::Blackout => Some(f32::from(u8::from(self.live.as_ref().is_some_and(|l| l.blackout)))),
             Target::Freeze => Some(f32::from(u8::from(self.live.as_ref().is_some_and(|l| l.frozen)))),
+            // squared, so a knob's middle is 1x: half time a third of the way up, double seven tenths
+            Target::Speed => self.live.as_ref().map(|l| (l.speed / velo_core::MAX_SPEED).sqrt()),
             _ => None,
         }
     }
@@ -707,6 +709,11 @@ impl App {
             Target::Freeze => {
                 if let Some(live) = &mut self.live {
                     live.set_freeze(k >= 0.5);
+                }
+            }
+            Target::Speed => {
+                if let Some(live) = &mut self.live {
+                    live.set_speed(velo_core::MAX_SPEED * k * k);
                 }
             }
             _ => {}
@@ -832,6 +839,7 @@ impl App {
             Target::Blackout => tr!("Blackout").to_string(),
             Target::Freeze => tr!("Freeze").to_string(),
             Target::TapTempo => tr!("Tap tempo").to_string(),
+            Target::Speed => tr!("Master speed").to_string(),
         }
     }
 

@@ -1,48 +1,17 @@
 //! Input effects for the Shader node.
 
-pub const EFFECT_PRESETS: [(&str, &str); 41] = [
-    ("glitch", include_str!("../shaders/effects/glitch.wgsl")),
-    ("vhs", include_str!("../shaders/effects/vhs.wgsl")),
-    ("pixelate", include_str!("../shaders/effects/pixelate.wgsl")),
-    ("halftone", include_str!("../shaders/effects/halftone.wgsl")),
-    ("dither", include_str!("../shaders/effects/dither.wgsl")),
-    ("chromatic-aberration", include_str!("../shaders/effects/chromatic-aberration.wgsl")),
-    ("crt", include_str!("../shaders/effects/crt.wgsl")),
-    ("film-grain", include_str!("../shaders/effects/film-grain.wgsl")),
-    ("ascii", include_str!("../shaders/effects/ascii.wgsl")),
-    ("posterize", include_str!("../shaders/effects/posterize.wgsl")),
-    ("edge-glow", include_str!("../shaders/effects/edge-glow.wgsl")),
-    ("mirror", include_str!("../shaders/effects/mirror.wgsl")),
-    ("bloom", include_str!("../shaders/effects/bloom.wgsl")),
-    ("strobe", include_str!("../shaders/effects/strobe.wgsl")),
-    ("zoom-blur", include_str!("../shaders/effects/zoom-blur.wgsl")),
-    ("tile", include_str!("../shaders/effects/tile.wgsl")),
-    ("led-wall", include_str!("../shaders/effects/led-wall.wgsl")),
-    ("gradient-map", include_str!("../shaders/effects/gradient-map.wgsl")),
-    ("hex-mosaic", include_str!("../shaders/effects/hex-mosaic.wgsl")),
-    ("god-rays", include_str!("../shaders/effects/god-rays.wgsl")),
-    ("wave-warp", include_str!("../shaders/effects/wave-warp.wgsl")),
-    ("twirl", include_str!("../shaders/effects/twirl.wgsl")),
-    ("fisheye", include_str!("../shaders/effects/fisheye.wgsl")),
-    ("shake", include_str!("../shaders/effects/shake.wgsl")),
-    ("vignette", include_str!("../shaders/effects/vignette.wgsl")),
-    ("motion", include_str!("../shaders/effects/motion.wgsl")),
-    ("ghost", include_str!("../shaders/effects/ghost.wgsl")),
-    ("melt", include_str!("../shaders/effects/melt.wgsl")),
-    ("life", include_str!("../shaders/effects/life.wgsl")),
-    ("pixel-sort", include_str!("../shaders/effects/pixel-sort.wgsl")),
-    ("solarize", include_str!("../shaders/effects/solarize.wgsl")),
-    ("speckle", include_str!("../shaders/effects/speckle.wgsl")),
-    ("litebrite", include_str!("../shaders/effects/litebrite.wgsl")),
-    ("flippy", include_str!("../shaders/effects/flippy.wgsl")),
-    ("attractor", include_str!("../shaders/effects/attractor.wgsl")),
-    ("delace", include_str!("../shaders/effects/delace.wgsl")),
-    ("scramble", include_str!("../shaders/effects/scramble.wgsl")),
-    ("rekt", include_str!("../shaders/effects/rekt.wgsl")),
-    ("rolling", include_str!("../shaders/effects/rolling.wgsl")),
-    ("crack", include_str!("../shaders/effects/crack.wgsl")),
-    ("solitaire", include_str!("../shaders/effects/solitaire.wgsl")),
-];
+pub const EFFECT_PRESETS: [(&str, &str); 68] = crate::presets::shaders!(
+    "effects";
+    "glitch", "datamosh", "pixel-sort", "scramble", "rekt", "rolling", "crack", "delace", "speckle", "shatter", "shifty", "melt", "solitaire",
+    "vhs", "crt", "scanlines", "led-wall", "ascii", "litebrite", "film-grain", "halftone", "dither", "pixelate", "hex-mosaic", "posterize",
+    "gradient-map", "solarize", "thermal", "beat-palette", "chromatic-aberration", "rgb-delay", "neon", "edge-glow", "vignette",
+    "bloom", "god-rays", "star-flare", "zoom-blur", "spin-blur", "tilt-shift", "strobe", "iris", "bump", "oil-paint", "reeded-glass", "erode",
+    "mirror", "tile", "wave-warp", "twirl", "fisheye", "shake", "flippy", "droste", "bendoscope", "tunnel-wrap", "sphere", "cube-tiles", "hex-kaleido", "slices", "blinds",
+    "motion", "ghost", "time-clone", "beat-hold", "tracker", "life", "attractor",
+);
+
+/// The menu's groups over [`EFFECT_PRESETS`], in its order: each one's name and how many effects it holds.
+pub const EFFECT_GROUPS: [(&str, usize); 6] = [("Glitch", 13), ("Screens", 12), ("Color", 9), ("Light and blur", 12), ("Warp", 15), ("Time", 7)];
 
 #[cfg(test)]
 mod tests {

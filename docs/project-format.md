@@ -10,7 +10,7 @@ How a show is saved. The model is `velo-core` (`Project` in `lib.rs`); reading a
 | Text format | **RON** (`project.ron`) | Maps Rust enums naturally, allows comments and trailing commas, readable by hand |
 | References | **Stable string ids** (`s_qaLQ`, `n_IZKa`), never indices or names | Renaming and reordering never break wires, mappings, macros or bindings |
 | Versioning | `format: N` and a migration for each step | Old shows must open years later |
-| Missing files | The node shows black, the project still loads | A missing file must never block a show |
+| Missing files | The node shows black, the project still loads; Velo says how many and finds them by name in a folder you pick (§5) | A missing file must never block a show |
 
 ## 2. Layout
 
@@ -28,7 +28,7 @@ Show.velo            a zip (a bundle is the same as a folder)
 - The shader files (the bundle's, or the editing folder's) are checked twice a second: a save from an outside editor comes in as one undoable `node.set_code`. "Open in editor" in the inspector opens the file in the editor set in Preferences → Code.
 - Open dialogs that can't pick a folder open a bundle through its `project.ron`; the macOS app declares `.velo` a package, so Finder shows a bundle as one file.
 
-Outside the project, in Velo's data folder (the OS app-data folder, or `VELO_DATA` when set): preferences, the autosave and the crash lock, the AI chats and their pictures, the agents' server port and secret, the scene cards' pictures (`shots/`, safe to delete: they're made again).
+Outside the project, in Velo's data folder (the OS app-data folder, or `VELO_DATA` when set): preferences, the autosave and the crash lock, `crash.log` (a report for each crash, the newest 256 KB), the AI chats and their pictures, the agents' server port and secret, the scene cards' pictures (`shots/`, safe to delete: they're made again).
 
 ## 3. `project.ron`
 
@@ -113,6 +113,7 @@ Saved, a project keeps its media where they are, by absolute path: saving stays 
 - Opening such a file writes `media/` out to a folder of its own in Velo's data folder (`media/<name>-<hash>`) and points the nodes there. Only names inside `media/` are read, and nothing is written outside that folder.
 - **File → Import Scenes** adds every scene of another project (one file, bundle or RON) to the open one as one undo step (`scene.import`): new ids, a shader file of its own for each Shader node, a free name. The shared signals those scenes read come along: the nodes their mappings name and everything wired into them, once for all the scenes, into this project's shared signals with new ids and free names, under what's there; the mappings follow them. A mapping of a shared node the other project doesn't have keeps its name and reads 0. (An agent calling `scene.import` without `shared` gets the scenes alone, their shared mappings reading 0.)
 - **Export as a project** of one scene keeps the whole shared signal graph, so the scene plays the same wherever it opens.
+- A file a node shows that isn't there (an absolute path, a Media List's line by line) is counted when the project opens: the message says how many, with **Find them…**, and **File → Find missing files…** shows while there are some. It searches a folder picked, nearest first, for files or folders of the same names (hidden folders skipped, 50,000 entries at most, links to folders not followed), and points each node at the one found with `node.set_media`, one undo step for all. Two missing files of one name get the same file.
 
 ## 6. Migrations
 

@@ -1,5 +1,6 @@
 //! 3D models: an .obj (its vertices and faces) or a .ply (its vertices and, when they follow,
-//! its faces; ASCII or binary little endian). A model gives a Particles node (shape Model)
+//! its faces; ASCII or binary little endian), or a shape made here (`shape:torus`). A model
+//! gives a Particles node (shape Model)
 //! points to be born on, and a Mesh node its triangles with their normals and, when the file
 //! has them, their texture coordinates. Everything comes out
 //! centered and scaled into a unit ball, y flipped to run down as the canvas does. A model file
@@ -11,6 +12,10 @@ use std::path::Path;
 
 /// The files a Particles or Mesh node takes as models.
 pub const EXTENSIONS: [&str; 2] = ["obj", "ply"];
+/// A node's file that is a shape made here rather than read, as a Live node's `ndi:` is a feed:
+/// `shape:` and one of [`SHAPES`].
+pub const SHAPE: &str = "shape:";
+pub const SHAPES: [&str; 7] = ["cube", "sphere", "torus", "cylinder", "cone", "icosahedron", "plane"];
 
 /// The largest file read, and the most vertices or triangles kept from one.
 const MAX_BYTES: u64 = 256 << 20;
@@ -54,13 +59,16 @@ fn own(uv: [f32; 2]) -> [f32; 3] {
     [uv[0], 1.0 - uv[1], 1.0]
 }
 
-/// Whether `path` names a model, by its extension.
+/// Whether `path` names a model, by its extension, or a shape.
 pub fn is_model(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|m| e.eq_ignore_ascii_case(m)))
+    path.to_str().is_some_and(|p| p.starts_with(SHAPE)) || path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|m| e.eq_ignore_ascii_case(m)))
 }
 
-/// The model in `path`.
+/// The model in `path`, or the shape it names.
 pub fn load(path: &Path) -> Result<Model, String> {
+    if let Some(name) = path.to_str().and_then(|p| p.strip_prefix(SHAPE)) {
+        return shape(name);
+    }
     let name = path.display();
     let len = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?.len();
     if len > MAX_BYTES {
@@ -168,6 +176,128 @@ fn surface(vertices: &[[f32; 3]], triangles: &[[usize; 3]]) -> Vec<[f32; 3]> {
             std::array::from_fn(|i| (a[i] * wa + b[i] * wb + c[i] * wc) as f32)
         })
         .collect()
+}
+
+/// A corner of a shape: its position, its normal and its place on a picture, as [`Model::uv`].
+type Corner = ([f32; 3], [f32; 3], [f32; 3]);
+
+/// A shape as it is made: its corners, and its triangles by their indices.
+#[derive(Default)]
+struct Made {
+    corners: Vec<Corner>,
+    triangles: Vec<[usize; 3]>,
+}
+
+impl Made {
+    /// A patch of `across` × `down` cells, `at(u, v)` (each 0 to 1) giving a corner its position,
+    /// normal and place on a picture; a triangle with two corners in one place (at a pole, a
+    /// tip, a disc's middle) is left out.
+    fn grid(&mut self, across: usize, down: usize, at: impl Fn(f32, f32) -> ([f32; 3], [f32; 3], [f32; 2])) {
+        let first = self.corners.len();
+        for j in 0..=down {
+            for i in 0..=across {
+                let (p, n, uv) = at(i as f32 / across as f32, j as f32 / down as f32);
+                self.corners.push((p, n, [uv[0], uv[1], 1.0]));
+            }
+        }
+        let index = |i: usize, j: usize| first + j * (across + 1) + i;
+        for (i, j) in (0..down).flat_map(|j| (0..across).map(move |i| (i, j))) {
+            for t in [[index(i, j), index(i + 1, j), index(i + 1, j + 1)], [index(i, j), index(i + 1, j + 1), index(i, j + 1)]] {
+                let [a, b, c] = t.map(|k| self.corners[k].0);
+                if a != b && b != c && c != a {
+                    self.triangles.push(t);
+                }
+            }
+        }
+    }
+}
+
+fn unit(v: [f32; 3]) -> [f32; 3] {
+    let len = v.iter().map(|c| c * c).sum::<f32>().sqrt();
+    v.map(|c| c / len)
+}
+
+/// A shape of [`SHAPES`], made fitted as a file is (centered in a unit ball, y down), the
+/// middle of a picture on its front, toward the camera (+z). Round surfaces have smooth normals,
+/// hard edges flat ones (a corner each side of the edge); every surface wears the picture its own
+/// way but the icosahedron's, which has none: a Mesh lays it on from the six sides.
+fn shape(name: &str) -> Result<Model, String> {
+    use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
+    let mut m = Made::default();
+    // round the vertical from the back: at u 0.5 it faces the camera, and further on goes right
+    let round = |u: f32| ((u - 0.5) * TAU).sin_cos();
+    match name {
+        "cube" => {
+            let s = 1.0 / 3f32.sqrt();
+            // each side: where it faces, then its right and its down as seen from outside; the
+            // top seen with the front at its bottom, the bottom with the front at its top
+            let facing = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+            let right = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+            let down = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+            for ((n, r), d) in facing.into_iter().zip(right).zip(down) {
+                m.grid(8, 8, |u, v| (std::array::from_fn(|k| s * (n[k] + (2.0 * u - 1.0) * r[k] + (2.0 * v - 1.0) * d[k])), n, [u, v]));
+            }
+        }
+        "sphere" => m.grid(64, 32, |u, v| {
+            let ((sin, cos), y) = (round(u), -(v * PI).cos());
+            // from y rather than a sine, so that each pole is one point exactly
+            let ring = (1.0 - y * y).max(0.0).sqrt();
+            let p = [ring * sin, y, ring * cos];
+            (p, p, [u, v])
+        }),
+        "torus" => m.grid(64, 32, |u, v| {
+            // the ring in the canvas's plane, its hole toward the camera; v round the tube from its outside
+            let ((sin, cos), (tube_sin, tube_cos)) = ((u * TAU).sin_cos(), (v * TAU).sin_cos());
+            let n = [tube_cos * cos, tube_cos * sin, tube_sin];
+            ([0.7 * cos + 0.3 * n[0], 0.7 * sin + 0.3 * n[1], 0.3 * n[2]], n, [u, v])
+        }),
+        "cylinder" | "cone" => {
+            // as high as wide, the rims on the unit ball; a cone's tip up
+            let (r, h, cone) = (FRAC_1_SQRT_2, FRAC_1_SQRT_2, name == "cone");
+            m.grid(64, 8, |u, v| {
+                let (sin, cos) = round(u);
+                let w = if cone { r * v } else { r };
+                // a cone's side leans up by its slope
+                let n = if cone { unit([2.0 * h * sin, -r, 2.0 * h * cos]) } else { [sin, 0.0, cos] };
+                ([w * sin, h * (2.0 * v - 1.0), w * cos], n, [u, v])
+            });
+            // the ends: discs from the middle out, the picture laid on as on the cube's top and bottom
+            for y in if cone { vec![h] } else { vec![-h, h] } {
+                m.grid(64, 4, |u, v| {
+                    let (sin, cos) = round(u);
+                    let p = [r * v * sin, y, r * v * cos];
+                    (p, [0.0, y.signum(), 0.0], [0.5 + p[0] / (2.0 * r), 0.5 - y.signum() * p[2] / (2.0 * r)])
+                });
+            }
+        }
+        "icosahedron" => {
+            // its corners: (0, ±1, ±φ) and that turned round to each axis; a face of every three
+            // an edge (2) from each other
+            let g = (1.0 + 5f32.sqrt()) / 2.0;
+            let corner = |i: usize| {
+                let (a, b) = (if i & 1 == 0 { 1.0 } else { -1.0 }, if i & 2 == 0 { g } else { -g });
+                [[0.0, a, b], [a, b, 0.0], [b, 0.0, a]][i / 4]
+            };
+            let edge = |i: usize, j: usize| (0..3).map(|k| (corner(i)[k] - corner(j)[k]).powi(2)).sum::<f32>() < 4.1;
+            for i in 0..12 {
+                for j in i + 1..12 {
+                    for k in j + 1..12 {
+                        if edge(i, j) && edge(j, k) && edge(i, k) {
+                            let n = unit(std::array::from_fn(|c| corner(i)[c] + corner(j)[c] + corner(k)[c]));
+                            m.triangles.push(std::array::from_fn(|c| m.corners.len() + c));
+                            m.corners.extend([i, j, k].map(|c| (unit(corner(c)), n, [0.0; 3])));
+                        }
+                    }
+                }
+            }
+        }
+        "plane" => m.grid(16, 16, |u, v| ([FRAC_1_SQRT_2 * (2.0 * u - 1.0), FRAC_1_SQRT_2 * (2.0 * v - 1.0), 0.0], [0.0, 0.0, 1.0], [u, v])),
+        _ => return Err(format!("no shape {name}: there are {}", SHAPES.join(", "))),
+    }
+    let positions: Vec<[f32; 3]> = m.corners.iter().map(|c| c.0).collect();
+    let corners = || m.triangles.iter().flatten().map(|&i| m.corners[i]);
+    let uv = if m.corners.iter().any(|c| c.2[2] > 0.0) { corners().map(|c| c.2).collect() } else { Vec::new() };
+    Ok(Model { points: surface(&positions, &m.triangles), mesh: corners().map(|(p, n, _)| [p[0], p[1], p[2], n[0], n[1], n[2]]).collect(), uv, faces: m.triangles.len() })
 }
 
 /// An .obj: `v x y z` lines for the vertices, `vt u v` lines for the texture coordinates, `f`
@@ -535,6 +665,39 @@ mod tests {
         let ascii = format!("{}0 0 0 0 0\n1 0 0 1 0\n0 1 0 0 1\n3 0 1 2\n", ply_header("ascii", 3, "property float x\nproperty float y\nproperty float z\nproperty float s\nproperty float t\n", LIST));
         assert_eq!(build(ply(ascii.as_bytes()).unwrap()).unwrap().uv, [[0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [0.0, 0.0, 1.0]]);
         assert!(ply(format!("{}0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n", ply_header("ascii", 3, FLOATS, LIST)).as_bytes()).unwrap().uvs.is_empty());
+    }
+
+    #[test]
+    fn every_shape_is_a_closed_surface_fitted_as_a_file_is() {
+        for name in SHAPES {
+            let path = format!("{SHAPE}{name}");
+            assert!(is_model(Path::new(&path)));
+            let m = load(Path::new(&path)).unwrap();
+            assert!(m.faces > 0 && m.mesh.len() == 3 * m.faces && m.points.len() == SURFACE && (m.uv.is_empty() || m.uv.len() == m.mesh.len()), "{name}");
+            // fitted: in the unit ball and touching it, the middle of its bounds in the middle
+            let at: Vec<[f32; 3]> = m.mesh.iter().map(|c| [c[0], c[1], c[2]]).collect();
+            assert!((at.iter().map(radius).fold(0.0, f32::max) - 1.0).abs() < 1e-4 && m.points.iter().all(|p| radius(p) < 1.0 + 1e-4), "{name}");
+            for k in 0..3 {
+                let (lo, hi) = at.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
+                assert!((lo + hi).abs() < 1e-4, "{name} centered on axis {k}");
+            }
+            assert!(m.mesh.iter().all(|c| (radius(&[c[3], c[4], c[5]]) - 1.0).abs() < 1e-4), "{name}: unit normals");
+            assert!(m.uv.iter().all(|c| (0.0..=1.0).contains(&c[0]) && (0.0..=1.0).contains(&c[1]) && c[2] == 1.0), "{name}");
+            // closed with its normals out: by each triangle's area they add up to nothing, and
+            // point away from the middle (as a volume, by the divergence theorem)
+            let (mut sum, mut volume, mut area) = ([0.0f32; 3], 0.0, 0.0);
+            for t in m.mesh.chunks(3) {
+                let (u, v): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| t[1][k] - t[0][k]), std::array::from_fn(|k| t[2][k] - t[0][k]));
+                let a = radius(&[u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]) / 2.0;
+                let n: [f32; 3] = std::array::from_fn(|k| t.iter().map(|c| c[k + 3]).sum::<f32>() / 3.0);
+                (0..3).for_each(|k| sum[k] += a * n[k]);
+                volume += a * (0..3).map(|k| n[k] * t.iter().map(|c| c[k]).sum::<f32>() / 3.0).sum::<f32>() / 3.0;
+                area += a;
+            }
+            assert!(name == "plane" || (radius(&sum) < 0.01 * area && volume > 0.1), "{name}: {sum:?} over {area}, {volume}");
+        }
+        assert_eq!(load(Path::new("shape:icosahedron")).unwrap().faces, 20);
+        assert!(load(Path::new("shape:nope")).unwrap_err().contains("no shape nope"));
     }
 
     fn ply_header(format: &str, count: impl std::fmt::Display, properties: &str, faces: &str) -> String {

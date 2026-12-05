@@ -1,8 +1,8 @@
 # Shaders
 
-A **Shader** node is a picture written in WGSL. It comes with 76 presets, from Plasma to Liquid Chrome, Fire, Lasers, Fractal, Code Rain, Traces, Reaction and V Beams, and it runs your own code just as well. Its parameters become knobs in the inspector, mappable like any other value, and the music is already in it to read.
+A **Shader** node is a picture written in WGSL. It comes with 73 presets, grouped in its menu (Tunnels, Color fields, Nature, Light, Space, Fractals and 3D, Lines, Patterns), from Plasma to Liquid Chrome, Fire, Lasers, Fractal, Traces, Reaction, V Beams, Mandelbox, Chladni, Deep Zoom, Caustics, Nebula and Truchet Tunnel, and it runs your own code just as well. Its parameters become knobs in the inspector, mappable like any other value, and the music is already in it to read.
 
-**Shader FX** is the same for effects: it takes a picture in and changes it, with 41 presets from Glitch and VHS to LED Wall, God Rays, Shake, Motion, Melt, Life, Pixel Sort, Scramble, Crack and Rolling.
+**Shader FX** is the same for effects: it takes a picture in and changes it, with 68 presets from Glitch and VHS to LED Wall, God Rays, Shake, Motion, Melt, Life, Pixel Sort, Scramble, Crack, Rolling, Datamosh, Shatter, Droste, Tracker, Neon, Thermal, Slices, Beat Hold, Spin Blur, Blinds, Hex Kaleido and Erode.
 
 <figure>
   <img src="/shots/shader.jpg" alt="A Shader node's code open in Velo's editor, a JSON header of parameters over a WGSL main_image function, the picture beside it" />
@@ -73,9 +73,10 @@ An `int` with up to three names shows as buttons, with more as a menu.
 
 | Name | What it is |
 |---|---|
-| `g.time`, `g.delta`, `g.frame` | Seconds since start, seconds since the last frame, frames so far |
+| `g.time`, `g.delta`, `g.frame` | Seconds since start (at the master speed: half as fast at 0.5, still at 0), seconds since the last frame (always real ones), frames so far |
 | `g.resolution`, `g.aspect` | The picture's size in pixels, its width over its height |
 | `g.bpm`, `g.beats` | The tempo, and the beats counted so far |
+| `g.step` | How far `g.time` moved since the last frame: compare `g.time` with `g.time - g.step` to do something once each time it passes a mark |
 | `g.beat_phase`, `g.bar_phase` | 0 to 1 through the beat, and through the bar |
 | `g.level`, `g.bass`, `g.mid`, `g.high` | The levels |
 | `g.kick`, `g.snare`, `g.hat` | The hits, as envelopes |

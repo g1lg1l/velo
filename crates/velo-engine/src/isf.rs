@@ -111,7 +111,7 @@ pub fn parse(code: &str) -> Result<ShaderNode, ShaderError> {
     // ISF's names: its coordinates start at the bottom left, Velo's at the top left
     for (name, value) in [
         ("TIME", "velo_g.time"),
-        ("TIMEDELTA", "velo_g.delta"),
+        ("TIMEDELTA", "velo_g.step"),
         ("FRAMEINDEX", "int(velo_g.frame)"),
         ("RENDERSIZE", "velo_g.resolution"),
         ("PASSINDEX", "0"),

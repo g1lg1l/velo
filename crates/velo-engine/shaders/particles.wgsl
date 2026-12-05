@@ -1,7 +1,7 @@
 /*{
   "name": "Particles",
   "category": "generator",
-  "description": "Soft round sprites, or a picture of your own (a still, a GIF, a movie, or anything wired into sprite), born from an emitter (a point, a line, a circle, a ball, the points of a 3D model set as its file (.obj, .ply), or the lit parts of a picture wired into emit) at emission a second, sent off along direction (in turns: 0 right, a quarter down, three quarters up) within spread, pulled by gravity, slowed by drag, swirled by turbulence, fading and growing or shrinking over their life, turning by spin. Emission starts at 0: map Kick onto it for a burst on every kick. View Orbit looks at them in 3D from a camera turning round the middle: no solid surfaces, their light adds up",
+  "description": "Soft round sprites, or a picture of your own (a still, a GIF, a movie, or anything wired into sprite), born from an emitter (a point, a line, a circle, a ball, the points of a 3D model set as its file (.obj, .ply, or a Mesh's built-in shape), or the lit parts of a picture wired into emit) at emission a second, sent off along direction (in turns: 0 right, a quarter down, three quarters up) within spread, pulled by gravity, slowed by drag, swirled by turbulence, fading and growing or shrinking over their life, turning by spin. Emission starts at 0: map Kick onto it for a burst on every kick. View Orbit looks at them in 3D from a camera turning round the middle: no solid surfaces, their light adds up",
   "particles": true,
   "inputs": [{ "id": "emit", "type": "texture" }, { "id": "sprite", "type": "texture" }],
   "params": [

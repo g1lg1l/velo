@@ -452,7 +452,13 @@ pub enum Target {
     Blackout,
     Freeze,
     TapTempo,
+    /// The master speed: how fast every look's time runs, 0 (still) to [`MAX_SPEED`], 1 as
+    /// made. The beat clock and the music keep theirs.
+    Speed,
 }
+
+/// The fastest the master speed ([`Target::Speed`]) runs the looks' time.
+pub const MAX_SPEED: f32 = 4.0;
 
 /// How a control's values become actions.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -569,11 +575,15 @@ pub enum Transition {
     Glitch,
     /// Through white: the old one burns out, the new one comes up out of the light.
     Flash,
+    /// The new one's light parts come first, its darkest last, each over a soft edge.
+    Luma,
+    /// Pixel by pixel, each at a moment of its own, picked by a grain that holds still.
+    Dissolve,
 }
 
 impl Transition {
     /// Every one, in the order the inspector lists them.
-    pub const ALL: [Transition; 6] = [Transition::Cut, Transition::Crossfade, Transition::Wipe, Transition::Zoom, Transition::Glitch, Transition::Flash];
+    pub const ALL: [Transition; 8] = [Transition::Cut, Transition::Crossfade, Transition::Wipe, Transition::Zoom, Transition::Glitch, Transition::Flash, Transition::Luma, Transition::Dissolve];
 
     /// Its name, as the inspector shows it.
     pub fn label(self) -> &'static str {
@@ -584,6 +594,8 @@ impl Transition {
             Transition::Zoom => "Zoom",
             Transition::Glitch => "Glitch",
             Transition::Flash => "Flash",
+            Transition::Luma => "Luma",
+            Transition::Dissolve => "Dissolve",
         }
     }
 }
@@ -662,12 +674,12 @@ pub struct NodeKind {
 impl NodeKind {
     /// Its group in the node menu: its category's, except that the signal nodes working on
     /// other signals (remap, count, hold, compare…) sit apart, as Logic, from the ones that
-    /// make them (audio, a band of it, the beat, LFOs, time, random values, a picture read).
+    /// make them (audio, a band of it, the section, the beat, LFOs, time, random values, a picture read).
     pub fn group(&self) -> &'static str {
         if self.id == SHARED_IN {
             return "Shared";
         }
-        if self.category == Category::Signal && ![AUDIO, CLOCK, BEAT_KICK, BAND, LFO, TIME, RANDOM, PROBE].contains(&self.id) { "Logic" } else { self.category.label() }
+        if self.category == Category::Signal && ![AUDIO, CLOCK, BEAT_KICK, BAND, SECTION, LFO, TIME, RANDOM, PROBE].contains(&self.id) { "Logic" } else { self.category.label() }
     }
 }
 
@@ -719,7 +731,7 @@ pub const NODE_KINDS: &[NodeKind] = &[
     kind("velo.merge", "Merge", Category::Composite, &["r", "g", "b", "a"], OUT),
     kind(SWITCH, "Switch", Category::Control, &["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"], OUT),
     kind(GRID, "Grid", Category::Control, &["1", "2", "3", "4", "5", "6", "7", "8"], OUT),
-    kind(MAPPING, "Mapping", Category::Control, &["1", "2", "3", "4", "5", "6", "7", "8"], OUT),
+    kind(MAPPING, "Mapping", Category::Control, &["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"], OUT),
     kind("velo.layers", "Layer Stack", Category::Control, &["1", "2", "3", "4", "5", "6", "7", "8"], OUT),
     kind("velo.output", "Output", Category::Output, IN, &[]),
     kind(SHARED_IN, "Shared", Category::Signal, &[], OUT),
@@ -727,6 +739,7 @@ pub const NODE_KINDS: &[NodeKind] = &[
     kind(CLOCK, "Beat", Category::Signal, &[], &["beat", "bar"]),
     kind(BEAT_KICK, "Beat Kick", Category::Signal, &["in", "trigger"], OUT),
     kind(BAND, "Band", Category::Signal, &[], OUT),
+    kind(SECTION, "Section", Category::Signal, &[], &["drop", "build", "breakdown", "chill"]),
     kind(LFO, "LFO", Category::Signal, &[], OUT),
     kind(TIME, "Time", Category::Signal, &[], OUT),
     kind(RANDOM, "Random", Category::Signal, &["trigger"], OUT),
@@ -786,10 +799,18 @@ fn code_inputs(code: Option<&str>) -> usize {
 }
 
 /// A parameter as the engine runs it: as set, but a Blend's `inputs` counts every wired one
-/// too (its shader reads only that many).
+/// too (its shader reads only that many), and a Mapping's `shape_n` says what its surface is
+/// with the wires counted ([`surface`]: 0 not there, 1 a quad, 2 a triangle), then 1 when
+/// something is wired into it, so its shader asks no input whether it is wired.
 pub fn engine_param(scene: &Scene, n: &Node, id: &str) -> Option<[f32; 4]> {
     if n.kind == BLEND && id == "inputs" {
         return Some([inputs_shown(scene, n) as f32, 0.0, 0.0, 0.0]);
+    }
+    if n.kind == MAPPING
+        && let Some(s) = id.strip_prefix("shape_").and_then(|s| s.parse::<usize>().ok()).filter(|s| (1..=SURFACES).contains(s))
+    {
+        let shape = surface(scene, n, s - 1).map_or(0.0, |shape| if shape == Surface::Triangle { 2.0 } else { 1.0 });
+        return Some([shape, f32::from(u8::from(scene.wire_into(&n.id, (s - 1) as u8).is_some())), 0.0, 0.0]);
     }
     n.params.get(id).copied()
 }
@@ -810,8 +831,31 @@ pub const LIVE_PROGRAM: &str = "program";
 
 /// Up to 4 × 4 cells of eight inputs, one picture out (it was an output node until format 3).
 pub const GRID: &str = "velo.grid";
-/// Up to eight pictures, each on a surface of four corners placed by hand: projection mapping.
+/// Up to sixteen pictures, each on a surface of four or three corners placed by hand: projection
+/// mapping.
 pub const MAPPING: &str = "velo.mapping";
+/// The surfaces a Mapping has at most: one for each input.
+pub const SURFACES: usize = 16;
+
+/// What a Mapping's surface (from 0) is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    Quad,
+    Triangle,
+}
+
+/// A Mapping's surface `s` (from 0), if it is there: added by hand (its `shape_n` 1 a quad, 2 a
+/// triangle), or, as before surfaces were added by hand, a quad once something is wired into
+/// its input.
+pub fn surface(scene: &Scene, n: &Node, s: usize) -> Option<Surface> {
+    // (the names as they are: this runs for every surface of every Mapping, every frame)
+    const SHAPES: [&str; SURFACES] = ["shape_1", "shape_2", "shape_3", "shape_4", "shape_5", "shape_6", "shape_7", "shape_8", "shape_9", "shape_10", "shape_11", "shape_12", "shape_13", "shape_14", "shape_15", "shape_16"];
+    match SHAPES.get(s).and_then(|id| n.params.get(*id)).map_or(0, |v| v[0].round() as i32) {
+        2 => Some(Surface::Triangle),
+        1 => Some(Surface::Quad),
+        _ => scene.wire_into(&n.id, s as u8).map(|_| Surface::Quad),
+    }
+}
 /// Where a scene's picture leaves the graph.
 pub const OUTPUT: &str = "velo.output";
 /// One of up to eight inputs, as its `value` picks, with a cut or a transition between them.
@@ -834,6 +878,47 @@ pub fn first_text(kind: &str) -> Option<String> {
         TEXT_LIST => Some(join_items(&["One", "Two", "Three"])),
         _ => None,
     }
+}
+
+/// A Text's words as they show at `now` (local seconds since midnight) and `bpm`: `{time}` the
+/// time (21:05), `{bpm}` the tempo (128), `{to 23:00}` the time left until then (4:59, 1:04:59
+/// over an hour), 0:00 for six hours after it, then the next day's. Anything else in braces stays
+/// as typed; words with no braces come back as they are, nothing made.
+pub fn live_text(text: &str, now: u32, bpm: f32) -> std::borrow::Cow<'_, str> {
+    if !text.contains('{') {
+        return text.into();
+    }
+    let field = |f: &str| -> Option<String> {
+        match f {
+            "time" => Some(format!("{:02}:{:02}", now / 3600, now / 60 % 60)),
+            "bpm" => Some(format!("{}", bpm.round() as i64)),
+            _ => {
+                let (h, m) = f.strip_prefix("to ")?.trim().split_once(':')?;
+                let (h, m) = (h.parse::<u32>().ok().filter(|h| *h < 24)?, m.parse::<u32>().ok().filter(|m| *m < 60)?);
+                let day = 86_400;
+                let past = (now + day - (h * 3600 + m * 60)) % day;
+                // a countdown passed a moment ago is over; one passed long ago is tomorrow's
+                let left = if past < 6 * 3600 { 0 } else { day - past };
+                Some(if left >= 3600 { format!("{}:{:02}:{:02}", left / 3600, left / 60 % 60, left % 60) } else { format!("{}:{:02}", left / 60, left % 60) })
+            }
+        }
+    };
+    let (mut words, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some((before, after)) = rest.split_once('{') {
+        words.push_str(before);
+        match after.split_once('}').and_then(|(f, next)| Some((field(f)?, next))) {
+            Some((shown, next)) => {
+                words.push_str(&shown);
+                rest = next;
+            }
+            None => {
+                words.push('{');
+                rest = after;
+            }
+        }
+    }
+    words.push_str(rest);
+    words.into()
 }
 
 /// What starts each of a Text List's items in its words ([`Node::text`]), so an item can run
@@ -996,6 +1081,9 @@ pub const BEAT_KICK: &str = "velo.beatkick";
 /// How loud the music is between two frequencies of its spectrum (the acid line, the sub, the
 /// vocals), as a number.
 pub const BAND: &str = "velo.band";
+/// Where the music is in a track, from its bands: a drop, a build, a breakdown or a chill
+/// stretch, each an output that is 1 while it lasts (all 0 while it isn't known).
+pub const SECTION: &str = "velo.section";
 /// Time going on: 0 to 1 over a number of seconds, again and again (colors that drift).
 pub const TIME: &str = "velo.time";
 /// A signal brought into the range you want: auto range, curve, smoothing, gate, invert.
@@ -1087,7 +1175,7 @@ pub fn node_kind(id: &str) -> Option<&'static NodeKind> {
 }
 
 /// A node on the canvas.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     /// Stable id ("n_ab12"), unique in the project: what wires point at.
     pub id: String,
@@ -1199,7 +1287,8 @@ pub struct Group {
 }
 
 /// Words written on the canvas (canvas units, their top left corner): a title over a part of
-/// the graph, a note to self. `size` scales them (1: a heading).
+/// the graph, a note to self. `size` scales them (1: a heading); `mono`, `bold` and `italic`
+/// are how they are set.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     pub id: String,
@@ -1207,6 +1296,12 @@ pub struct Note {
     pub text: String,
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub size: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mono: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub italic: bool,
 }
 
 fn one() -> f32 {

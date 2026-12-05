@@ -16,6 +16,7 @@ pub mod presets;
 pub mod projection;
 pub mod record;
 pub mod runtime;
+pub mod section;
 pub mod shader;
 pub mod share;
 pub mod signal;
@@ -34,7 +35,30 @@ pub(crate) fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
     GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub use compile::{Built, Code, Compiler, EFFECT_TEMPLATE, Plan, TEMPLATE, builtin, own, plan, template};
+/// The device a GPU test draws with, block compression on where the adapter has it.
+#[cfg(test)]
+pub(crate) fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+    let required_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_features, ..Default::default() })).ok()
+}
+
+/// A GPU test's first line: it takes its turn, then binds what it draws with, or skips the test where there is no adapter.
+#[cfg(test)]
+macro_rules! gpu_or_skip {
+    ($got:pat = $get:expr) => {
+        let _gpu = crate::gpu_lock();
+        let $got = $get else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+    };
+}
+#[cfg(test)]
+pub(crate) use gpu_or_skip;
+
+pub use compile::{Built, Code, Compiler, EFFECT_TEMPLATE, Plan, TEMPLATE, as_shader, builtin, own, plan, template};
 pub use effects::EFFECT_PRESETS;
 pub use gpu::{NodeSpec, Program, Runner};
 pub use launch::Show;

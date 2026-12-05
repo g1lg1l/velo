@@ -137,6 +137,22 @@ fn text_files_become_text_list_items() {
 }
 
 #[test]
+fn a_texts_placeholders_show_the_clock() {
+    let at = |h: u32, m: u32, s: u32| h * 3600 + m * 60 + s;
+    assert!(matches!(live_text("VELO", 0, 128.0), std::borrow::Cow::Borrowed("VELO")), "no braces, nothing made");
+    assert_eq!(live_text("{time} at {bpm} BPM", at(21, 5, 59), 127.6), "21:05 at 128 BPM");
+    assert_eq!(live_text("{time}", at(0, 0, 0), 0.0), "00:00");
+    assert_eq!(live_text("doors {to 23:00}", at(22, 55, 1), 0.0), "doors 4:59");
+    assert_eq!(live_text("{to 23:00}", at(21, 55, 1), 0.0), "1:04:59", "over an hour");
+    assert_eq!(live_text("{to 23:00}", at(23, 0, 0), 0.0), "0:00");
+    assert_eq!(live_text("{to 23:00}", at(1, 30, 0), 0.0), "0:00", "after it");
+    assert_eq!(live_text("{to 1:00}", at(23, 30, 0), 0.0), "1:30:00", "past long ago: tomorrow's");
+    assert_eq!(live_text("{to 23:00}", at(10, 0, 0), 0.0), "13:00:00");
+    assert_eq!(live_text("{x} {to 25:00} {time {{bpm}", at(9, 7, 0), 120.0), "{x} {to 25:00} {time {120", "the rest stays as typed");
+    assert_eq!(live_text("{time", at(9, 7, 0), 0.0), "{time");
+}
+
+#[test]
 fn scenes_move_in_one_undo_step() {
     let mut s = Session::default();
     for name in ["A", "B", "C"] {
@@ -244,6 +260,11 @@ fn nodes_are_grouped_and_notes_written_on_the_canvas() {
     ok(&mut s, "note.set", json!({ "note": note.id, "text": "FOG", "pos": [10.0, 20.0], "size": 0.6 }));
     let note = s.active().unwrap().notes[0].clone();
     assert_eq!((note.text.as_str(), note.pos, note.size), ("FOG", [10.0, 20.0], 0.6));
+    // how the words are set: each on its own, the others as they were
+    ok(&mut s, "note.set", json!({ "note": note.id, "bold": true, "mono": true }));
+    ok(&mut s, "note.set", json!({ "note": note.id, "italic": true, "mono": false }));
+    let set = &s.active().unwrap().notes[0];
+    assert_eq!((set.mono, set.bold, set.italic, set.size), (false, true, true, 0.6));
     ok(&mut s, "note.remove", json!({ "note": note.id }));
     assert!(s.active().unwrap().notes.is_empty());
     assert!(s.run("note.remove", json!({ "note": note.id })).is_err());
@@ -490,6 +511,50 @@ fn a_parameter_drag_is_one_undo_step_and_values_round_trip() {
     // a duplicate starts from its original's values
     ok(&mut s, "node.add", json!({ "kind": "velo.noise", "params": { "scale": [9.0, 0.0, 0.0, 0.0] } }));
     assert_eq!(s.active().unwrap().nodes.last().unwrap().params["scale"][0], 9.0);
+}
+
+#[test]
+fn a_mappings_surfaces_are_added_and_removed_by_hand_or_come_with_a_wire() {
+    let mut s = session();
+    let (noise, map) = (add(&mut s, "velo.noise", 0.0), add(&mut s, MAPPING, 200.0));
+    let there = |s: &Session| {
+        let scene = s.active().unwrap();
+        (0..SURFACES).filter_map(|n| surface(scene, scene.node(&map).unwrap(), n).map(|shape| (n + 1, shape))).collect::<Vec<_>>()
+    };
+    // as before surfaces were added by hand: one for each wired input, a quad
+    ok(&mut s, "edge.connect", json!({ "from": [noise, 0], "to": [map, 1] }));
+    assert_eq!(there(&s), [(2, Surface::Quad)]);
+    // added by hand: the first that isn't there, with nothing wired; a triangle the next
+    ok(&mut s, "surface.add", json!({ "node": map }));
+    ok(&mut s, "surface.add", json!({ "node": map, "triangle": true }));
+    assert_eq!(there(&s), [(1, Surface::Quad), (2, Surface::Quad), (3, Surface::Triangle)]);
+    // what the engine is told of each: its shape, and whether a picture is wired into it
+    let told = |s: &Session, n: usize| engine_param(s.active().unwrap(), s.active().unwrap().node(&map).unwrap(), &format!("shape_{n}")).map(|v| [v[0], v[1]]);
+    assert_eq!([told(&s, 1), told(&s, 2), told(&s, 3), told(&s, 4)], [Some([1.0, 0.0]), Some([1.0, 1.0]), Some([2.0, 0.0]), Some([0.0, 0.0])]);
+    // removed: its wire and its corners go with it, in one step
+    ok(&mut s, "node.set_param", json!({ "node": map, "param": "top_2", "value": [0.1, 0.1, 0.4, 0.1] }));
+    ok(&mut s, "surface.remove", json!({ "node": map, "surface": 2 }));
+    assert_eq!(there(&s), [(1, Surface::Quad), (3, Surface::Triangle)]);
+    let scene = s.active().unwrap();
+    assert!(scene.wire_into(&map, 1).is_none() && !scene.node(&map).unwrap().params.contains_key("top_2"));
+    ok(&mut s, "edit.undo", json!({}));
+    assert_eq!(there(&s).len(), 3);
+    assert!(s.active().unwrap().wire_into(&map, 1).is_some(), "undone: wired again");
+    ok(&mut s, "edit.redo", json!({}));
+    assert!(s.run("surface.remove", json!({ "node": map, "surface": 2 })).is_err(), "not there");
+    assert!(s.run("surface.remove", json!({ "node": map, "surface": 17 })).is_err());
+    assert!(s.run("surface.add", json!({ "node": noise })).is_err(), "a Noise has no surfaces");
+    // corners left behind by a surface that was wired, moved and unwired don't come back with a new one
+    ok(&mut s, "node.set_param", json!({ "node": map, "param": "top_2", "value": [0.3, 0.3, 0.6, 0.3] }));
+    ok(&mut s, "surface.add", json!({ "node": map }));
+    assert!(there(&s).contains(&(2, Surface::Quad)) && !s.active().unwrap().node(&map).unwrap().params.contains_key("top_2"));
+    ok(&mut s, "surface.remove", json!({ "node": map, "surface": 2 }));
+    // sixteen at most
+    for _ in 0..14 {
+        ok(&mut s, "surface.add", json!({ "node": map }));
+    }
+    assert_eq!(there(&s).len(), SURFACES);
+    assert!(s.run("surface.add", json!({ "node": map })).is_err());
 }
 
 #[test]
@@ -1059,6 +1124,26 @@ fn a_node_turns_into_another_kind_in_place() {
 }
 
 #[test]
+fn a_built_in_edited_as_a_shader_keeps_its_id_name_values_and_mappings() {
+    let mut s = session();
+    let noise = add(&mut s, "velo.noise", 0.0);
+    let kaleido = add(&mut s, "velo.kaleido", 200.0);
+    ok(&mut s, "edge.connect", json!({ "from": [noise, 0], "to": [kaleido, 0] }));
+    ok(&mut s, "node.set_param", json!({ "node": kaleido, "param": "zoom", "value": 2.0 }));
+    ok(&mut s, "mapping.add", json!({ "node": kaleido, "param": "zoom", "source": "kick" }));
+    let before = s.active().unwrap().node(&kaleido).unwrap().clone();
+    // what the canvas's Edit as shader sends: the built-in's own code and everything it had
+    ok(&mut s, "node.replace", json!({ "node": kaleido, "kind": SHADER_FX, "params": before.params, "mappings": before.mappings, "code": "// kaleido.wgsl", "keep_name": true }));
+    let scene = s.active().unwrap();
+    let n = scene.node(&kaleido).unwrap();
+    assert_eq!((n.kind.as_str(), n.name.as_str(), n.code.as_deref()), (SHADER_FX, "Kaleido", Some("// kaleido.wgsl")), "its name stays");
+    assert_eq!((&n.params, &n.mappings), (&before.params, &before.mappings));
+    assert_eq!(scene.edges.len(), 1, "its input still fits");
+    ok(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.active().unwrap().node(&kaleido), Some(&before), "undo brings the built-in back");
+}
+
+#[test]
 fn a_grid_that_went_out_feeds_the_output_once_it_opens() {
     // format 2: a Grid was an output. One wired and going out, alone in its scene; one beside an
     // Output that went out instead; one wired after an Output, so it went out
@@ -1437,4 +1522,50 @@ fn a_shared_node_is_made_local_and_mappings_of_shared_signals_are_shown_as_nodes
     let after = s.project.clone();
     ok(&mut s, "scene.link_shared", json!({}));
     assert_eq!(s.project, after);
+}
+
+#[test]
+fn pasted_nodes_get_ids_names_and_files_of_their_own_and_keep_only_wires_that_still_reach() {
+    let mut s = session();
+    let lfo = add(&mut s, LFO, -200.0);
+    let noise = add(&mut s, "velo.noise", 0.0);
+    let blur = add(&mut s, "velo.blur", 200.0);
+    let output = add(&mut s, "velo.output", 400.0);
+    let shader = add(&mut s, SHADER, 600.0);
+    connect(&mut s, &noise, &blur, 0).unwrap();
+    connect(&mut s, &blur, &output, 0).unwrap();
+    ok(&mut s, "mapping.add", json!({ "node": blur, "param": "amount", "source": format!("{lfo}/0") }));
+    let scene = s.active().unwrap().clone();
+    let picked = |ids: &[&String]| scene.nodes.iter().filter(|n| ids.contains(&&n.id)).cloned().collect::<Vec<_>>();
+    // Noise, Blur and the Shader, as the canvas copies them, pasted beside: the Output stays behind
+    ok(&mut s, "node.paste", json!({ "nodes": picked(&[&noise, &blur, &shader]), "edges": scene.edges, "pos": [1000.0, 500.0] }));
+    assert_eq!(s.undo_label(), Some("Paste Nodes"));
+    let now = s.active().unwrap();
+    let new = &now.nodes[scene.nodes.len()..];
+    assert_eq!(new.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Noise 2", "Blur 2", "Shader 2"]);
+    assert!(new.iter().all(|n| scene.node(&n.id).is_none()), "every id is new");
+    assert_eq!((new[0].pos, new[1].pos, new[2].pos), ([1000.0, 500.0], [1200.0, 500.0], [1600.0, 500.0]), "their top-left corner at pos");
+    assert_ne!(new[2].file, scene.node(&shader).unwrap().file, "a shader file of its own");
+    let edges: Vec<_> = now.edges[scene.edges.len()..].iter().map(|e| (e.from.0.as_str(), e.to.0.as_str())).collect();
+    assert_eq!(edges, [(new[0].id.as_str(), new[1].id.as_str())], "the wire among them; the one to the Output is left out");
+    assert_eq!(new[1].mappings[0].source, format!("{lfo}/0"), "the LFO is in this scene: still read");
+    ok(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.active().unwrap(), &scene, "one undo step");
+    // into another scene: the LFO that didn't come along isn't read; one that did is, as the copy
+    ok(&mut s, "scene.add", json!({}));
+    ok(&mut s, "node.paste", json!({ "nodes": picked(&[&blur]), "pos": [0.0, 0.0] }));
+    assert!(s.active().unwrap().nodes[0].mappings.is_empty());
+    ok(&mut s, "node.paste", json!({ "nodes": picked(&[&lfo, &blur]), "pos": [0.0, 300.0] }));
+    let other = s.active().unwrap();
+    assert_eq!(other.nodes[2].mappings[0].source, format!("{}/0", other.nodes[1].id));
+    // the shared signals take signal nodes only
+    assert!(s.run("node.paste", json!({ "nodes": picked(&[&noise]), "pos": [0.0, 0.0], "scene": SHARED })).is_err());
+    ok(&mut s, "node.paste", json!({ "nodes": picked(&[&lfo]), "pos": [0.0, 0.0], "scene": SHARED }));
+    assert_eq!(s.project.shared.nodes.len(), 1);
+    // a Shared node whose shared output isn't in this project (copied from another) stays behind
+    let stray = Node { kind: SHARED_IN.into(), link: Some("shared:n_nope/0".into()), ..picked(&[&blur])[0].clone() };
+    assert!(s.run("node.paste", json!({ "nodes": [stray.clone()], "pos": [0.0, 0.0] })).is_err());
+    let before = s.active().unwrap().nodes.len();
+    ok(&mut s, "node.paste", json!({ "nodes": [stray, picked(&[&noise])[0].clone()], "pos": [0.0, 600.0] }));
+    assert_eq!(s.active().unwrap().nodes.len(), before + 1, "only the Noise");
 }

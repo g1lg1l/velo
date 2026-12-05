@@ -18,6 +18,10 @@ The keys you play with.
 | <kbd>L</kbd> | MIDI learn |
 | <kbd>P</kbd> | Show or hide the preview |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>T</kbd> | Test pattern |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>R</kbd> | Record the output, again to stop |
+| <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>S</kbd> | Save a still of the output |
+| <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>R</kbd> | Save the replay: the output's last minute |
+| <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>K</kbd> | Keep the last minute (replay): on or off |
 
 A project can give a letter, a digit or a function key another job, such as flipping a macro: see [Keys as pads](./midi-osc#keys-as-pads). A key bound that way does it instead of its command above, in that project.
 
@@ -35,6 +39,9 @@ A project can give a letter, a digit or a function key another job, such as flip
 | <kbd>Ctrl</kbd> <kbd>A</kbd> | Select all nodes |
 | <kbd>E</kbd> | Turn the selection off or on |
 | <kbd>Ctrl</kbd> <kbd>D</kbd> | Duplicate the selection |
+| <kbd>Ctrl</kbd> <kbd>C</kbd> | Copy the selection, with the wires among it |
+| <kbd>Ctrl</kbd> <kbd>X</kbd> | Cut the selection |
+| <kbd>Ctrl</kbd> <kbd>V</kbd> | Paste the copied nodes at the pointer, in this scene or another |
 | <kbd>Ctrl</kbd> <kbd>G</kbd> | Group the selection: a frame round the nodes, with a name. Drag its title to move them all, double-click it to rename, right-click to ungroup |
 | <kbd>Delete</kbd> or <kbd>Backspace</kbd> | Delete the selection |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>I</kbd> | Import an ISF shader |
@@ -83,6 +90,7 @@ A project can give a letter, a digit or a function key another job, such as flip
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> | New scene |
 | <kbd>F2</kbd> | Rename the scene |
 | <kbd>Ctrl</kbd> <kbd>Backspace</kbd> | Delete the scene |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>M</kbd> | Measure every scene: what each costs this computer |
 
 ## Find
 

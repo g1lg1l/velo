@@ -360,6 +360,11 @@ impl Clock {
         self.origin = t - at * 60.0 / f64::from(self.bpm);
     }
 
+    /// The count moved by whole `beats`, the phase where it is: beat 1 put on another beat.
+    pub fn shift(&mut self, beats: f64) {
+        self.origin -= beats * 60.0 / f64::from(self.bpm);
+    }
+
     /// A tap at `t`. The first of a series (after a 2-s pause) puts a downbeat on it; each
     /// later one is the next beat: the tempo becomes the average gap of the last 8 taps, and
     /// the beat lands on the tap.
@@ -402,6 +407,16 @@ mod tests {
         let mut s = [0.0; 9];
         s[4] = level;
         s
+    }
+
+    #[test]
+    fn a_shift_moves_the_count_by_whole_beats_and_keeps_the_phase() {
+        let mut clock = Clock::default();
+        clock.follow(10.0, 128.0, Some(37.3));
+        let (was, phase) = (clock.beats(12.5), clock.beats(12.5).fract());
+        clock.shift(-2.0);
+        assert!((clock.beats(12.5) - (was - 2.0)).abs() < 1e-9);
+        assert!((clock.beats(12.5).fract() - phase).abs() < 1e-9);
     }
 
     #[test]

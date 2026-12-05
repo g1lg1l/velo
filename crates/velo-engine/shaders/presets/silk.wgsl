@@ -8,7 +8,7 @@
     { "id": "angle", "type": "float", "default": 0.08, "min": 0.0, "max": 1.0 },
     { "id": "depth", "type": "float", "default": 1.0, "min": 0.0, "max": 2.5 },
     { "id": "sheen", "type": "float", "default": 0.7, "min": 0.0, "max": 1.5 },
-    { "id": "tint", "type": "color", "default": [0.48, 0.42, 0.62, 1.0] },
+    { "id": "tint", "type": "color", "default": [0.05, 0.55, 0.38, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/

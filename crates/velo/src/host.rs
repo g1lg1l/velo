@@ -65,11 +65,18 @@ pub struct Shared {
     pub fresh: Option<Result<Rc<Engine>, String>>,
     /// A display an output was on, unplugged: that output closed, for the UI to say.
     pub unplugged: Option<String>,
+    /// That display plugged back in where it was: its output opened again, for the UI to say.
+    pub reopened: Option<String>,
     /// Each output's corner pin and masks, by where it goes ([`key`]): the UI keeps them with
     /// the preferences, the event loop sends the one in use to the engine.
     pub projections: std::collections::BTreeMap<String, Projection>,
     /// Adjusting the projection: handles on the output, moved with the mouse and keys there.
     pub adjust: Option<Adjust>,
+    /// Outputs closed by hand since the UI last looked, by [`key`]: not opened again at the next
+    /// start, as one whose display went is.
+    pub closed: Vec<String>,
+    /// A Mapping node's corners placed on the outputs, while its editor has them there.
+    pub corners: Option<Corners>,
 }
 
 impl Shared {
@@ -140,11 +147,66 @@ fn unique(names: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
+/// Where a display stands and how large it is, in pixels: with its name, what tells a display
+/// plugged back in from another of the same model, which takes the first's name when it goes.
+type Spot = ([i32; 2], [u32; 2]);
+
+fn spot(m: &winit::monitor::MonitorHandle) -> Spot {
+    let (at, size) = (m.position(), m.size());
+    ([at.x, at.y], [size.width, size.height])
+}
+
+/// The displays in `lost` that are `here` again, by name and spot, taken off `lost`.
+fn returned(lost: &mut Vec<(String, Spot)>, here: &[(String, Spot)]) -> Vec<String> {
+    lost.extract_if(.., |l| here.contains(l)).map(|l| l.0).collect()
+}
+
 /// What a projection is kept under: the display's name ("" for a window).
 pub fn key(target: &Target) -> &str {
     match target {
         Target::Window => "",
         Target::Display(name) => name,
+    }
+}
+
+/// Where a projection's key ([`key`]) goes.
+pub fn target(key: &str) -> Target {
+    if key.is_empty() { Target::Window } else { Target::Display(key.to_string()) }
+}
+
+/// Cmd+Q (the app menu's Quit) closes the UI's `window` as its close button does, so unsaved
+/// work and outputs showing are asked about first: winit's Quit ends Velo at once, asking nothing.
+#[cfg(target_os = "macos")]
+pub fn quit_asks(window: &impl winit::raw_window_handle::HasWindowHandle) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send, sel};
+    let Ok(winit::raw_window_handle::RawWindowHandle::AppKit(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
+    // SAFETY: on the main thread (eframe makes the app there), with the window's own view; a
+    // message to nil answers nil (0 items), and no index is asked for past the items there
+    unsafe {
+        let view: *mut AnyObject = handle.ns_view.as_ptr().cast();
+        let window: *mut AnyObject = msg_send![view, window];
+        // winit's delegate: its windowShouldClose: is the close button's, asking the app
+        let delegate: *mut AnyObject = msg_send![window, delegate];
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let menu: *mut AnyObject = msg_send![app, mainMenu];
+        let menus: isize = msg_send![menu, numberOfItems];
+        if delegate.is_null() || menus < 1 {
+            return;
+        }
+        let first: *mut AnyObject = msg_send![menu, itemAtIndex: 0isize];
+        let items: *mut AnyObject = msg_send![first, submenu];
+        let count: isize = msg_send![items, numberOfItems];
+        if count < 1 {
+            return;
+        }
+        // winit's app menu ends with Quit
+        let quit: *mut AnyObject = msg_send![items, itemAtIndex: count - 1];
+        let action: Option<objc2::runtime::Sel> = msg_send![quit, action];
+        if action == Some(sel!(terminate:)) {
+            let () = msg_send![quit, setTarget: delegate];
+            let () = msg_send![quit, setAction: sel!(windowShouldClose:)];
+        }
     }
 }
 
@@ -159,14 +221,81 @@ pub struct Adjust {
     pub dragging: bool,
 }
 
+/// A Mapping node's corners placed on the outputs: the UI lists them every frame, the mouse and
+/// keys on an output window move them, and the UI puts each move through the operator its own
+/// editor uses, so it undoes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Corners {
+    /// Each corner on the picture (0..1 of it), in the editor's order.
+    pub points: Vec<[f32; 2]>,
+    /// The picture's size, in pixels.
+    pub picture: [u32; 2],
+    /// The corner picked: the arrow keys move it.
+    pub selected: Option<usize>,
+    /// The mouse holds the picked corner.
+    pub dragging: bool,
+    /// What happened on an output since the UI last looked: where corners went, the one
+    /// picked there, a drag let go (its undo step closes), and Esc (placing them there ends).
+    pub moves: Vec<(usize, [f32; 2])>,
+    pub picked: Option<usize>,
+    pub dropped: bool,
+    pub ended: bool,
+}
+
+/// An output a Mapping's corners are moved on: its projection and its size in pixels.
+struct On {
+    projection: Projection,
+    output: [u32; 2],
+}
+
+impl Corners {
+    /// Corner `i` put where `px` (pixels of the output) reads the picture, kept on it: listed as
+    /// a move for the UI, and moved here at once so the next key starts from where it is.
+    fn put(&mut self, on: &On, i: usize, px: [f32; 2]) {
+        let [w, h] = on.output.map(|v| v as f32);
+        let q = on.projection.to_picture([px[0] / w, px[1] / h], on.output, self.picture).map(|v| v.clamp(0.0, 1.0));
+        if let Some(point) = self.points.get_mut(i) {
+            *point = q;
+            self.moves.push((i, q));
+        }
+    }
+
+    /// Where corner `i` shows on the output, in its pixels.
+    fn shown(&self, on: &On, i: usize) -> [f32; 2] {
+        let o = on.projection.to_output(self.points[i], on.output, self.picture);
+        [o[0] * on.output[0] as f32, o[1] * on.output[1] as f32]
+    }
+
+    /// The mouse pressed at `px` on the output: the corner within reach picked and held.
+    fn press(&mut self, on: &On, px: [f32; 2]) {
+        // as far as the projection's own handles reach
+        let reach = (16.0 * on.output[1] as f32 / 1080.0).max(8.0);
+        let far = |i: usize| {
+            let o = self.shown(on, i);
+            (o[0] - px[0]).hypot(o[1] - px[1])
+        };
+        if let Some(i) = (0..self.points.len()).filter(|&i| far(i) < reach).min_by(|&a, &b| far(a).total_cmp(&far(b))) {
+            (self.selected, self.picked, self.dragging) = (Some(i), Some(i), true);
+        }
+    }
+
+    /// The picked corner moved by `by` pixels of the output.
+    fn nudge(&mut self, on: &On, by: [f32; 2]) {
+        if let Some(i) = self.selected.filter(|&i| i < self.points.len()) {
+            let o = self.shown(on, i);
+            self.put(on, i, [o[0] + by[0], o[1] + by[1]]);
+        }
+    }
+}
+
 /// An open output: where it goes, its window and the engine's id for it.
 struct Open {
     target: Target,
     window: Arc<Window>,
     id: u64,
-    /// Its display (None: a window): one unplugged closes it. Not its name, which two of one
-    /// model trade when the first goes.
-    monitor: Option<winit::monitor::MonitorHandle>,
+    /// Where its display stood when it opened, and the display (None: a window): one unplugged
+    /// closes it. Not its name, which two of one model trade when the first goes.
+    monitor: Option<(Spot, winit::monitor::MonitorHandle)>,
     /// The projection the engine has for it, with its handles: untouched and none to begin with,
     /// as the engine attaches an output.
     sent: (Projection, Option<Option<usize>>),
@@ -183,6 +312,8 @@ pub struct Host<'a> {
     next: u64,
     /// When the outputs' displays were last looked for.
     looked: std::time::Instant,
+    /// Displays unplugged under an open output, by name and spot: plugged back in, it opens again.
+    lost: Vec<(String, Spot)>,
     /// The mouse on an output window, in pixels, and Shift held there.
     cursor: [f32; 2],
     shift: bool,
@@ -190,7 +321,7 @@ pub struct Host<'a> {
 
 impl<'a> Host<'a> {
     pub fn new(eframe: eframe::EframeWinitApplication<'a>, engine: Option<Rc<Engine>>, shared: Rc<RefCell<Shared>>) -> Self {
-        Self { eframe, engine, shared, outputs: Vec::new(), closing: Vec::new(), next: 1, looked: std::time::Instant::now(), cursor: [0.0; 2], shift: false }
+        Self { eframe, engine, shared, outputs: Vec::new(), closing: Vec::new(), next: 1, looked: std::time::Instant::now(), lost: Vec::new(), cursor: [0.0; 2], shift: false }
     }
 
     /// The mouse and keys on the adjusted output's window while its projection is adjusted: drag
@@ -213,8 +344,8 @@ impl<'a> Host<'a> {
         let mut finish = None;
         match event {
             WindowEvent::CursorMoved { .. } => {
-                if let (true, Some(q)) = (adjust.dragging, adjust.selected.and_then(|i| p.handle_mut(i))) {
-                    *q = at.map(|v| v.clamp(0.0, 1.0));
+                if let (true, Some(i)) = (adjust.dragging, adjust.selected) {
+                    p.move_handle(i, |_| at.map(|v| v.clamp(0.0, 1.0)));
                 }
             }
             WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } => {
@@ -227,7 +358,7 @@ impl<'a> Host<'a> {
                         Some(i) if adjust.drawing && last.map(|m| p.first_of(m)) == Some(i) => finish = Some(false),
                         Some(i) => (adjust.selected, adjust.dragging) = (Some(i), true),
                         None if adjust.drawing => {
-                            if p.handles().count() < projection::MAX_POINTS + 4
+                            if p.masks.iter().map(Vec::len).sum::<usize>() < projection::MAX_POINTS
                                 && let Some(m) = p.masks.last_mut()
                             {
                                 m.push(at);
@@ -259,8 +390,8 @@ impl<'a> Host<'a> {
                         }
                     }
                     _ if nudge != [0.0; 2] => {
-                        if let Some(q) = adjust.selected.and_then(|i| p.handle_mut(i)) {
-                            *q = [(q[0] + nudge[0]).clamp(0.0, 1.0), (q[1] + nudge[1]).clamp(0.0, 1.0)];
+                        if let Some(i) = adjust.selected {
+                            p.move_handle(i, |q| [(q[0] + nudge[0]).clamp(0.0, 1.0), (q[1] + nudge[1]).clamp(0.0, 1.0)]);
                         }
                     }
                     _ => return false,
@@ -275,12 +406,59 @@ impl<'a> Host<'a> {
         true
     }
 
+    /// The mouse and keys on an output's window while a Mapping's corners are placed there: drag
+    /// a corner, arrows nudge the picked one a pixel of that output (Shift: ten), Tab picks the
+    /// next, Esc ends. The pointer goes back to the picture through that output's own projection
+    /// ([`Projection::to_picture`]). True when the event was theirs.
+    fn corners(&mut self, target: &Target, window: &Window, event: &WindowEvent) -> bool {
+        use winit::keyboard::{Key, NamedKey};
+        let mut shared = self.shared.borrow_mut();
+        let shared = &mut *shared;
+        let Some(c) = &mut shared.corners else { return false };
+        let size = window.inner_size();
+        let on = On { projection: shared.projections.get(key(target)).cloned().unwrap_or_default(), output: [size.width.max(1), size.height.max(1)] };
+        match event {
+            WindowEvent::CursorMoved { .. } => {
+                if let (true, Some(i)) = (c.dragging, c.selected) {
+                    c.put(&on, i, self.cursor);
+                }
+            }
+            WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } => {
+                c.dropped |= c.dragging;
+                c.dragging = false;
+                if state.is_pressed() {
+                    c.press(&on, self.cursor);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                let step = if self.shift { 10.0 } else { 1.0 };
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) => c.ended = true,
+                    Key::Named(NamedKey::Tab) if !c.points.is_empty() => {
+                        c.selected = Some(c.selected.map_or(0, |i| i + 1) % c.points.len());
+                        c.picked = c.selected;
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => c.nudge(&on, [-step, 0.0]),
+                    Key::Named(NamedKey::ArrowRight) => c.nudge(&on, [step, 0.0]),
+                    Key::Named(NamedKey::ArrowUp) => c.nudge(&on, [0.0, -step]),
+                    Key::Named(NamedKey::ArrowDown) => c.nudge(&on, [0.0, step]),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn list(&self, event_loop: &ActiveEventLoop) {
         let displays = monitors(event_loop).into_iter().map(|(name, m)| Display { name, size: [m.size().width, m.size().height], hz: m.refresh_rate_millihertz().map(|mhz| mhz as f32 / 1000.0) }).collect();
         self.shared.borrow_mut().displays = displays;
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop, target: Target) {
+        if let Target::Display(name) = &target {
+            self.lost.retain(|l| &l.0 != name);
+        }
         // already there: picked for the projection's settings
         if self.outputs.iter().any(|o| o.target == target) {
             self.shared.borrow_mut().pick(target);
@@ -322,7 +500,7 @@ impl<'a> Host<'a> {
         let id = self.next;
         self.next += 1;
         engine.send(Command::Attach { id, surface, config, period: Duration::from_secs_f64(1000.0 / f64::from(millihertz)) });
-        self.outputs.push(Open { target: target.clone(), window, id, monitor, sent: Default::default() });
+        self.outputs.push(Open { target: target.clone(), window, id, monitor: monitor.map(|m| (spot(&m), m)), sent: Default::default() });
         let mut shared = self.shared.borrow_mut();
         shared.pick(target.clone());
         shared.outputs.push(target);
@@ -351,6 +529,18 @@ impl<'a> Host<'a> {
     }
 
     /// Closes the output going there, or every one (None).
+    /// Closed on purpose (the menu, Esc or the window's own close): a display lost before isn't
+    /// waited for any more, and the next start doesn't open it.
+    fn close_by_hand(&mut self, target: Option<&Target>) {
+        let keys: Vec<String> = match target {
+            Some(t) => vec![key(t).to_string()],
+            None => self.outputs.iter().map(|o| key(&o.target).to_string()).chain(self.lost.iter().map(|l| l.0.clone())).collect(),
+        };
+        self.lost.retain(|l| !keys.contains(&l.0));
+        self.shared.borrow_mut().closed.extend(keys);
+        self.close(target);
+    }
+
     fn close(&mut self, target: Option<&Target>) {
         let gone: Vec<Open> = self.outputs.extract_if(.., |o| target.is_none_or(|t| &o.target == t)).collect();
         let mut shared = self.shared.borrow_mut();
@@ -415,13 +605,13 @@ impl ApplicationHandler<UserEvent> for Host<'_> {
             WindowEvent::ModifiersChanged(m) => self.shift = m.state().shift_key(),
             _ => {}
         }
-        if self.adjust(&target, &window, &event) {
+        if self.adjust(&target, &window, &event) || self.corners(&target, &window, &event) {
             return;
         }
         // an output window takes one key: Esc closes it (when it has the keyboard, so a key
         // in the main window never does)
         match event {
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) => self.close(Some(&target)),
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) => self.close_by_hand(Some(&target)),
             WindowEvent::Resized(size) => {
                 if let Some(engine) = &self.engine {
                     engine.send(Command::Resize { id: output, size: [size.width, size.height] });
@@ -432,7 +622,7 @@ impl ApplicationHandler<UserEvent> for Host<'_> {
                     engine.send(Command::Occluded { id: output, hidden });
                 }
             }
-            WindowEvent::CloseRequested => self.close(Some(&target)),
+            WindowEvent::CloseRequested => self.close_by_hand(Some(&target)),
             _ => {}
         }
     }
@@ -444,15 +634,34 @@ impl ApplicationHandler<UserEvent> for Host<'_> {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.eframe.about_to_wait(event_loop);
         // once a second: an output's display unplugged closes that output (Windows would move
-        // its window over the UI's, on top)
-        if self.looked.elapsed() > Duration::from_secs(1) && self.outputs.iter().any(|o| o.monitor.is_some()) {
+        // its window over the UI's, on top), and opens it again once plugged back in where it was
+        if self.looked.elapsed() > Duration::from_secs(1) && (!self.lost.is_empty() || self.outputs.iter().any(|o| o.monitor.is_some())) {
             self.looked = std::time::Instant::now();
             let plugged: Vec<_> = event_loop.available_monitors().collect();
-            let gone: Vec<Target> = self.outputs.iter().filter(|o| o.monitor.as_ref().is_some_and(|m| !plugged.contains(m))).map(|o| o.target.clone()).collect();
-            for target in gone {
+            let gone: Vec<(Target, Spot)> = self.outputs.iter().filter_map(|o| o.monitor.as_ref().filter(|m| !plugged.contains(&m.1)).map(|m| (o.target.clone(), m.0))).collect();
+            for (target, at) in gone {
                 self.close(Some(&target));
                 if let Target::Display(name) = target {
+                    self.lost.push((name.clone(), at));
                     self.shared.borrow_mut().unplugged = Some(name);
+                }
+            }
+            if !self.lost.is_empty() {
+                // a display an output is on already is not the one that went, whatever its name and
+                // spot now (the one left of two of a model can take the other's when it goes)
+                let held: Vec<_> = self.outputs.iter().filter_map(|o| o.monitor.as_ref().map(|m| m.1.clone())).collect();
+                let here: Vec<(String, Spot)> = monitors(event_loop).iter().filter(|(_, m)| !held.contains(m)).map(|(name, m)| (name.clone(), spot(m))).collect();
+                for name in returned(&mut self.lost, &here) {
+                    // it comes back with its projection, kept by its name; the output set up stays so
+                    let current = self.shared.borrow().current().cloned();
+                    self.open(event_loop, Target::Display(name.clone()));
+                    let mut shared = self.shared.borrow_mut();
+                    if current.is_some() {
+                        shared.picked = current;
+                    }
+                    if shared.outputs.contains(&Target::Display(name.clone())) {
+                        shared.reopened = Some(name);
+                    }
                 }
             }
         }
@@ -460,7 +669,7 @@ impl ApplicationHandler<UserEvent> for Host<'_> {
         for request in requests {
             match request {
                 Request::Open(target) => self.open(event_loop, target),
-                Request::Close(target) => self.close(target.as_ref()),
+                Request::Close(target) => self.close_by_hand(target.as_ref()),
                 Request::Displays => self.list(event_loop),
                 Request::Restart => self.restart(event_loop),
             }
@@ -507,6 +716,41 @@ mod tests {
         assert_eq!(s.projection().expect("an output").corners, projection::SQUARE, "the window, opened last, has its own");
         s.finish(true);
         assert!(s.adjust.is_none());
+    }
+
+    #[test]
+    fn a_mappings_corners_are_picked_dragged_and_nudged_on_an_output_through_its_projection() {
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4;
+        let mut c = Corners { points: vec![[0.25, 0.25], [0.75, 0.5]], picture: [1920, 1080], ..Default::default() };
+        // an output showing the picture's right half: its second corner is in the output's middle
+        let right = On { projection: Projection { crop: [0.5, 0.0, 0.5, 1.0], ..Default::default() }, output: [960, 1080] };
+        c.press(&right, [100.0, 100.0]);
+        assert_eq!((c.selected, c.dragging), (None, false), "nothing within reach");
+        c.press(&right, [484.0, 538.0]);
+        assert_eq!((c.selected, c.picked, c.dragging), (Some(1), Some(1), true));
+        // dragged to the output's top left: the middle of the picture's top edge
+        c.put(&right, 1, [0.0, 0.0]);
+        assert!(near(c.points[1], [0.5, 0.0]) && c.moves == [(1, c.points[1])]);
+        // left of this output is the picture's other half; past the picture's edge it stays on it
+        c.put(&right, 1, [-96.0, 540.0]);
+        assert!(near(c.points[1], [0.45, 0.5]));
+        c.put(&right, 1, [-5000.0, 540.0]);
+        assert!(near(c.points[1], [0.0, 0.5]));
+        // on a screen hung on its side (turned once) the right arrow moves a corner right on that
+        // screen, which is up the picture, by a pixel of the screen
+        let turned = On { projection: Projection { turn: 1, ..Default::default() }, output: [1080, 1920] };
+        c.nudge(&turned, [10.0, 0.0]);
+        assert!(near(c.points[1], [0.0, 0.5 - 10.0 / 1080.0]), "{:?}", c.points[1]);
+    }
+
+    #[test]
+    fn a_display_plugged_back_in_where_it_was_is_known_by_its_name_and_spot() {
+        // the first of two "EPSON PJ" unplugged: the second, further right, takes its name
+        let mut lost = vec![("EPSON PJ".to_string(), ([1920, 0], [1920, 1080]))];
+        assert!(returned(&mut lost, &[("EPSON PJ".into(), ([3840, 0], [1920, 1080]))]).is_empty(), "another one, elsewhere");
+        let back = [("EPSON PJ".into(), ([1920, 0], [1920, 1080])), ("EPSON PJ (2)".into(), ([3840, 0], [1920, 1080]))];
+        assert_eq!(returned(&mut lost, &back), ["EPSON PJ"]);
+        assert!(lost.is_empty(), "opened once");
     }
 
     #[test]

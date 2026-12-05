@@ -1292,6 +1292,8 @@ pub struct CardState {
     pub shot: Option<egui::TextureId>,
     /// A layer: over (else under) every scene, and whether it's switched on.
     pub layer: Option<(bool, bool)>,
+    /// It last cost this computer's GPU more of a frame than a scene may take.
+    pub heavy: bool,
 }
 
 /// A stable hue (0..1) for an id: what thumbnails and node viewers are tinted with until the
@@ -1338,8 +1340,8 @@ pub fn countdown(ui: &mut Ui, t: &Theme, progress: f32) -> Response {
 }
 
 /// A scene card: its picture as it last went out (a wash in `hue` until it has one) filling the
-/// card, its name over a shade at the bottom, its launch key in a chip, and LIVE or the countdown
-/// to its launch in the other corner.
+/// card, its name over a shade at the bottom, its launch key in a chip (HEAVY HERE beside it), and
+/// LIVE or the countdown to its launch in the other corner.
 pub fn scene_card(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, hue: f32, state: CardState) -> Response {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, (width / 2.2).clamp(72.0, 112.0)), Sense::click());
@@ -1380,7 +1382,10 @@ pub fn scene_card(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, 
         painter.galley(r.min + vec2(5.0, 2.0), galley, color);
         r
     };
-    chip(inner.min, (index + 1).to_string(), Theme::mix(t.fg_muted, t.fg_text, 0.4 + 0.6 * k));
+    let key = chip(inner.min, (index + 1).to_string(), Theme::mix(t.fg_muted, t.fg_text, 0.4 + 0.6 * k));
+    if state.heavy {
+        chip(pos2(key.right() + 4.0, inner.top()), tr!("HEAVY HERE").to_string(), t.warn);
+    }
     // LIVE with a dot beating with the music, or the launch's countdown
     if let Some(pulse) = state.live {
         let text = tr!("LIVE").to_string();
@@ -1415,7 +1420,7 @@ pub fn scene_card(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, 
 
 /// A scene as a slim row, the compact list's: its launch key, its picture small (a wash in
 /// `hue` until it has one), its name, and at the end LIVE's dot beating with the music, the
-/// countdown to its launch, or where a layer shows.
+/// countdown to its launch, or where a layer shows, and HEAVY HERE.
 pub fn scene_row(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, hue: f32, state: CardState) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let k = ui.ctx().animate_bool_with_time(resp.id.with("selected"), state.selected, t.motion);
@@ -1451,6 +1456,9 @@ pub fn scene_row(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, h
     } else if let Some((over, on)) = state.layer {
         let text = if over { tr!("ON TOP") } else { tr!("UNDER") };
         right = painter.text(pos2(right, y), Align2::RIGHT_CENTER, text, Theme::mono(t.text_xs), if on { t.accent } else { t.fg_muted }).left() - t.gap;
+    }
+    if state.heavy {
+        right = painter.text(pos2(right, y), Align2::RIGHT_CENTER, tr!("HEAVY HERE"), Theme::mono(t.text_xs), t.warn).left() - t.gap;
     }
     let mut x = thumb.right() + t.pad;
     if !icon.is_empty() {
@@ -1691,6 +1699,20 @@ pub fn load_chip(ui: &mut Ui, t: &Theme, right: f32, load: &Load) -> Response {
     resp
 }
 
+pub fn fill_under(painter: &Painter, points: &[Pos2], bottom: f32, top_color: egui::Color32, bottom_color: egui::Color32) {
+    let mut mesh = Mesh::default();
+    for (i, p) in points.iter().enumerate() {
+        mesh.colored_vertex(*p, top_color);
+        mesh.colored_vertex(pos2(p.x, bottom), bottom_color);
+        if i > 0 {
+            let k = 2 * i as u32;
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k - 1, k + 1, k);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 /// A trail of readings (0..1, oldest first, the newest at `last` as it eases there) as a line
 /// with a fading area under it, from the right edge.
 fn sparkline(painter: &Painter, t: &Theme, rect: Rect, trail: &[f32], last: f32, color: egui::Color32) {
@@ -1706,17 +1728,7 @@ fn sparkline(painter: &Painter, t: &Theme, rect: Rect, trail: &[f32], last: f32,
         })
         .collect();
     let Some(&end) = points.last() else { return };
-    let mut mesh = Mesh::default();
-    for (i, p) in points.iter().enumerate() {
-        mesh.colored_vertex(*p, color.gamma_multiply(0.3));
-        mesh.colored_vertex(pos2(p.x, rect.bottom()), color.gamma_multiply(0.02));
-        if i > 0 {
-            let k = 2 * i as u32;
-            mesh.add_triangle(k - 2, k - 1, k);
-            mesh.add_triangle(k - 1, k + 1, k);
-        }
-    }
-    painter.add(Shape::mesh(mesh));
+    fill_under(painter, &points, rect.bottom(), color.gamma_multiply(0.3), color.gamma_multiply(0.02));
     painter.add(Shape::line(points, Stroke::new(1.25, color)));
     painter.circle_filled(end, 1.75, color);
 }
@@ -1746,17 +1758,7 @@ pub fn detector_graph(ui: &mut Ui, t: &Theme, points: &VecDeque<(f64, f32, bool)
     }
     let line: Vec<Pos2> = points.iter().map(|&(at, v, _)| pos2(x(at), y(v))).collect();
     if line.len() >= 2 {
-        let mut fill = Mesh::default();
-        for (i, p) in line.iter().enumerate() {
-            fill.colored_vertex(*p, t.cat_signal.gamma_multiply(0.3));
-            fill.colored_vertex(pos2(p.x, area.bottom()), t.cat_signal.gamma_multiply(0.04));
-            if i > 0 {
-                let b = 2 * i as u32;
-                fill.add_triangle(b - 2, b - 1, b);
-                fill.add_triangle(b - 1, b + 1, b);
-            }
-        }
-        painter.add(fill);
+        fill_under(&painter, &line, area.bottom(), t.cat_signal.gamma_multiply(0.3), t.cat_signal.gamma_multiply(0.04));
         painter.add(Shape::line(line, Stroke::new(1.2, t.cat_signal)));
     }
     painter.hline(area.x_range(), y(moved.unwrap_or(threshold)), Stroke::new(if lit { 2.5 } else { 1.5 }, t.accent));

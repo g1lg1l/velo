@@ -8,9 +8,9 @@
     { "id": "width", "type": "float", "default": 1.5, "min": 0.5, "max": 4.0 },
     { "id": "reach", "type": "float", "default": 10.0, "min": 3.0, "max": 30.0 },
     { "id": "glow", "type": "float", "default": 1.0, "min": 0.0, "max": 3.0 },
-    { "id": "lines", "type": "color", "default": [0.45, 0.4, 0.95, 1.0] },
-    { "id": "scan", "type": "color", "default": [1.0, 0.62, 0.99, 1.0] },
-    { "id": "background", "type": "color", "default": [0.0, 0.0, 0.02, 1.0] },
+    { "id": "lines", "type": "color", "default": [0.1, 0.85, 0.4, 1.0] },
+    { "id": "scan", "type": "color", "default": [0.85, 1.0, 0.7, 1.0] },
+    { "id": "background", "type": "color", "default": [0.0, 0.015, 0.01, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/

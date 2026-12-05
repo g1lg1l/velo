@@ -8,9 +8,9 @@
     { "id": "frequency", "type": "float", "default": 2.2, "min": 0.5, "max": 10.0 },
     { "id": "thickness", "type": "float", "default": 1.0, "min": 0.2, "max": 4.0 },
     { "id": "glow", "type": "float", "default": 1.0, "min": 0.0, "max": 3.0 },
-    { "id": "color_a", "type": "color", "default": [0.65, 0.3, 1.0, 1.0] },
-    { "id": "color_b", "type": "color", "default": [0.2, 0.75, 1.0, 1.0] },
-    { "id": "background", "type": "color", "default": [0.0, 0.0, 0.02, 1.0] },
+    { "id": "color_a", "type": "color", "default": [1.0, 0.6, 0.1, 1.0] },
+    { "id": "color_b", "type": "color", "default": [0.1, 0.85, 1.0, 1.0] },
+    { "id": "background", "type": "color", "default": [0.0, 0.0, 0.01, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/

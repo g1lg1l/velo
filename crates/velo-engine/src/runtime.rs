@@ -278,6 +278,11 @@ pub enum Command {
     /// projector shows them that much late, so they land on the beat. Taps, resyncs and a
     /// followed beat stay where they happened; only what the clock shows moves ahead.
     Lead(f32),
+    /// The master speed: how fast the looks' `time` runs, 0 (still) to [`velo_core::MAX_SPEED`].
+    /// The beat clock, the music and `delta` keep the real time.
+    Speed(f32),
+    /// The beat count moved by whole beats, the phase kept (a drop heard as a bar's first beat).
+    Shift(f64),
     /// An outside clock's beat (MIDI clock): its tempo, and which beat since its Start it was
     /// (None: joined while running, only the beat's phase is known), at the time it came.
     Follow {
@@ -334,6 +339,12 @@ pub enum Command {
     /// The program recorded to a movie, or the recording stopped (its file finished on a
     /// thread of its own: [`Status::recorded`] says when, and how it went).
     Record(Option<crate::record::Spec>),
+    /// The program's next frame saved full size as a PNG at `path`, the part `framing` keeps
+    /// ([`Status::saved`] says when, and how it went).
+    Still {
+        path: std::path::PathBuf,
+        framing: crate::record::Framing,
+    },
     Quit,
 }
 
@@ -387,6 +398,8 @@ pub struct Status {
     pub thumbed: AtomicUsize,
     /// A recording finished: its movie, or why it failed.
     pub recorded: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
+    /// A still or a replay saved: its file, or why not.
+    pub saved: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
 }
 
 /// Node costs, published (arrays past 32 have no Default).
@@ -576,16 +589,7 @@ struct Preview {
 
 impl Preview {
     fn new(device: &wgpu::Device, size: [u32; 2], format: wgpu::TextureFormat) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("preview"),
-            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let texture = crate::gpu::texture2d(device, Some("preview"), size, format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, 1);
         let stride = (size[0] * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let bytes = u64::from(stride * size[1]);
         let staging = std::array::from_fn(|_| {
@@ -654,6 +658,8 @@ const SHARE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 enum Taker {
     Share(crate::share::Share),
     Record(crate::record::Spec),
+    /// One picture: its thread ends once it has it.
+    Still(std::path::PathBuf, crate::record::Framing),
 }
 
 /// The program read back full size for a sender's thread.
@@ -665,12 +671,14 @@ struct Sharing {
     swap: mpsc::Sender<Arc<Preview>>,
     /// A recording keeps the size it started at (the program drawn to it), a share follows the live graph's.
     fixed: bool,
+    /// Set to end the sender's thread; the thread sets it itself once it's done (a still has its
+    /// picture) or failed.
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Sharing {
     fn start(device: &wgpu::Device, taker: Taker, size: [u32; 2], status: Arc<Status>) -> Self {
-        let fixed = matches!(taker, Taker::Record(_));
+        let fixed = !matches!(taker, Taker::Share(_));
         let preview = Arc::new(Preview::new(device, size, SHARE_FORMAT));
         let view = preview.texture.create_view(&Default::default());
         let (swap, swaps) = mpsc::channel();
@@ -689,8 +697,10 @@ impl Drop for Sharing {
 
 /// The sender's thread: each picture read back goes out as it comes; a failure is told and ends it.
 fn send_shared(taker: Taker, mut preview: Arc<Preview>, swaps: &mpsc::Receiver<Arc<Preview>>, stop: &std::sync::atomic::AtomicBool, status: &Status) {
-    let recording = matches!(taker, Taker::Record(_));
+    let (recording, once) = (matches!(taker, Taker::Record(_)), matches!(taker, Taker::Still(..)));
     let fail = |e: String| {
+        // the render thread lets go of the read-back no one takes any more
+        stop.store(true, Relaxed);
         if recording {
             if let Ok(mut told) = status.recorded.lock() {
                 *told = Some(Err(e));
@@ -702,6 +712,7 @@ fn send_shared(taker: Taker, mut preview: Arc<Preview>, swaps: &mpsc::Receiver<A
     let opened = match taker {
         Taker::Share(kind) => crate::share::open(kind, "Velo"),
         Taker::Record(spec) => crate::record::Recorder::new(spec, status.recorded.clone()).map(|r| Box::new(r) as Box<dyn crate::share::Sender>),
+        Taker::Still(path, framing) => Ok(Box::new(crate::record::Still::new(path, framing, status.saved.clone())) as Box<dyn crate::share::Sender>),
     };
     let mut sender = match opened {
         Ok(s) => s,
@@ -715,6 +726,9 @@ fn send_shared(taker: Taker, mut preview: Arc<Preview>, swaps: &mpsc::Receiver<A
         let mut failed = None;
         if !preview.take(|bytes| failed = sender.send(bytes, size, stride).err()) {
             std::thread::sleep(Duration::from_millis(2));
+        } else if once {
+            // the render thread lets go of it; the PNG is written as the sender goes, after that
+            stop.store(true, Relaxed);
         }
         if let Some(e) = failed {
             return fail(e);
@@ -928,6 +942,8 @@ impl Thread {
         let mut clock = Clock::default();
         // how far ahead of the music the pictures are drawn, seconds (Command::Lead)
         let mut lead = 0.0f64;
+        // the looks' time, run at the master speed (Command::Speed) a frame at a time
+        let (mut speed, mut time) = (1.0f32, 0.0f64);
         let mut wave = [[0.0f32; 4]; WAVE_COLUMNS * WAVE_ROWS];
         let mut wave_bytes = [0u8; WAVE_COLUMNS * WAVE_ROWS * 16];
         let secs = |at: Instant| at.saturating_duration_since(start).as_secs_f64();
@@ -937,7 +953,7 @@ impl Thread {
         let timed = self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let period = self.queue.get_timestamp_period();
         let (mut timing, mut last_timing): (Option<Timing>, Instant) = (None, start);
-        let (mut sharing, mut recording): (Option<Sharing>, Option<Sharing>) = (None, None);
+        let (mut sharing, mut recording, mut still): (Option<Sharing>, Option<Sharing>, Option<Sharing>) = (None, None, None);
         let mut aside = Aside::default();
         loop {
             for command in self.commands.try_iter() {
@@ -1027,7 +1043,9 @@ impl Thread {
                     Command::Tempo(bpm) => clock.set_bpm(start.elapsed().as_secs_f64(), bpm),
                     Command::Resync(at) => clock.resync(secs(at)),
                     Command::Lead(seconds) => lead = f64::from(seconds.clamp(0.0, MAX_LEAD)),
+                    Command::Speed(s) => speed = s,
                     Command::Follow { bpm, beat, at } => clock.follow(secs(at), bpm, beat),
+                    Command::Shift(beats) => clock.shift(beats),
                     Command::Shared { mut signals, keys } => {
                         crate::signal::carry(&mut signals, &keys, &mut shared, &shared_keys);
                         // the old plan is dropped here: a few bytes, on an edit, not per frame
@@ -1086,7 +1104,19 @@ impl Thread {
                         sharing = kind.map(|k| Sharing::start(&self.device, Taker::Share(k), size, self.status.clone()));
                     }
                     Command::Record(spec) => recording = spec.map(|s| Sharing::start(&self.device, Taker::Record(s.clone()), s.size, self.status.clone())),
+                    // one still at a time: a second press before the first has its picture is the same still
+                    Command::Still { .. } if still.is_some() => {}
+                    Command::Still { path, framing } => {
+                        let size = graphs.iter().find(|g| g.0 == show.live).map_or([1920, 1080], |(_, g)| g.runner.size());
+                        still = Some(Sharing::start(&self.device, Taker::Still(path, framing), size, self.status.clone()));
+                    }
                     Command::Quit => return,
+                }
+            }
+            // a sender's thread that ended (a still has its picture, a share or a recording failed)
+            for s in [&mut sharing, &mut recording, &mut still] {
+                if s.as_ref().is_some_and(|s| s.stop.load(Relaxed)) {
+                    *s = None;
                 }
             }
             // no output adjusted (it ended, or its output closed): the preview's warp lets go
@@ -1137,6 +1167,10 @@ impl Thread {
             }
             let delta = (now - last).as_secs_f32();
             last = now;
+            // g.step: how far the looks' time moved, for a shader that ticks on it
+            let was = time;
+            time = advance(time, delta, speed);
+            let step = (time - was) as f32;
             // what a frame may take: the output's period while it paces the frames, else the tick
             let budget = pacer.unwrap_or(tick);
 
@@ -1239,21 +1273,28 @@ impl Thread {
                         self.status.watched.store(watch, Relaxed);
                     }
                 }
-                // the files' frames due, at each node's speed and direction, in the part it loops,
-                // cued and scrubbed (mappable like any parameter)
+                // the files' frames due, at each node's speed (or in bars) and direction, in the part
+                // it loops, cued and scrubbed, held or stopped at the end (mappable like any parameter)
                 for p in &mut g.media {
                     let value = |i: usize, or: f32| g.mods.get(p.node).map_or(or, |m| m.value(i));
-                    let speed = p.speed.map_or(1.0, |i| value(i, 1.0));
+                    // at the master speed too: a breakdown at half time slows the films with the looks
+                    let speed = p.speed.map_or(1.0, |i| value(i, 1.0)) * speed.clamp(0.0, velo_core::MAX_SPEED);
                     let window = p.range.map_or((0.0, 1.0), |(a, b)| (value(a, 0.0), value(b, 1.0)));
-                    let [direction, cue, scrub] = p.transport.map_or([0.0; 3], |i| i.map(|i| value(i, 0.0)));
-                    p.step(&self.queue, delta, crate::media::Transport { speed, window, direction: direction.round() as i32, cue, scrub });
+                    let [direction, cue, scrub, length, end] = p.transport.map(|i| i.map_or(0.0, |i| value(i, 0.0)));
+                    let [direction, length, end] = [direction, length, end].map(|x| x.round() as i32);
+                    let stopped = p.step(&self.queue, delta, crate::media::Transport { speed, window, direction, cue, scrub, length, end, beats, bpm: clock.bpm() });
+                    // every frame, over what the mappings wrote: image.wgsl shows nothing once stopped
+                    if let Some(i) = p.stop {
+                        g.runner.write_param(&self.queue, p.node, i, [f32::from(u8::from(stopped)), 0.0, 0.0, 0.0]);
+                    }
                 }
                 let [w, h] = g.runner.size();
-                let mut globals = [0.0f32; 20];
-                globals[..7].copy_from_slice(&[start.elapsed().as_secs_f32(), delta, frame as f32, w as f32 / h.max(1) as f32, clock.bpm(), beat_phase, bar_phase]);
+                let mut globals = [0.0f32; 21];
+                globals[..7].copy_from_slice(&[time as f32, delta, frame as f32, w as f32 / h.max(1) as f32, clock.bpm(), beat_phase, bar_phase]);
                 globals[7..19].copy_from_slice(&features);
                 // the beats counted so far (a Media List steps on them)
                 globals[19] = clock.beats(t) as f32;
+                globals[20] = step;
                 // a Media List's turn: its file in, the next loading
                 for r in &mut g.lists {
                     let node = r.node;
@@ -1375,13 +1416,14 @@ impl Thread {
             for (o, t) in outputs.iter_mut().zip(&targets) {
                 let Some(t) = t else { continue };
                 let view = t.texture.create_view(&Default::default());
+                o.blit.dither = eight_bit(o.config.format).then_some(frame);
                 // pinned or masked: what the output would show drawn into a frame of its own,
                 // then that through the corner pin and the masks (the test pattern too)
                 let warped = o.warped() && !blackout;
                 if warped {
                     let w = o.warp.get_or_insert_with(|| Warp::new(&self.device, o.config.format));
                     w.fit(&self.device, [o.config.width, o.config.height]);
-                    w.blit.place = o.blit.place;
+                    (w.blit.place, w.dither) = (o.blit.place, o.blit.dither);
                 }
                 let warp = o.warp.as_ref().filter(|_| warped);
                 let dst = warp.and_then(|w| w.frame.as_ref()).unwrap_or(&view);
@@ -1400,10 +1442,10 @@ impl Thread {
                     w.draw(&self.device, &self.queue, &mut encoder, &o.projection, o.guides, &view);
                 }
             }
-            // shared and recorded: the program full size, read back for the sender (black in a
-            // blackout), at the live graph's size as it is
-            let mut share_into = [None; 2];
-            for (s, into) in [&mut sharing, &mut recording].into_iter().zip(&mut share_into) {
+            // shared, recorded and stills: the program full size, read back for the sender (black
+            // in a blackout), at the live graph's size as it is
+            let mut share_into = [None; 3];
+            for (s, into) in [&mut sharing, &mut recording, &mut still].into_iter().zip(&mut share_into) {
                 let Some(s) = s else { continue };
                 if !s.fixed
                     && let Some(size) = graphs.iter().find(|g| g.0 == show.live).map(|(_, g)| g.runner.size())
@@ -1486,7 +1528,7 @@ impl Thread {
             for p in graphs.iter().flat_map(|(_, g)| &g.probes) {
                 p.read();
             }
-            for (s, into) in [&sharing, &recording].into_iter().zip(share_into) {
+            for (s, into) in [&sharing, &recording, &still].into_iter().zip(share_into) {
                 if let (Some(i), Some(s)) = (into, s) {
                     s.preview.mapped(i);
                 }
@@ -1539,6 +1581,12 @@ fn drop_later(graph: Box<Graph>) {
 /// The most the pictures can be drawn ahead of the music (Command::Lead), in seconds: more than
 /// any projector's lag, little enough not to lose the beat.
 pub const MAX_LEAD: f32 = 0.25;
+
+/// The looks' time a frame on: `delta` seconds at `speed` (0 to [`velo_core::MAX_SPEED`]). It
+/// only bends: a new speed never moves it back or jumps it.
+fn advance(time: f64, delta: f32, speed: f32) -> f64 {
+    time + f64::from(delta * speed.clamp(0.0, velo_core::MAX_SPEED))
+}
 
 /// How long a layer takes to come in or go out when it's switched, in seconds.
 const LAYER_FADE: f32 = 0.5;
@@ -1680,14 +1728,7 @@ override BLEND: u32 = 0u;
                 wgpu::BindGroupEntry { binding: 3, resource: self.fades[pass].as_entire_binding() },
             ],
         });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("compose"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: dst, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store }, depth_slice: None })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let mut pass = crate::gpu::pass(encoder, Some("compose"), dst, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
         let blend = LayerBlend::ALL.iter().position(|b| *b == blend).unwrap_or(0);
         pass.set_pipeline(&self.pipelines[blend]);
         pass.set_bind_group(0, &group, &[]);
@@ -1697,19 +1738,12 @@ override BLEND: u32 = 0u;
 
 /// A render pass that only clears `view` to black.
 fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("black"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store }, depth_slice: None })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
+    crate::gpu::pass(encoder, Some("black"), view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
 }
 
 /// Where a picture of `size` goes in a target of `into` pixels with its shape kept (bars on two
 /// sides), or None when the shapes already match.
-fn fit(into: [u32; 2], size: [u32; 2]) -> Option<[f32; 4]> {
+pub(crate) fn fit(into: [u32; 2], size: [u32; 2]) -> Option<[f32; 4]> {
     let ([iw, ih], [w, h]) = (into.map(|v| v as f32), size.map(|v| v.max(1) as f32));
     let scale = (iw / w).min(ih / h);
     let (fw, fh) = ((w * scale).round(), (h * scale).round());
@@ -1721,6 +1755,37 @@ const PATTERN: f32 = 10.0;
 
 /// Copies a picture into a target of any format (or into a cell of it), or a crossfade of two
 /// pictures: the program's blend is this one pass. Also draws the test pattern.
+/// A surface with 8 bits a channel: a fade in the dark shows its steps there, so the output
+/// passes dither it.
+fn eight_bit(format: wgpu::TextureFormat) -> bool {
+    use wgpu::TextureFormat as F;
+    matches!(format, F::Rgba8Unorm | F::Rgba8UnormSrgb | F::Bgra8Unorm | F::Bgra8UnormSrgb)
+}
+
+/// The dither's size, a step of 8 bits, and its seed, a new one each frame so it never stands
+/// still as a pattern; none (zeros) without a frame.
+fn dither(frame: Option<u64>) -> [f32; 2] {
+    // kept small: an f32 holds every whole number up to 2^24
+    frame.map_or([0.0; 2], |f| [1.0 / 255.0, (f % 65_536) as f32])
+}
+
+/// What the output passes add before an 8-bit surface: noise of a step either way, triangular,
+/// the same on each channel, so dark fades don't band. Black stays black (masks, bars).
+const DITHER: &str = "
+// PCG (Jarzynski and Olano, 2020): a hash of a GPU's integers good enough to look random
+fn pcg(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+fn dither(c: vec3<f32>, px: vec2<f32>, size: f32, seed: f32) -> vec3<f32> {
+    if size <= 0.0 { return c; }
+    let h = pcg(u32(px.x) + pcg(u32(px.y) + pcg(u32(seed))));
+    // two uniform halves of the hash added: triangular, -1 to 1
+    let n = (f32(h & 0xffffu) + f32(h >> 16u)) / 65535.0 - 1.0;
+    return select(c + n * size, c, c <= vec3<f32>(0.0));
+}";
+
 struct Blit {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -1732,6 +1797,8 @@ struct Blit {
     /// The part of the picture drawn and how it's turned ([`crate::Projection::place`]): an
     /// output's own, all of it square anywhere else.
     place: [f32; 8],
+    /// Over an output's 8-bit surface, the frame it is: dithered (none anywhere else).
+    dither: Option<u64>,
 }
 
 impl Blit {
@@ -1751,7 +1818,7 @@ struct U {
     u: vec4<f32>,
     // the part of the picture drawn: x, y, width, height
     crop: vec4<f32>,
-    // x: quarter turns clockwise
+    // x: quarter turns clockwise; y, z: the dither's size and seed
     turn: vec4<f32>,
 }
 @group(0) @binding(3) var<uniform> k: U;
@@ -1763,7 +1830,15 @@ fn place(q: vec2<f32>) -> vec2<f32> {
     return k.crop.xy + p * k.crop.zw;
 }
 fn hash(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453); }
-fn finish(c: vec3<f32>) -> vec4<f32> {
+// a pixel's grain, 0..1: integer bits, which sin() of a 4K pixel's coordinates is too coarse for
+fn grain(p: vec2<u32>) -> f32 {
+    var h = (p.x * 73856093u) ^ (p.y * 19349663u);
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    return f32(h ^ (h >> 16u)) / 4294967295.0;
+}
+fn finish(color: vec3<f32>, px: vec2<f32>) -> vec4<f32> {
+    let c = dither(color, px, k.turn.y, k.turn.z);
     if k.u.x > 0.5 { return vec4<f32>(pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)), 1.0); }
     return vec4<f32>(c, 1.0);
 }
@@ -1787,7 +1862,7 @@ fn pattern(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
 // the test pattern fills the target as it is: it lines up the projector, not the picture
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
     let u = k.u;
-    if u.z > 9.5 { return finish(pattern(v.uv, u.w)); }
+    if u.z > 9.5 { return finish(pattern(v.uv, u.w), v.pos.xy); }
     let uv = place(v.uv);
     let t = clamp(u.y, 0.0, 1.0);
     let style = u.z;
@@ -1814,14 +1889,20 @@ fn pattern(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
         c = mix(ca, cb, s);
     } else if glitch {
         c = mix(ca, vec3<f32>(red, cb.g, blue), step(hash(block), t));
+    } else if style > 5.5 {
+        // when each pixel turns, on a soft edge: Luma by the new one's light (the brightest
+        // first), Dissolve by its grain in the new picture, so the pattern holds still
+        let light = clamp(dot(cb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        let at = select(1.0 - light, grain(vec2<u32>(uv * vec2<f32>(textureDimensions(b)))), style > 6.5);
+        c = mix(ca, cb, smoothstep(at, at + 0.15, t * 1.15));
     } else if style > 4.5 {
         // Flash: the old one burns out to white, the new one comes up out of it
         let white = pow(1.0 - abs(t * 2.0 - 1.0), 1.5);
         c = mix(select(ca, cb, t >= 0.5), vec3<f32>(1.0), white);
     }
-    return finish(c);
+    return finish(c, v.pos.xy);
 }";
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(format!("{SHADER}{DITHER}").into()) });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
         let texture = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1847,7 +1928,7 @@ fn pattern(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("blit"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        Self { pipeline, layout, sampler, uniform, decode: if format.is_srgb() { 1.0 } else { 0.0 }, place: crate::Projection::default().place() }
+        Self { pipeline, layout, sampler, uniform, decode: if format.is_srgb() { 1.0 } else { 0.0 }, place: crate::Projection::default().place(), dither: None }
     }
 
     /// Draws `src` (the first going over to the second by `mix`, 0..1, the way `style` says:
@@ -1858,7 +1939,7 @@ fn pattern(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
         let [w, h] = cell.map_or_else(|| [dst.texture().width() as f32, dst.texture().height() as f32], |c| [c[2], c[3]]);
         self.uniform(queue, (mix, style), w / h.max(1.0));
         let group = self.group(device, src);
-        let mut pass = Self::pass(encoder, dst, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+        let mut pass = crate::gpu::pass(encoder, Some("blit"), dst, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
         if let Some([x, y, w, h]) = cell {
             pass.set_viewport(x, y, w, h, 0.0, 1.0);
         }
@@ -1874,7 +1955,7 @@ fn pattern(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
         if let Some((_, [_, _, w, h])) = cells.first() {
             self.uniform(queue, (0.0, 1.0), w / h.max(1.0));
         }
-        let mut pass = Self::pass(encoder, dst, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+        let mut pass = crate::gpu::pass(encoder, Some("blit"), dst, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
         pass.set_pipeline(&self.pipeline);
         for (group, [x, y, w, h]) in &cells {
             pass.set_viewport(*x, *y, *w, *h, 0.0, 1.0);
@@ -1885,7 +1966,10 @@ fn pattern(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
 
     fn uniform(&self, queue: &wgpu::Queue, (mix, style): (f32, f32), aspect: f32) {
         let mut bytes = [0u8; 48];
-        for (b, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([self.decode, mix, style, aspect].into_iter().chain(self.place)) {
+        let mut place = self.place;
+        // the turn's spare slots
+        [place[5], place[6]] = dither(self.dither);
+        for (b, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([self.decode, mix, style, aspect].into_iter().chain(place)) {
             *b = v.to_ne_bytes();
         }
         queue.write_buffer(&self.uniform, 0, &bytes);
@@ -1904,22 +1988,12 @@ fn pattern(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
             ],
         })
     }
-
-    fn pass<'e>(encoder: &'e mut wgpu::CommandEncoder, dst: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPass<'e> {
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("blit"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: dst, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store }, depth_slice: None })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        })
-    }
 }
 
-/// Draws a frame through an output's corner pin and masks ([`crate::projection`]): each pixel
-/// reads the picture where the inverse homography takes it, black outside it, and the masks go
-/// black over it. While they're adjusted, the picture's edge, the masks' and every handle on top.
+/// Draws a frame through an output's projection ([`crate::projection`]): a mesh over the
+/// picture, bent through the grid and taken through the corners' homography, black around it,
+/// its edges faded for an overlap, and the masks black over it. While they're adjusted, the
+/// grid's lines, the masks' edges and every handle on top, in a triangle over it all.
 struct Warp {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -1929,32 +2003,84 @@ struct Warp {
     /// Draws what the output would show into `frame`, as large as the target, first.
     blit: Blit,
     frame: Option<wgpu::TextureView>,
+    /// As [`Blit`]'s: the frame it is, over an output's 8-bit surface.
+    dither: Option<u64>,
 }
 
 impl Warp {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         const SHADER: &str = "
-struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
-@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
-    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return V(vec4<f32>(p * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0), p);
-}
+struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) @interpolate(flat) guides: u32 }
 struct U {
-    // the output's point (0..1) to the picture's
-    inv: mat3x3<f32>,
+    // the picture's point (0..1) to the output's: the corner pin's homography
+    pin: mat3x3<f32>,
     // x: decode for an sRGB target, y: the masks' soft edge in pixels, z: how many masks,
     // w: the picked handle (-1: none)
     info: vec4<f32>,
     // x, y: the target's size in pixels, z: 1 with the guides drawn, w: how many handles
     size: vec4<f32>,
+    // how far in from the left, right, top and bottom edge the picture fades out, as parts of it
+    blend: vec4<f32>,
+    // x: 1 / the projectors' gamma, y: the mesh's cells a side, z, w: the dither's size and seed
+    more: vec4<f32>,
+    // the grid's 3 x 3 points, rows first, two to a vec4, on the picture before the corner pin
+    grid: array<vec4<f32>, 5>,
     // x: a mask's first handle, y: how many it has
     masks: array<vec4<f32>, 8>,
-    // the handles, two to a vec4: the four corners, then the masks' points
-    points: array<vec4<f32>, 32>,
+    // the handles, two to a vec4: the four corners, the grid's five between them, then the
+    // masks' points
+    points: array<vec4<f32>, 35>,
 }
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
 @group(0) @binding(2) var<uniform> u: U;
+fn knot(k: u32) -> vec2<f32> {
+    let p = u.grid[k / 2u];
+    return select(p.xy, p.zw, (k & 1u) == 1u);
+}
+// Catmull-Rom from p1 to p2
+fn spline(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, p3: vec2<f32>, t: f32) -> vec2<f32> {
+    return p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
+}
+// along the grid's row j at x (0..2), the row carried on in a straight line past its ends
+fn row(j: u32, x: f32) -> vec2<f32> {
+    let c = min(u32(x), 1u);
+    let p1 = knot(j * 3u + c);
+    let p2 = knot(j * 3u + c + 1u);
+    var p0 = 2.0 * p1 - p2;
+    var p3 = 2.0 * p2 - p1;
+    if c == 1u { p0 = knot(j * 3u); } else { p3 = knot(j * 3u + 2u); }
+    return spline(p0, p1, p2, p3, x - f32(c));
+}
+// where the mesh's point uv lands on the picture before the corner pin: through the grid, along
+// its rows then down its columns (a flat grid gives uv back)
+fn bend(uv: vec2<f32>) -> vec2<f32> {
+    let x = uv.x * 2.0;
+    let y = uv.y * 2.0;
+    let r = min(u32(y), 1u);
+    let q1 = row(r, x);
+    let q2 = row(r + 1u, x);
+    var q0 = 2.0 * q1 - q2;
+    var q3 = 2.0 * q2 - q1;
+    if r == 1u { q0 = row(0u, x); } else { q3 = row(2u, x); }
+    return spline(q0, q1, q2, q3, y - f32(r));
+}
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let n = u32(u.more.y);
+    let mesh = 6u * n * n;
+    // after the mesh, one triangle over the whole output for the guides
+    if i >= mesh {
+        let p = vec2<f32>(f32(((i - mesh) << 1u) & 2u), f32((i - mesh) & 2u));
+        return V(vec4<f32>(p * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0), p, 1u);
+    }
+    // two triangles a cell
+    var corner = array<vec2<u32>, 6>(vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(0u, 1u), vec2<u32>(1u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u));
+    let cell = i / 6u;
+    let uv = vec2<f32>(vec2<u32>(cell % n, cell / n) + corner[i % 6u]) / f32(n);
+    let q = u.pin * vec3<f32>(bend(uv), 1.0);
+    // kept homogeneous, so the picture is read in perspective across each triangle, as the pin makes it
+    return V(vec4<f32>(2.0 * q.x - q.z, q.z - 2.0 * q.y, 0.0, q.z), uv, 0u);
+}
 // handle i, in pixels
 fn handle(i: u32) -> vec2<f32> {
     let p = u.points[i / 2u];
@@ -1966,16 +2092,15 @@ fn seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     let t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
     return length(p - a - ab * t);
 }
-@fragment fn fs(v: V) -> @location(0) vec4<f32> {
-    let px = v.pos.xy;
-    let s = u.inv * vec3<f32>(px / u.size.xy, 1.0);
-    let uv = s.xy / s.z;
-    var c = vec3<f32>(0.0);
-    if s.z > 0.0 && all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)) {
-        c = textureSampleLevel(src, smp, uv, 0.0).rgb;
-    }
-    let guides = u.size.z > 0.5;
-    // the masks, even-odd; the black fades in over the soft edge, inside the mask's edge
+// the picture faded in from an edge over a part w of it
+fn ramp(x: f32, w: f32) -> f32 {
+    if w <= 0.0 { return 1.0; }
+    return smoothstep(0.0, w, x);
+}
+// the masks, even-odd, at px: x is what they leave of it, the black fading in over the soft edge
+// inside the mask's edge; y how far it is from their nearest edge, in pixels
+fn masks(px: vec2<f32>, guides: bool) -> vec2<f32> {
+    var keep = 1.0;
     var edge = 1e9;
     for (var m = 0u; m < u32(u.info.z); m++) {
         let first = u32(u.masks[m].x);
@@ -1991,26 +2116,55 @@ fn seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
         if inside {
             let cover = select(1.0, clamp(d / u.info.y, 0.0, 1.0), u.info.y > 0.5);
             // adjusting, a little shows through, so what's under a mask can still be seen
-            c *= 1.0 - cover * select(1.0, 0.75, guides);
+            keep *= 1.0 - cover * select(1.0, 0.75, guides);
         }
         edge = min(edge, d);
     }
-    if guides {
-        let accent = vec3<f32>(0.13, 0.83, 0.93);
-        for (var k = 0u; k < 4u; k++) { edge = min(edge, seg(px, handle(k), handle((k + 1u) % 4u))); }
-        let r = max(4.0, 10.0 * u.size.y / 1080.0);
-        c = mix(c, accent, 1.0 - smoothstep(r * 0.1, r * 0.1 + 1.0, edge));
+    return vec2<f32>(keep, edge);
+}
+// c as much as a covers, premultiplied, decoded for an sRGB target
+fn out(c: vec3<f32>, a: f32) -> vec4<f32> {
+    if u.info.x > 0.5 { return vec4<f32>(pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)) * a, a); }
+    return vec4<f32>(c * a, a);
+}
+@fragment fn fs(v: V) -> @location(0) vec4<f32> {
+    let px = v.pos.xy;
+    let guides = u.size.z > 0.5;
+    let accent = vec3<f32>(0.13, 0.83, 0.93);
+    let r = max(4.0, 10.0 * u.size.y / 1080.0);
+    // the grid's halves in pixels here, taken before any branch, as derivatives must be
+    let across = fwidth(v.uv * 2.0);
+    let m = masks(px, guides);
+    if v.guides == 1u {
+        // the masks' edges and every handle, over what the mesh drew
+        var a = 1.0 - smoothstep(r * 0.1, r * 0.1 + 1.0, m.y);
+        var c = accent * a;
         for (var i = 0u; i < u32(u.size.w); i++) {
             let d = length(px - handle(i));
-            c = mix(c, vec3<f32>(0.0), 1.0 - smoothstep(r, r + 1.0, d));
-            c = mix(c, select(vec3<f32>(1.0), accent, f32(i) == u.info.w), 1.0 - smoothstep(r * 0.65, r * 0.65 + 1.0, d));
+            let rim = 1.0 - smoothstep(r, r + 1.0, d);
+            let fill = 1.0 - smoothstep(r * 0.65, r * 0.65 + 1.0, d);
+            c *= 1.0 - rim;
+            a = rim + a * (1.0 - rim);
+            c = select(vec3<f32>(1.0), accent, f32(i) == u.info.w) * fill + c * (1.0 - fill);
+            a = fill + a * (1.0 - fill);
         }
+        return out(c / max(a, 1e-4), a);
     }
-    if u.info.x > 0.5 { return vec4<f32>(pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)), 1.0); }
-    return vec4<f32>(c, 1.0);
+    var c = textureSampleLevel(src, smp, v.uv, 0.0).rgb;
+    // the edges fade where projectors overlap, shaped for their gamma so the light of two adds up
+    // to one
+    let fade = ramp(v.uv.x, u.blend.x) * ramp(1.0 - v.uv.x, u.blend.y) * ramp(v.uv.y, u.blend.z) * ramp(1.0 - v.uv.y, u.blend.w);
+    if fade < 1.0 { c *= pow(fade, u.more.x); }
+    c *= m.x;
+    if guides {
+        // the grid's lines, the picture's edges among them, bent as it is
+        let d = abs(fract(v.uv * 2.0 + 0.5) - 0.5) / max(across, vec2<f32>(1e-6));
+        c = mix(c, accent, 1.0 - smoothstep(r * 0.1, r * 0.1 + 1.0, min(d.x, d.y)));
+    }
+    return out(dither(c, px, u.more.z, u.more.w), 1.0);
 }";
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("warp"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("warp"), source: wgpu::ShaderSource::Wgsl(format!("{SHADER}{DITHER}").into()) });
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty, count: None };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("warp"),
             entries: &[
@@ -2024,17 +2178,23 @@ fn seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
             label: Some("warp"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            // the guides over the picture; the mesh covers what it draws
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         });
-        let size = 4 * crate::Projection::default().uniform([1.0, 1.0], false, None).len() as u64;
+        let size = 4 * crate::Projection::default().uniform([1.0, 1.0], false, [0.0; 2], None).len() as u64;
         let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("warp"), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        Self { pipeline, layout, sampler, uniform, decode: format.is_srgb(), blit: Blit::new(device, crate::gpu::FORMAT), frame: None }
+        Self { pipeline, layout, sampler, uniform, decode: format.is_srgb(), blit: Blit::new(device, crate::gpu::FORMAT), frame: None, dither: None }
     }
 
     /// `frame` made `size` large, if it isn't.
@@ -2047,7 +2207,7 @@ fn seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     /// Draws `frame` through `projection` over all of `dst`, with the handles if `guides`.
     fn draw(&self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, projection: &crate::Projection, guides: Option<Option<usize>>, dst: &wgpu::TextureView) {
         let Some(frame) = &self.frame else { return };
-        let values = projection.uniform([dst.texture().width() as f32, dst.texture().height() as f32], self.decode, guides);
+        let values = projection.uniform([dst.texture().width() as f32, dst.texture().height() as f32], self.decode, dither(self.dither), guides);
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
         queue.write_buffer(&self.uniform, 0, &bytes);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2059,17 +2219,12 @@ fn seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
                 wgpu::BindGroupEntry { binding: 2, resource: self.uniform.as_entire_binding() },
             ],
         });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("warp"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: dst, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store }, depth_slice: None })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let mut pass = crate::gpu::pass(encoder, Some("warp"), dst, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
+        // the mesh, two triangles a cell, then the guides' triangle
+        let mesh = 6 * crate::projection::MESH * crate::projection::MESH;
+        pass.draw(0..mesh + if guides.is_some() { 3 } else { 0 }, 0..1);
     }
 }
 
@@ -2225,11 +2380,7 @@ mod tests {
 
     #[test]
     fn the_render_thread_draws_a_graph_into_the_preview() {
-        let _gpu = crate::gpu_lock();
-        let Ok(engine) = Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
         let device = engine.device();
         let program = |id: &str| Program::new(device, ShaderNode::parse(BUILTINS.iter().find(|b| b.0 == id).unwrap().1).unwrap()).unwrap();
         let programs = vec![program("gradient"), program("kaleido")];
@@ -2303,11 +2454,7 @@ mod tests {
 
     #[test]
     fn the_edited_graphs_nodes_are_timed_once_the_gpu_is_done_with_them() {
-        let _gpu = crate::gpu_lock();
-        let Ok(engine) = Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
         let device = engine.device();
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             eprintln!("no timestamps on this GPU: skipped");
@@ -2393,35 +2540,28 @@ mod tests {
         seen
     }
 
-    #[test]
-    fn the_test_pattern_marks_the_edge_and_the_middle_and_shows_its_bars() {
-        let _gpu = crate::gpu_lock();
-        let Ok(engine) = Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
-        let (device, queue) = (engine.device(), engine.queue());
-        let [w, h] = [320u32, 180];
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let black = crate::gpu::texture(device, [1, 1]);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        Blit::new(device, wgpu::TextureFormat::Rgba8Unorm).draw(device, queue, &mut encoder, [&black, &black], (0.0, PATTERN), &target.create_view(&Default::default()), None);
+    /// The bytes of `target` (8 bits a channel, its rows a multiple of 256 bytes as copies want) once `encoder`'s work is done.
+    fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, mut encoder: wgpu::CommandEncoder, target: &wgpu::Texture) -> Vec<u8> {
+        let (w, h) = (target.width(), target.height());
         let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(w * h * 4), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None };
         encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout }, target.size());
         queue.submit([encoder.finish()]);
         buffer.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
         device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-        let data = buffer.slice(..).get_mapped_range().expect("mapped").to_vec();
+        buffer.slice(..).get_mapped_range().expect("mapped").to_vec()
+    }
+
+    #[test]
+    fn the_test_pattern_marks_the_edge_and_the_middle_and_shows_its_bars() {
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
+        let (device, queue) = (engine.device(), engine.queue());
+        let [w, h] = [320u32, 180];
+        let target = crate::gpu::texture2d(device, None, [w, h], wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, 1);
+        let black = crate::gpu::texture(device, [1, 1]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        Blit::new(device, wgpu::TextureFormat::Rgba8Unorm).draw(device, queue, &mut encoder, [&black, &black], (0.0, PATTERN), &target.create_view(&Default::default()), None);
+        let data = read_back(device, queue, encoder, &target);
         let at = |x: u32, y: u32| -> [u8; 3] { data[((y * w + x) * 4) as usize..][..3].try_into().unwrap() };
         let cyan = |p: [u8; 3]| p[0] < 80 && p[1] > 180 && p[2] > 200;
         assert!(cyan(at(0, 90)) && cyan(at(319, 90)) && cyan(at(160, 0)), "the edge: {:?}", at(0, 90));
@@ -2431,26 +2571,59 @@ mod tests {
     }
 
     #[test]
-    fn an_output_shows_its_crop_turned() {
-        let _gpu = crate::gpu_lock();
-        let Ok(engine) = Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
+    fn the_master_speed_bends_the_looks_time_and_never_jumps_it() {
+        let delta = 1.0 / 60.0;
+        let mut time = 10.0;
+        for speed in [1.0, 4.0, 0.0, 0.5, 9.0, -2.0, 1.0] {
+            let next = advance(time, delta, speed);
+            assert!(next >= time && next - time <= f64::from(delta * velo_core::MAX_SPEED), "speed {speed}: {time} to {next}");
+            time = next;
+        }
+        assert_eq!(advance(time, delta, 0.0), time, "0 holds it");
+        assert!((advance(0.0, delta, 0.5) - f64::from(delta) / 2.0).abs() < 1e-9, "half speed, half the step");
+    }
+
+    #[test]
+    fn luma_brings_the_light_in_first_and_dissolve_turns_each_pixel_once() {
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
+        let (device, queue) = (engine.device(), engine.queue());
+        // 64 px: a row copied out is 256 bytes, as copies want
+        let [w, h] = [64u32, 16];
+        let rgba = |usage| crate::gpu::texture2d(device, None, [w, h], wgpu::TextureFormat::Rgba8Unorm, usage, 1);
+        // the old scene black, the new one white on its left half and a dark gray on its right
+        let old = crate::gpu::texture(device, [1, 1]);
+        let new = rgba(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let texels: Vec<u8> = (0..w * h).flat_map(|i| if i % w < w / 2 { [255; 4] } else { [64, 64, 64, 255] }).collect();
+        queue.write_texture(new.as_image_copy(), &texels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None }, new.size());
+        let new = new.create_view(&Default::default());
+        // each pixel's red, `mix` of the way through `transition`
+        let shown = |transition: Transition, mix: f32| {
+            let target = rgba(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+            let style = Transition::ALL.iter().position(|x| *x == transition).unwrap() as f32;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            Blit::new(device, wgpu::TextureFormat::Rgba8Unorm).draw(device, queue, &mut encoder, [&old, &new], (mix, style), &target.create_view(&Default::default()), None);
+            read_back(device, queue, encoder, &target).into_iter().step_by(4).collect::<Vec<u8>>()
         };
+        let [white, gray] = [(8 * w + 8) as usize, (8 * w + 56) as usize];
+        let half = shown(Transition::Luma, 0.5);
+        assert_eq!((half[white], half[gray]), (255, 0), "halfway the white is in, the gray not yet");
+        let end = shown(Transition::Luma, 1.0);
+        assert_eq!((end[white], end[gray]), (255, 64), "at the end all of it");
+        // Dissolve over the white half: about half of it in halfway, no pixel going back out
+        let left: Vec<usize> = (0..h).flat_map(|y| (0..w / 2).map(move |x| (y * w + x) as usize)).collect();
+        let [early, mid, late] = [0.4, 0.5, 0.6].map(|k| shown(Transition::Dissolve, k));
+        let lit = left.iter().filter(|&&i| mid[i] >= 128).count();
+        assert!((left.len() / 4..left.len() * 3 / 4).contains(&lit), "{lit} of {} in halfway", left.len());
+        assert!(left.iter().all(|&i| early[i] <= mid[i] && mid[i] <= late[i]), "each pixel turns once");
+        assert!(shown(Transition::Dissolve, 0.0).iter().all(|&r| r == 0) && shown(Transition::Dissolve, 1.0)[white] == 255, "from the old to the new");
+    }
+
+    #[test]
+    fn an_output_shows_its_crop_turned() {
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
         let (device, queue) = (engine.device(), engine.queue());
         // a picture white on its left half, black on its right
-        let rgba = |format, [w, h]: [u32; 2], usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
+        let rgba = |format, [w, h]: [u32; 2], usage| crate::gpu::texture2d(device, None, [w, h], format, usage, 1);
         let picture = rgba(wgpu::TextureFormat::Rgba8Unorm, [8, 4], wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         let texels: Vec<u8> = (0..32).flat_map(|i| if i % 8 < 4 { [255; 4] } else { [0, 0, 0, 255] }).collect();
         queue.write_texture(picture.as_image_copy(), &texels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32), rows_per_image: None }, picture.size());
@@ -2463,12 +2636,7 @@ mod tests {
             blit.place = crate::Projection { crop, turn, ..Default::default() }.place();
             let mut encoder = device.create_command_encoder(&Default::default());
             blit.draw(device, queue, &mut encoder, [&picture, &picture], (0.0, 1.0), &target.create_view(&Default::default()), None);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(w * h * 4), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-            encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None } }, target.size());
-            queue.submit([encoder.finish()]);
-            buffer.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
-            device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-            let data = buffer.slice(..).get_mapped_range().expect("mapped").to_vec();
+            let data = read_back(device, queue, encoder, &target);
             move |x: u32, y: u32| data[((y * w + x) * 4) as usize]
         };
         let whole = crate::projection::WHOLE;
@@ -2481,51 +2649,106 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_output_lands_in_its_quad_with_its_masks_black() {
-        let _gpu = crate::gpu_lock();
-        let Ok(engine) = Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
+    fn an_eight_bit_output_is_dithered_anew_each_frame_its_level_kept_and_black_left_black() {
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
+        let (device, queue) = (engine.device(), engine.queue());
+        // 64 px: a row copied out is 256 bytes, as copies want
+        let [w, h] = [64u32, 16];
+        let mut blit = Blit::new(device, wgpu::TextureFormat::Rgba8Unorm);
+        // a flat picture `level` steps of 8 bits up (in the working format, between them), as shown
+        let mut shown = |level: f64, frame: Option<u64>| {
+            let picture = crate::gpu::texture(device, [w, h]);
+            let target = crate::gpu::texture2d(device, None, [w, h], wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, 1);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let v = level / 255.0;
+            crate::gpu::pass(&mut encoder, None, &picture, wgpu::LoadOp::Clear(wgpu::Color { r: v, g: v, b: v, a: 1.0 }));
+            blit.dither = frame;
+            blit.draw(device, queue, &mut encoder, [&picture, &picture], (0.0, 1.0), &target.create_view(&Default::default()), None);
+            read_back(device, queue, encoder, &target).into_iter().step_by(4).collect::<Vec<u8>>()
         };
+        assert!(shown(10.4, None).iter().all(|&v| v == 10), "undithered: all one step, the band");
+        let dark = shown(10.4, Some(1));
+        let mean = dark.iter().map(|&v| f64::from(v)).sum::<f64>() / dark.len() as f64;
+        assert!(dark.iter().all(|v| (9..=12).contains(v)) && dark.iter().any(|&v| v != dark[0]), "a step either way: {dark:?}");
+        assert!((mean - 10.4).abs() < 0.1, "on average the level between the steps: {mean}");
+        assert_ne!(shown(10.4, Some(2)), dark, "a new pattern the next frame");
+        assert!(shown(0.0, Some(1)).iter().all(|&v| v == 0), "black stays black");
+    }
+
+    #[test]
+    fn a_pinned_output_lands_in_its_quad_with_its_masks_black() {
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
         let (device, queue) = (engine.device(), engine.queue());
         let [w, h] = [256u32, 128];
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let target = crate::gpu::texture2d(device, None, [w, h], wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, 1);
         let mut warp = Warp::new(device, wgpu::TextureFormat::Rgba8Unorm);
         warp.fit(device, [w, h]);
         let mut encoder = device.create_command_encoder(&Default::default());
         // a white picture
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: warp.frame.as_ref().unwrap(),
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
-                depth_slice: None,
-            })],
-            ..Default::default()
-        });
+        crate::gpu::pass(&mut encoder, None, warp.frame.as_ref().unwrap(), wgpu::LoadOp::Clear(wgpu::Color::WHITE));
         // its right edge pulled in to the middle, a square mask on its left
         let projection = crate::Projection { corners: [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]], masks: vec![vec![[0.1, 0.4], [0.2, 0.4], [0.2, 0.6], [0.1, 0.6]]], ..Default::default() };
         warp.draw(device, queue, &mut encoder, &projection, None, &target.create_view(&Default::default()));
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(w * h * 4), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None };
-        encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout }, target.size());
-        queue.submit([encoder.finish()]);
-        buffer.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
-        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-        let data = buffer.slice(..).get_mapped_range().expect("mapped").to_vec();
+        let data = read_back(device, queue, encoder, &target);
         let at = |x: u32, y: u32| data[((y * w + x) * 4) as usize];
         assert_eq!(at(90, 64), 255, "inside the quad");
         assert_eq!(at(192, 64), 0, "past it, black");
         assert_eq!(at(38, 64), 0, "under the mask, black");
+    }
+
+    #[test]
+    fn a_flat_grid_draws_the_picture_as_it_is_and_overlapping_edges_add_up() {
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
+        let (device, queue) = (engine.device(), engine.queue());
+        // 64 px: a row copied out is 256 bytes, as copies want
+        let [w, h] = [64u32, 32];
+        let rgba = |usage| crate::gpu::texture2d(device, None, [w, h], wgpu::TextureFormat::Rgba8Unorm, usage, 1);
+        // a picture with a color of its own in every pixel
+        let picture = rgba(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let texels: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 4) as u8, (i / w * 8) as u8, 255 - (i % 7 * 30) as u8, 255]).collect();
+        queue.write_texture(picture.as_image_copy(), &texels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None }, picture.size());
+        let picture = picture.create_view(&Default::default());
+        let white = rgba(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        queue.write_texture(white.as_image_copy(), &vec![255; (w * h * 4) as usize], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None }, white.size());
+        let white = white.create_view(&Default::default());
+        let mut warp = Warp::new(device, wgpu::TextureFormat::Rgba8Unorm);
+        warp.fit(device, [w, h]);
+        let blit = Blit::new(device, wgpu::TextureFormat::Rgba8Unorm);
+        // the picture as the output shows it: straight, or through the warp
+        let shown = |src: &wgpu::TextureView, projection: Option<crate::Projection>, guides: Option<Option<usize>>| {
+            let target = rgba(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+            let view = target.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            match &projection {
+                Some(p) => {
+                    warp.blit.draw(device, queue, &mut encoder, [src, src], (0.0, 1.0), warp.frame.as_ref().unwrap(), None);
+                    warp.draw(device, queue, &mut encoder, p, guides, &view);
+                }
+                None => blit.draw(device, queue, &mut encoder, [src, src], (0.0, 1.0), &view, None),
+            }
+            read_back(device, queue, encoder, &target)
+        };
+        let straight = shown(&picture, None, None);
+        assert_eq!(shown(&picture, Some(crate::Projection::default()), None), straight, "a flat grid, square: the picture as it is, pixel for pixel");
+        let mut bent = crate::Projection::default();
+        bent.grid[4] = [0.6, 0.5];
+        assert_ne!(shown(&picture, Some(bent), None), straight, "its middle pulled right");
+        // adjusting: a handle on the grid's middle, the picture as it was away from the lines
+        let adjusting = shown(&picture, Some(crate::Projection::default()), Some(None));
+        let px = |data: &[u8], x: u32, y: u32| data[((y * w + x) * 4) as usize..][..4].to_vec();
+        assert_eq!((px(&adjusting, 32, 16), px(&adjusting, 12, 8)), (vec![255; 4], px(&straight, 12, 8)));
+        // two projectors overlapping by half: the left fades out over its right half as the right
+        // fades in over its left half, and their light (gamma 2.2) adds up to one all across
+        let left = shown(&white, Some(crate::Projection { blend: [0.0, 0.5, 0.0, 0.0], ..Default::default() }), None);
+        let right = shown(&white, Some(crate::Projection { blend: [0.5, 0.0, 0.0, 0.0], ..Default::default() }), None);
+        let light = |v: u8| (f32::from(v) / 255.0).powf(2.2);
+        let at = |data: &[u8], x: u32| data[((16 * w + x) * 4) as usize];
+        assert_eq!((at(&left, 0), at(&left, 31), at(&right, 63)), (255, 255, 255), "untouched outside the fade");
+        for x in 32..64 {
+            let sum = light(at(&left, x)) + light(at(&right, x - 32));
+            assert!((sum - 1.0).abs() < 0.03, "at {x}: {sum}");
+        }
+        assert!(at(&left, 63) < 40 && at(&right, 0) < 40, "nearly black at the far edges");
     }
 
     /// A layer on top built from a scene: what plays under it, its red, green and blue each
@@ -2552,11 +2775,7 @@ mod tests {
 
     #[test]
     fn a_layer_on_top_processes_what_plays_under_it() {
-        let _gpu = crate::gpu_lock();
-        let Ok(engine) = Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
         let compiler = crate::compile::Compiler::new(engine.device().clone(), engine.queue().clone(), engine.wave_texture().clone());
         let (yellow, first, second) = (1, 2, 3);
         engine.send(Command::Install { key: yellow, graph: flat(&engine, [1.0, 1.0, 0.0]) });
@@ -2598,11 +2817,7 @@ mod tests {
 
     #[test]
     fn a_projectors_lag_draws_the_clock_ahead_and_leaves_the_downbeat_where_it_was() {
-        let _gpu = crate::gpu_lock();
-        let Ok(engine) = Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
         // 120 BPM, the downbeat now: two beats a second from here
         engine.send(Command::Tempo(120.0));
         let downbeat = Instant::now();
@@ -2628,11 +2843,7 @@ mod tests {
     #[test]
     fn a_shared_beat_kick_moves_the_live_scene_and_a_layer_in_the_same_frame() {
         use serde_json::json;
-        let _gpu = crate::gpu_lock();
-        let Ok(engine) = Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
         // the shared signals: a Beat Kick on the bass, falling over two seconds
         let mut s = velo_core::Session::default();
         s.run("scene.add", json!({})).unwrap();
@@ -2679,11 +2890,7 @@ mod tests {
 
     #[test]
     fn a_launch_crossfades_the_program_on_the_beat_while_the_preview_shows_the_edited_graph() {
-        let _gpu = crate::gpu_lock();
-        let Ok(engine) = Engine::start(None) else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
         let (red, blue, green) = (1, 2, 3);
         engine.send(Command::Install { key: red, graph: flat(&engine, [1.0, 0.0, 0.0]) });
         engine.send(Command::Install { key: blue, graph: flat(&engine, [0.0, 0.0, 1.0]) });

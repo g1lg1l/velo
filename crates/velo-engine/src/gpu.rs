@@ -271,6 +271,7 @@ struct Past {
 pub const MAX_TIMED: usize = 96;
 
 pub struct Runner {
+    pub(crate) list_images: std::collections::HashMap<&'static str, usize>,
     size: [u32; 2],
     globals: wgpu::Buffer,
     nodes: Vec<RunNode>,
@@ -287,8 +288,9 @@ pub struct Runner {
 
 impl Runner {
     /// `nodes` index `programs`; inputs point at other nodes, and a node in `media` reads that
-    /// texture as its first input instead (an Image node's file). Fails on a bad index, or on
-    /// a cycle with no feedback node on it.
+    /// texture as its first input instead (an Image node's file), and a second view for the same
+    /// node as its `hap_alpha` (a Hap Q Alpha movie's alpha). Fails on a bad index, or on a cycle
+    /// with no feedback node on it.
     pub fn new(device: &wgpu::Device, programs: &[Program], nodes: &[NodeSpec], media: &[(usize, wgpu::TextureView)], size: [u32; 2], wave: &wgpu::TextureView) -> Result<Self, String> {
         let feedback: Vec<bool> = nodes.iter().map(|n| programs.get(n.program).is_some_and(|p| p.node.feedback)).collect();
         let order = topological(nodes, &feedback)?;
@@ -337,14 +339,16 @@ impl Runner {
                 };
                 (Past { frames: (0..HISTORY).map(frame).collect(), head: buffer("history", 16), groups: [group(0), group(1)] }, all)
             });
-            let file = media.iter().find(|m| m.0 == n).map(|m| &m.1);
+            let mut planes = media.iter().filter(|m| m.0 == n).map(|m| &m.1);
+            let (file, alpha) = (planes.next(), planes.next());
             // a file stands in for the input called sprite (Particles), else for the first
             let from_file = program.node.inputs.iter().position(|id| id == "sprite").unwrap_or(0);
             // what the inputs show after a frame of parity p
             let inputs_of = |p: usize| -> Vec<&wgpu::TextureView> {
                 (0..program.node.inputs.len())
-                    .map(|i| match file {
-                        Some(file) if i == from_file => file,
+                    .map(|i| match (file, alpha) {
+                        (Some(file), _) if i == from_file => file,
+                        (_, Some(alpha)) if program.node.inputs[i] == "hap_alpha" => alpha,
                         _ => spec.inputs.get(i).copied().flatten().map_or(&black, |from| shown(from, p)),
                     })
                     .collect()
@@ -406,7 +410,7 @@ impl Runner {
         for (node, views) in run.iter_mut().zip(targets) {
             node.targets = views;
         }
-        Ok(Self { size, globals, nodes: run, inputs: nodes.iter().map(|n| n.inputs.clone()).collect(), order, frame: 0, record, sampler, black })
+        Ok(Self { list_images: Default::default(), size, globals, nodes: run, inputs: nodes.iter().map(|n| n.inputs.clone()).collect(), order, frame: 0, record, sampler, black })
     }
 
     /// The file `node` reads as its first input from the next frame on (a Media List's slot
@@ -414,6 +418,20 @@ impl Runner {
     /// ponytail: only a node that reads nothing but its inputs (an Image node); one with buffers,
     /// feedback, the wave, a history or particles keeps what it was built with
     pub fn set_file(&mut self, device: &wgpu::Device, programs: &[Program], node: usize, file: Option<&wgpu::TextureView>) {
+        self.set_file_planes(device, programs, node, file, None);
+    }
+
+    pub(crate) fn set_playing(&mut self, device: &wgpu::Device, programs: &[Program], node: usize, playing: Option<&crate::media::Playing>) {
+        let colour = playing.map(|p| p.texture.create_view(&Default::default()));
+        let alpha = playing.and_then(|p| p.alpha.as_ref()).map(|t| t.create_view(&Default::default()));
+        let format = playing.and_then(|p| p.media.movie.as_ref()).map(|m| m.format);
+        if let Some(&program) = self.list_images.get(crate::compile::image_shader(format).0) {
+            self.nodes[node].program = program;
+        }
+        self.set_file_planes(device, programs, node, colour.as_ref(), alpha.as_ref());
+    }
+
+    fn set_file_planes(&mut self, device: &wgpu::Device, programs: &[Program], node: usize, file: Option<&wgpu::TextureView>, alpha: Option<&wgpu::TextureView>) {
         let n = &self.nodes[node];
         let program = &programs[n.program];
         if !program.node.buffers.is_empty() || program.node.feedback || program.node.audio || n.past.is_some() || n.sim.is_some() {
@@ -426,8 +444,9 @@ impl Runner {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ];
             for i in 0..program.node.inputs.len() {
-                let view = match file {
-                    Some(file) if i == 0 => file,
+                let view = match (file, alpha) {
+                    (Some(file), _) if i == 0 => file,
+                    (_, Some(alpha)) if i == 1 => alpha,
                     _ => self.inputs[node].get(i).copied().flatten().map_or(&self.black, |from| {
                         let t = &self.nodes[from].targets;
                         &t[p % t.len()]
@@ -492,7 +511,11 @@ impl Runner {
 
     /// Writes one parameter (its index in the header) of a node, after what else wrote them.
     pub fn write_param(&self, queue: &wgpu::Queue, node: usize, param: usize, value: [f32; 4]) {
-        let bytes: Vec<u8> = value.iter().flat_map(|x| x.to_ne_bytes()).collect();
+        // on the stack: the render thread writes some every frame
+        let mut bytes = [0u8; 16];
+        for (chunk, x) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(value) {
+            *chunk = x.to_ne_bytes();
+        }
         queue.write_buffer(&self.nodes[node].params, param as u64 * 16, &bytes);
     }
 
@@ -533,19 +556,7 @@ impl Runner {
                     *chunk = v.to_ne_bytes();
                 }
                 queue.write_buffer(&past.head, 0, &at);
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("history"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &past.frames[head],
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut pass = pass(encoder, Some("history"), &past.frames[head], wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
                 pass.set_pipeline(&record.pipeline);
                 pass.set_bind_group(0, &past.groups[parity], &[]);
                 pass.draw(0..3, 0..1);
@@ -733,16 +744,7 @@ impl Probe {
         let globals = buffer((GLOBAL_FLOATS * 4) as u64, wgpu::BufferUsages::UNIFORM);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let [w, h] = PROBE_CELLS;
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("probe"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let target = texture2d(device, Some("probe"), [w, h], FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, 1);
         let groups = runner.nodes[node]
             .targets
             .iter()
@@ -770,14 +772,7 @@ impl Probe {
         let Some(group) = runner.nodes[self.node].targets.iter().position(|t| std::ptr::eq(t, shown)).and_then(|i| self.groups.get(i)) else { return };
         queue.write_buffer(&self.params, 0, &self.program.node.param_bytes(&[[position[0], position[1], 0.0, 0.0], [size, 0.0, 0.0, 0.0]]));
         let view = self.target.create_view(&Default::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("probe"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store }, depth_slice: None })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let mut pass = pass(encoder, Some("probe"), &view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
         pass.set_pipeline(&self.program.pipeline);
         pass.set_bind_group(0, group, &[]);
         pass.draw(0..3, 0..1);
@@ -828,37 +823,33 @@ pub(crate) fn half(h: u16) -> f32 {
     if h & 0x8000 != 0 { -v } else { v }
 }
 
+/// A plain 2D texture: one mip, no other view formats.
+pub(crate) fn texture2d(device: &wgpu::Device, label: Option<&str>, [width, height]: [u32; 2], format: wgpu::TextureFormat, usage: wgpu::TextureUsages, sample_count: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor { label, size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
+}
+
+/// A render pass into `view` alone, begun as `load` says, what it draws kept.
+pub(crate) fn pass<'e>(encoder: &'e mut wgpu::CommandEncoder, label: Option<&str>, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store }, depth_slice: None })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
 pub(crate) fn wave_texture(device: &wgpu::Device) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("audio wave"),
-            size: wgpu::Extent3d { width: crate::runtime::WAVE_COLUMNS as u32, height: crate::runtime::WAVE_ROWS as u32, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        })
+    texture2d(device, Some("audio wave"), [crate::runtime::WAVE_COLUMNS as u32, crate::runtime::WAVE_ROWS as u32], wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, 1)
         .create_view(&Default::default())
 }
 
 /// A target of [`MSAA`] samples to draw into and resolve from (or a depth buffer of as many).
 fn multisampled(device: &wgpu::Device, [width, height]: [u32; 2], format: wgpu::TextureFormat) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("mesh"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: MSAA,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            // cleared and discarded every pass (only the resolve is kept): on Apple GPUs it
-            // never takes memory, ~100 MB a Mesh node at 1080p otherwise
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
-            view_formats: &[],
-        })
-        .create_view(&wgpu::TextureViewDescriptor::default())
+    // cleared and discarded every pass (only the resolve is kept): on Apple GPUs it
+    // never takes memory, ~100 MB a Mesh node at 1080p otherwise
+    texture2d(device, Some("mesh"), [width, height], format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT, MSAA).create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 pub(crate) fn texture(device: &wgpu::Device, size: [u32; 2]) -> wgpu::TextureView {
@@ -868,18 +859,7 @@ pub(crate) fn texture(device: &wgpu::Device, size: [u32; 2]) -> wgpu::TextureVie
 
 /// A picture in the working format, for what `usage` says.
 pub(crate) fn texture_for(device: &wgpu::Device, [width, height]: [u32; 2], usage: wgpu::TextureUsages) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage,
-            view_formats: &[],
-        })
-        .create_view(&wgpu::TextureViewDescriptor::default())
+    texture2d(device, None, [width, height], FORMAT, usage, 1).create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// Upstream first. A loop is only allowed through a feedback node (`feedback[n]`): it goes
@@ -925,16 +905,21 @@ mod tests {
     use super::*;
     use crate::BUILTINS;
 
-    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-        let required_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_features, ..Default::default() })).ok()
-    }
-
     fn program(device: &wgpu::Device, id: &str) -> Program {
         let source = BUILTINS.iter().find(|b| b.0 == id).unwrap().1;
         Program::new(device, ShaderNode::parse(source).unwrap()).unwrap_or_else(|e| panic!("{id}: {e}"))
+    }
+
+    /// A generator of one flat color, `rgb` as WGSL writes it.
+    fn flat(device: &wgpu::Device, rgb: &str) -> Program {
+        Program::new(device, ShaderNode::parse(&format!("/*{{ \"name\": \"Flat\" }}*/\nfn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return vec4f({rgb}, 1.0); }}")).unwrap()).unwrap()
+    }
+
+    /// One frame of `runner`, drawn and handed to the GPU.
+    fn draw(device: &wgpu::Device, queue: &wgpu::Queue, runner: &mut Runner, programs: &[Program], globals: &[f32]) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        runner.render(queue, &mut encoder, programs, globals);
+        queue.submit([encoder.finish()]);
     }
 
     /// Reads a node's output back as raw half floats.
@@ -953,11 +938,7 @@ mod tests {
 
     #[test]
     fn audio_binds_with_inputs_and_feedback_and_waveform_modes_render() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let wave = wave_texture(&device);
         let shared = crate::SharedWave::default();
         for _ in 0..crate::WAVE_COLUMNS {
@@ -995,9 +976,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
                 _ => None,
             });
             runner.set_params(&queue, &programs, 2, &values);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, mode as f32, 1.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, mode as f32, 1.0]);
             assert_eq!(&read(&device, &queue, &runner, 1)[..4], &[red, 0x3C00, 0x3800, 0x3C00]);
             let pixels = read(&device, &queue, &runner, 2);
             let texels = pixels.as_chunks::<4>().0;
@@ -1009,11 +988,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn isf_shaders_render_on_the_gpu() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         // ISF rings into an ISF effect, as two nodes
         let isf = |code: &str| Program::new(&device, crate::isf::parse(code).unwrap()).unwrap_or_else(|e| panic!("{e}"));
         let programs = [isf(crate::isf::tests::RINGS), isf(crate::isf::tests::SHIFT)];
@@ -1022,9 +997,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         for n in 0..nodes.len() {
             runner.set_params(&queue, &programs, n, &[]);
         }
-        let mut encoder = device.create_command_encoder(&Default::default());
-        runner.render(&queue, &mut encoder, &programs, &[0.3, 1.0 / 60.0, 1.0, 16.0 / 9.0]);
-        queue.submit([encoder.finish()]);
+        draw(&device, &queue, &mut runner, &programs, &[0.3, 1.0 / 60.0, 1.0, 16.0 / 9.0]);
         let pixels = read(&device, &queue, &runner, 1);
         let texels = pixels.as_chunks::<4>().0;
         let lit = texels.iter().filter(|p| p[0] != 0).count();
@@ -1033,11 +1006,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_rebuilt_graph_goes_on_from_its_feedback() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         // a tenth more each frame, on its own last frame
         let count = Program::new(
             &device,
@@ -1049,9 +1018,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         let nodes = [NodeSpec { program: 0, inputs: vec![] }];
         let frames = |runner: &mut Runner, n: u32| {
             for f in 0..n {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                runner.render(&queue, &mut encoder, &programs, &[f as f32 / 60.0, 1.0 / 60.0, f as f32, 2.0]);
-                queue.submit([encoder.finish()]);
+                draw(&device, &queue, runner, &programs, &[f as f32 / 60.0, 1.0 / 60.0, f as f32, 2.0]);
             }
         };
         // as half-float bits (positive halves order as their bits do): 0.25 is 0x3400, 0.375 0x3600, 0.4375 0x3700
@@ -1072,11 +1039,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_chain_with_feedback_renders_on_the_gpu() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let programs: Vec<Program> = ["gradient", "kaleido", "color", "feedback", "shapes", "blend"].iter().map(|id| program(&device, id)).collect();
         // gradient → kaleido → color → feedback; shapes over it with blend
         let nodes = [
@@ -1092,9 +1055,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             runner.set_params(&queue, &programs, n, &[]);
         }
         for frame in 0..3 {
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 16.0 / 9.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 16.0 / 9.0]);
         }
         let pixels = read(&device, &queue, &runner, 5);
         let texels = pixels.as_chunks::<4>().0;
@@ -1106,11 +1067,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn an_image_node_shows_its_file_fitted_and_plays_it() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         // two frames of 2×1 pixels: red | green, then blue | blue; half a second each
         let px = |c: [[u8; 3]; 2]| c.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect::<Vec<u8>>();
         let frames = vec![px([[255, 0, 0], [0, 255, 0]]), px([[0, 0, 255], [0, 0, 255]])];
@@ -1123,9 +1080,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         let mut runner = Runner::new(&device, &programs, &nodes, &views, [32, 32], &wave_texture(&device)).unwrap();
         let frame = |runner: &mut Runner, fit: f32| {
             runner.set_params(&queue, &programs, 0, &[[fit, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 1.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 1.0]);
             let pixels = read(&device, &queue, runner, 0);
             let texels: Vec<[u16; 4]> = pixels.as_chunks::<4>().0.to_vec();
             texels
@@ -1161,15 +1116,42 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         shows(0.0, back);
         assert_eq!(shows(0.1, Transport { cue: 1.0, ..back }), "blue", "reverse starts at the end");
         assert_eq!(shows(0.5, back), "red", "and goes back");
+        // a pass in 1 bar (4 beats) on the beat clock, its 1 s whatever the speed: on its first
+        // half (red) a beat in, its second (blue) at three, round again at five
+        let bar = Transport { length: 1, speed: 0.0, ..Transport::default() };
+        assert_eq!(shows(0.0, Transport { beats: 1.0, ..bar }), "red");
+        assert_eq!(shows(0.0, Transport { beats: 3.0, ..bar }), "blue");
+        assert_eq!(shows(0.0, Transport { beats: 5.0, ..bar }), "red", "it loops");
+        assert_eq!(shows(0.0, Transport { length: 2, beats: 5.0, ..bar }), "blue", "in 2 bars, five beats is past half way");
+        // Hold stays on the last frame, Stop says it has stopped; a cue plays it again
+        let hold = Transport { end: 1, ..Transport::default() };
+        assert_eq!(shows(0.0, Transport { cue: 1.0, ..hold }), "red");
+        assert_eq!(shows(1.5, hold), "blue", "held past its end");
+        // and in bars: a cue at beat 10 holds from beat 14
+        let bars = Transport { length: 1, end: 1, ..Transport::default() };
+        shows(0.0, Transport { cue: 1.0, beats: 10.0, ..bars });
+        assert_eq!(shows(0.0, Transport { beats: 11.0, ..bars }), "red");
+        assert_eq!(shows(0.0, Transport { beats: 15.0, ..bars }), "blue", "held where looping it would be red");
+        // a pass that held from the bar it began in (beat 4, after the count went back), set to
+        // Loop again: back on the clock's bars, 2 bars from beat 0, so a beat past the second bar
+        // is a new pass's first half
+        shows(0.0, Transport { length: 2, end: 1, beats: 5.0, ..Transport::default() });
+        assert_eq!(shows(0.0, Transport { length: 2, beats: 9.0, ..Transport::default() }), "red", "on the clock's bars, not the held pass's");
+        let stop = Transport { end: 2, ..Transport::default() };
+        assert!(!playing.step(&queue, 0.0, Transport { cue: 1.0, ..stop }) && !playing.step(&queue, 0.9, stop), "not yet");
+        assert!(playing.step(&queue, 0.2, stop), "stopped at its end");
+        assert!(!playing.step(&queue, 0.0, Transport { cue: 1.0, ..stop }), "a cue plays it again");
+        // stopped, the node shows nothing (the engine sets _stop each frame)
+        let stop = crate::modulate::slot(&programs[0].node, "_stop").unwrap().0;
+        runner.set_params(&queue, &programs, 0, &[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]);
+        runner.write_param(&queue, 0, stop, [1.0, 0.0, 0.0, 0.0]);
+        draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 1.0]);
+        assert_eq!(read(&device, &queue, &runner, 0).as_chunks::<4>().0[16 * 32][3], 0, "stopped: nothing there");
     }
 
     #[test]
     fn text_breaks_spaces_and_draws_its_glyphs_by_its_parameters() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         const W: usize = 192;
         const H: usize = 108;
         // 0.5 as a half float; a unit (a line at size 0.3) in pixels
@@ -1184,9 +1166,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             let mut runner = Runner::new(&device, &programs, &[NodeSpec { program: 0, inputs: vec![] }], &views, [W as u32, H as u32], &wave_texture(&device)).unwrap();
             let values = programs[0].node.values(|id| set.iter().find(|s| s.0 == id).map(|s| s.1).or((id == "size").then_some([0.3, 0.0, 0.0, 0.0])));
             runner.set_params(&queue, &programs, 0, &values);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, W as f32 / H as f32]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, W as f32 / H as f32]);
             read(&device, &queue, &runner, 0).as_chunks::<4>().0.to_vec()
         };
         // the box round what's more than half covered in these rows: x0, y0, x1, y1
@@ -1254,36 +1234,42 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn hap_movies_play_their_frames_on_the_gpu() {
-        let Some((device, queue)) = gpu().filter(|(d, _)| d.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)) else {
+        let Some((device, queue)) = crate::test_gpu().filter(|(d, _)| d.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)) else {
             eprintln!("no GPU adapter with BC textures here: skipped");
             return;
         };
-        let image = program(&device, "image");
-        let ycocg = Program::new(&device, ShaderNode::parse(&crate::compile::IMAGE_YCOCG).unwrap()).unwrap();
-        // HAP, and (macOS, Windows) H.264 through the system's decoder
-        let names: &[&str] = if cfg!(any(target_os = "macos", windows)) { &["hap1.mov", "hap5-chunks.mov", "hapq-none.mov", "h264.mp4"] } else { &["hap1.mov", "hap5-chunks.mov", "hapq-none.mov"] };
-        for &name in names {
+        let names = ["hap1.mov", "hap5-chunks.mov", "hapq-none.mov", "hapa-matte.mov", "hapm-alpha.mov"];
+        for name in names.into_iter().chain(cfg!(any(target_os = "macos", windows)).then_some("h264.mp4")) {
             let media = std::sync::Arc::new(crate::media::Media::load(&crate::hap::tests::fixture(name)).unwrap());
-            let programs = [if media.ycocg() { ycocg.clone() } else { image.clone() }];
+            let (_, source) = crate::compile::image_shader(media.movie.as_ref().map(|m| m.format));
+            let programs = [Program::new(&device, ShaderNode::parse(source).unwrap()).unwrap()];
             let mut playing = crate::media::Playing::new(&device, &queue, 0, None, media);
-            let views = [(0, playing.texture.create_view(&Default::default()))];
+            assert_eq!(playing.alpha.is_some(), name == "hapm-alpha.mov");
+            let views: Vec<_> = std::iter::once(&playing.texture).chain(&playing.alpha).map(|t| (0, t.create_view(&Default::default()))).collect();
             let nodes = [NodeSpec { program: 0, inputs: vec![] }];
             let mut runner = Runner::new(&device, &programs, &nodes, &views, [64, 32], &wave_texture(&device)).unwrap();
             // stretched over the canvas: the movie's pixels, about where they are in it
             runner.set_params(&queue, &programs, 0, &[[2.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]);
             let frame = |runner: &mut Runner| {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
-                queue.submit([encoder.finish()]);
+                draw(&device, &queue, runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
                 read(&device, &queue, runner, 0).as_chunks::<4>().0.to_vec()
             };
-            // which channel is lit (over 0.75) with the other two dark (under 0.25)
-            let lit = |t: &[[u16; 4]], x: usize, y: usize| {
-                let p = t[y * 64 + x];
-                (0..3).filter(|&c| p[c] > 0x3A00).collect::<Vec<_>>().pop().filter(|_| (0..3).filter(|&c| p[c] < 0x3400).count() == 2)
+            // The matte is white. The colour fixture is red and green above blue. Both carry
+            // different alpha above and below, and again on the third frame.
+            let check = |frame: &[[u16; 4]], x, y, channel, alpha: u8| {
+                let alpha = if matches!(name, "hapa-matte.mov" | "hapm-alpha.mov") { f32::from(alpha) / 255.0 } else { 1.0 };
+                let pixel: [u16; 4] = frame[y * 64usize + x];
+                let pixel = pixel.map(half);
+                assert!((pixel[3] - alpha).abs() < 0.01, "{name} ({x}, {y}): {pixel:?}");
+                for (i, &v) in pixel[..3].iter().enumerate() {
+                    let expected = if name == "hapa-matte.mov" || i == channel { alpha } else { 0.0 };
+                    assert!((v - expected).abs() < 0.15 * alpha, "{name} ({x}, {y}): {pixel:?}");
+                }
             };
             let first = frame(&mut runner);
-            assert_eq!([lit(&first, 8, 4), lit(&first, 56, 4), lit(&first, 32, 26)], [Some(0), Some(1), Some(2)], "{name}: red | green over blue");
+            check(&first, 8, 4, 0, 192);
+            check(&first, 56, 4, 1, 192);
+            check(&first, 32, 26, 2, 128);
             // read ahead on the reader's thread: the frame due at 0.2 s is blue (as long as a
             // reader starting a decoder takes: a CI runner's software GPU can take seconds)
             playing.step(&queue, 0.1, crate::media::Transport::default());
@@ -1293,7 +1279,8 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             }
             playing.step(&queue, 0.1, crate::media::Transport::default());
             let third = frame(&mut runner);
-            assert_eq!([lit(&third, 8, 4), lit(&third, 56, 26)], [Some(2), Some(2)], "{name}: the third frame");
+            check(&third, 8, 4, 2, 64);
+            check(&third, 56, 26, 2, 32);
         }
     }
 
@@ -1306,7 +1293,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
     #[cfg(any(target_os = "macos", windows))]
     fn a_movie_loops_without_a_seam() {
         use std::time::{Duration, Instant};
-        let Some((device, queue)) = gpu() else { return };
+        let Some((device, queue)) = crate::test_gpu() else { return };
         let path = std::env::var("VELO_SEAM_MOVIE").map_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/h264.mp4"), std::path::PathBuf::from);
         let media = std::sync::Arc::new(crate::media::Media::load(&path).unwrap());
         let mut playing = crate::media::Playing::new(&device, &queue, 0, None, media.clone());
@@ -1354,13 +1341,8 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn layer_stacks_stack_and_masks_keep_or_cut() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
-        let flat = |rgb: &str| Program::new(&device, ShaderNode::parse(&format!("/*{{ \"name\": \"Flat\" }}*/\nfn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return vec4f({rgb}, 1.0); }}")).unwrap()).unwrap();
-        let programs = [flat("1.0, 0.0, 0.0"), flat("0.0, 1.0, 0.0"), program(&device, "layers"), program(&device, "mask")];
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let programs = [flat(&device, "1.0, 0.0, 0.0"), flat(&device, "0.0, 1.0, 0.0"), program(&device, "layers"), program(&device, "mask")];
         // red under green (added), and red through a green mask (bright enough to count)
         let nodes = [
             NodeSpec { program: 0, inputs: vec![] },
@@ -1376,9 +1358,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         stack(&mut runner, &[("mode_2", 1.0)]);
         let frame = |runner: &mut Runner, mask_mode: f32| {
             runner.set_params(&queue, &programs, 3, &[v(mask_mode), v(0.0), v(0.5), v(0.1), v(0.0)]);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
             (read(&device, &queue, runner, 2)[..4].to_vec(), read(&device, &queue, runner, 3)[..4].to_vec())
         };
         let one = 0x3C00; // 1.0 as a half float
@@ -1395,14 +1375,9 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_grid_output_puts_each_input_in_its_cell() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
-        let flat = |rgb: &str| Program::new(&device, ShaderNode::parse(&format!("/*{{ \"name\": \"Flat\" }}*/\nfn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return vec4f({rgb}, 1.0); }}")).unwrap()).unwrap();
-        let programs = [flat("1.0, 0.0, 0.0"), flat("0.0, 1.0, 0.0"), program(&device, "grid")];
-        let mut inputs = vec![None; 8];
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let programs = [flat(&device, "1.0, 0.0, 0.0"), flat(&device, "0.0, 1.0, 0.0"), program(&device, "grid")];
+        let mut inputs = vec![None; 16];
         (inputs[0], inputs[1]) = (Some(0), Some(1));
         let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs: vec![] }, NodeSpec { program: 2, inputs }];
         let mut runner = Runner::new(&device, &programs, &nodes, &[], [64, 32], &wave_texture(&device)).unwrap();
@@ -1417,9 +1392,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             _ => [0.0; 4],
         }));
         runner.set_params(&queue, &programs, 2, &values);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
-        queue.submit([encoder.finish()]);
+        draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
         let texels: Vec<[u16; 4]> = read(&device, &queue, &runner, 2).as_chunks::<4>().0.to_vec();
         let at = |x: usize, y: usize| texels[y * 64 + x][..3].to_vec();
         let one = 0x3C00;
@@ -1430,13 +1403,8 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_switch_shows_the_input_its_value_picks() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
-        let flat = |rgb: &str| Program::new(&device, ShaderNode::parse(&format!("/*{{ \"name\": \"Flat\" }}*/\nfn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return vec4f({rgb}, 1.0); }}")).unwrap()).unwrap();
-        let programs = [flat("1.0, 0.0, 0.0"), flat("0.0, 1.0, 0.0"), flat("0.0, 0.0, 1.0"), program(&device, "switch")];
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let programs = [flat(&device, "1.0, 0.0, 0.0"), flat(&device, "0.0, 1.0, 0.0"), flat(&device, "0.0, 0.0, 1.0"), program(&device, "switch")];
         let mut inputs = vec![None; 8];
         (inputs[0], inputs[1], inputs[2]) = (Some(0), Some(1), Some(2));
         let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs: vec![] }, NodeSpec { program: 2, inputs: vec![] }, NodeSpec { program: 3, inputs }];
@@ -1447,9 +1415,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         // value, count, fade (crossfade style): the first texel's color
         let mut shown = |value: f32, count: f32, fade: f32| {
             runner.set_params(&queue, &programs, 3, &[[value, 0.0, 0.0, 0.0], [count, 0.0, 0.0, 0.0], [fade, 0.0, 0.0, 0.0], [0.0; 4]]);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
             read(&device, &queue, &runner, 3)[..3].to_vec()
         };
         let one = 0x3C00;
@@ -1478,13 +1444,8 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn what_a_switch_doesnt_show_never_renders() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
-        let flat = |rgb: &str| Program::new(&device, ShaderNode::parse(&format!("/*{{ \"name\": \"Flat\" }}*/\nfn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return vec4f({rgb}, 1.0); }}")).unwrap()).unwrap();
-        let programs = [flat("1.0, 0.0, 0.0"), flat("0.0, 1.0, 0.0"), program(&device, "switch")];
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let programs = [flat(&device, "1.0, 0.0, 0.0"), flat(&device, "0.0, 1.0, 0.0"), program(&device, "switch")];
         let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs: vec![] }, NodeSpec { program: 2, inputs: vec![Some(0), Some(1)] }];
         let mut runner = Runner::new(&device, &programs, &nodes, &[], [32, 8], &wave_texture(&device)).unwrap();
         let lazy = Lazy::Switch { value: 0, count: 1, fade: 2 };
@@ -1506,13 +1467,8 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_media_list_shows_its_slots_in_turn() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
-        let flat = |rgb: &str| Program::new(&device, ShaderNode::parse(&format!("/*{{ \"name\": \"Flat\" }}*/\nfn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return vec4f({rgb}, 1.0); }}")).unwrap()).unwrap();
-        let programs = [flat("1.0, 0.0, 0.0"), flat("0.0, 1.0, 0.0"), flat("0.0, 0.0, 1.0"), program(&device, "medialist")];
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let programs = [flat(&device, "1.0, 0.0, 0.0"), flat(&device, "0.0, 1.0, 0.0"), flat(&device, "0.0, 0.0, 1.0"), program(&device, "medialist")];
         let nodes = [0, 1, 2, 3].map(|program| NodeSpec { program, inputs: if program == 3 { vec![Some(0), Some(1), Some(2)] } else { vec![] } });
         let mut runner = Runner::new(&device, &programs, &nodes, &[], [32, 8], &wave_texture(&device)).unwrap();
         for n in 0..3 {
@@ -1531,9 +1487,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
                     _ => None,
                 }),
             );
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
             read(&device, &queue, &runner, 3)[..3].to_vec()
         };
         let (one, half) = (0x3C00, 0x3800);
@@ -1546,11 +1500,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_media_list_streams_its_files_from_disk() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let dir = std::env::temp_dir().join(format!("velo-reel-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // four files, more than the three slots
@@ -1587,9 +1537,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 loop {
                     reel.step(&device, &queue, &mut runner, &programs, |p| values[p][0], 0.0, time, 1.0 / 60.0);
-                    let mut encoder = device.create_command_encoder(&Default::default());
-                    runner.render(&queue, &mut encoder, &programs, &[time, 1.0 / 60.0, 0.0, 2.0]);
-                    queue.submit([encoder.finish()]);
+                    draw(&device, &queue, &mut runner, &programs, &[time, 1.0 / 60.0, 0.0, 2.0]);
                     let rgb: Vec<bool> = read(&device, &queue, &runner, 3)[..3].iter().map(|&c| c >= 0x3800).collect();
                     // in memory: shown once every file's in
                     let settled = load == 0.0 || reel.in_memory() == most;
@@ -1617,9 +1565,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 reel.step(&device, &queue, &mut runner, &programs, |p| if p == hit_at { hit } else { values[p][0] }, beats, beats, 1.0 / 60.0);
-                let mut encoder = device.create_command_encoder(&Default::default());
-                runner.render(&queue, &mut encoder, &programs, &[beats, 1.0 / 60.0, 0.0, 2.0]);
-                queue.submit([encoder.finish()]);
+                draw(&device, &queue, &mut runner, &programs, &[beats, 1.0 / 60.0, 0.0, 2.0]);
                 let rgb: Vec<bool> = read(&device, &queue, &runner, 3)[..3].iter().map(|&c| c >= 0x3800).collect();
                 if rgb.contains(&true) || std::time::Instant::now() > deadline {
                     return rgb;
@@ -1639,11 +1585,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_list_given_another_file_keeps_showing_without_a_black_frame() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let dir = std::env::temp_dir().join(format!("velo-adopt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = |k: usize, rgb: [u8; 3]| {
@@ -1669,9 +1611,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         let hit_at = crate::modulate::slot(&programs[1].node, "hit").unwrap().0;
         let frame = |reel: &mut crate::media::Reel, runner: &mut Runner, hit: f32, beats: f32| {
             reel.step(&device, &queue, runner, &programs, |p| if p == hit_at { hit } else { values[p][0] }, beats, beats, 1.0 / 60.0);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[beats, 1.0 / 60.0, 0.0, 2.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, runner, &programs, &[beats, 1.0 / 60.0, 0.0, 2.0]);
             read(&device, &queue, runner, 3)[..3].iter().map(|&c| c >= 0x3800).collect::<Vec<bool>>()
         };
         let mut old = crate::media::Reel::new(&device, &queue, "list".into(), 3, &programs[1].node, [0, 1, 2], files.clone(), false).unwrap();
@@ -1706,11 +1646,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
     #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn a_media_lists_movie_plays_frame_by_frame() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let movie = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/h264.mp4").to_string_lossy().into_owned();
         let programs = [program(&device, "image"), program(&device, "medialist")];
         let nodes = [0, 1, 2, 3].map(|n| if n == 3 { NodeSpec { program: 1, inputs: vec![Some(0), Some(1), Some(2)] } } else { NodeSpec { program: 0, inputs: vec![] } });
@@ -1742,9 +1678,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
                 break;
             }
             reel.step(&device, &queue, &mut runner, &programs, |p| values[p][0], 0.0, frame as f32 * dt, dt);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[frame as f32 * dt, dt, 0.0, 2.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[frame as f32 * dt, dt, 0.0, 2.0]);
             let pixel = read(&device, &queue, &runner, 3)[(13 * 32 + 16) * 4..][..3].iter().map(|&c| c >= 0x3800).collect::<Vec<_>>();
             if seen.last() != Some(&pixel) {
                 seen.push(pixel);
@@ -1759,11 +1693,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn every_preset_and_effect_builds_on_the_gpu() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, _queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, _queue)) = crate::test_gpu());
         for (slug, code) in crate::PRESETS.iter().chain(&crate::EFFECT_PRESETS) {
             let node = ShaderNode::parse(code).unwrap();
             if let Err(e) = Program::new(&device, node) {
@@ -1774,11 +1704,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn what_wgpu_rejects_is_the_shaders_error_not_a_panic() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, _queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, _queue)) = crate::test_gpu());
         // naga lets it through; the audio texture can't be sampled with a filtering sampler
         let node = ShaderNode::parse("/*{ \"name\": \"Filtered wave\", \"audio\": true }*/\nfn main_image(uv: vec2f, px: vec2f) -> vec4f { return textureSample(wave, smp, uv); }").unwrap();
         assert!(Program::new(&device, node).is_err());
@@ -1788,11 +1714,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn particles_are_born_fly_and_die() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let programs = [program(&device, "particles")];
         let mut runner = Runner::new(&device, &programs, &[NodeSpec { program: 0, inputs: vec![] }], &[], [64, 64], &wave_texture(&device)).unwrap();
         let mut frames = 0.0;
@@ -1800,9 +1722,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         let mut frame = |set: &[(&str, f32)]| {
             let values = programs[0].node.values(|id| set.iter().find(|s| s.0 == id).map(|s| [s.1, 0.0, 0.0, 0.0]));
             runner.set_params(&queue, &programs, 0, &values);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[frames / 60.0, 1.0 / 60.0, frames, 1.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[frames / 60.0, 1.0 / 60.0, frames, 1.0]);
             frames += 1.0;
             read(&device, &queue, &runner, 0).as_chunks::<4>().0.iter().map(|p| p[3] != 0).collect::<Vec<bool>>()
         };
@@ -1832,11 +1752,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
     }
     #[test]
     fn a_particle_can_be_a_picture() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         // a 2×2 picture, all green: the sprites take it, tinted white, instead of soft dots
         let media = std::sync::Arc::new(crate::media::Media { size: [2, 2], frames: vec![[0u8, 255, 0, 255].repeat(4)], ends: vec![1.0], movie: None, video: None, live: None, model: None });
         let programs = [program(&device, "particles")];
@@ -1848,9 +1764,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         let set = [("emission", 3000.0), ("speed", 0.0), ("size", 0.2), ("life", 5.0)];
         runner.set_params(&queue, &programs, 0, &programs[0].node.values(|p| set.iter().find(|s| s.0 == p).map(|s| v(s.1)).or_else(|| (p == "tint").then_some([1.0; 4]))));
         for frame in 0..3 {
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 1.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 1.0]);
         }
         let pixels = read(&device, &queue, &runner, 0);
         let (r, g) = pixels.as_chunks::<4>().0.iter().fold((0u32, 0u32), |(r, g), p| (r.max(u32::from(p[0])), g.max(u32::from(p[1]))));
@@ -1870,11 +1784,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn particles_are_seen_from_a_camera_in_orbit_view() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         // where a burst is lit on a 64 × 64 canvas, the model's points (shape Model) or a sphere
         // (shape Sphere), seen in Orbit view with `set` over the defaults
         let seen = |set: &[(&str, f32)], model: &[[f32; 3]]| -> Vec<(usize, usize)> {
@@ -1884,9 +1794,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             let base = [("emission", 3000.0), ("speed", 0.0), ("size", 0.05), ("life", 5.0), ("view", 1.0), ("turn", 0.0)];
             runner.set_params(&queue, &programs, 0, &programs[0].node.values(|p| set.iter().chain(&base).find(|s| s.0 == p).map(|s| [s.1, 0.0, 0.0, 0.0])));
             for frame in 0..4 {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                runner.render(&queue, &mut encoder, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 1.0]);
-                queue.submit([encoder.finish()]);
+                draw(&device, &queue, &mut runner, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 1.0]);
             }
             read(&device, &queue, &runner, 0).as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[3] != 0).map(|(i, _)| (i % 64, i / 64)).collect()
         };
@@ -1918,9 +1826,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         let v = |x: f32| [x, 0.0, 0.0, 0.0];
         let base = [("size", v(1.0)), ("tilt", v(0.0)), ("turn", v(0.0)), ("ambient", v(0.0)), ("shine", v(0.0)), ("rim", v(0.0)), ("light", v(1.0)), ("tint", [1.0; 4]), ("light_color", [1.0; 4]), ("light_at", v(0.0))];
         runner.set_params(queue, &programs, 0, &programs[0].node.values(|p| set.iter().chain(&base).find(|s| s.0 == p).map(|s| s.1)));
-        let mut encoder = device.create_command_encoder(&Default::default());
-        runner.render(queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 1.0]);
-        queue.submit([encoder.finish()]);
+        draw(device, queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 1.0]);
         read(device, queue, &runner, 0).as_chunks::<4>().0.iter().map(|p| p.map(half)).collect()
     }
 
@@ -1932,11 +1838,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_mesh_is_solid_the_nearer_triangle_wins_whatever_the_order() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         // a big quad facing us (lit 1) and a small one nearer, tilted from the light (lit 0.6)
         let (far, near) = (quad(0.0, 0.5, [0.0, 0.0, 1.0]), quad(0.4, 0.15, [0.8, 0.0, 0.6]));
         for order in [[far.clone(), near.clone()].concat(), [near, far].concat()] {
@@ -1950,11 +1852,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_mesh_is_lit_from_where_the_light_is_and_edges_are_smoothed() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let wall = quad(0.0, 0.5, [0.0, 0.0, 1.0]);
         let at = |set: &[(&str, [f32; 4])]| mesh_picture(&device, &queue, set, &wall)[32 * 64 + 32][0];
         let v = |x: f32| [x, 0.0, 0.0, 0.0];
@@ -1971,11 +1869,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_mesh_without_triangles_or_with_bad_ones_draws_numbers() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         assert!(mesh_picture(&device, &queue, &[], &[]).iter().all(|p| *p == [0.0; 4]), "no mesh, nothing");
         // a triangle with no area, one with no normals, a stray pair of corners (no triangle), and a huge one
         let bad = [
@@ -2002,11 +1896,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_mesh_wears_the_picture_wired_into_its_skin() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         // a picture red on its right half, see-through on its bottom third
         const HALVES: &str = r#"/*{ "name": "Halves" }*/
 fn main_image(uv: vec2f, px: vec2f) -> vec4f {
@@ -2024,9 +1914,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             let base = [("size", v(1.0)), ("tilt", v(0.0)), ("turn", v(0.0)), ("ambient", v(0.0)), ("shine", v(0.0)), ("rim", v(0.0)), ("light", v(1.0)), ("tint", [1.0; 4]), ("light_color", [1.0; 4]), ("light_at", v(0.0))];
             runner.set_params(&queue, &programs, 0, &programs[0].node.values(|_| None));
             runner.set_params(&queue, &programs, 1, &programs[1].node.values(|p| set.iter().chain(&base).find(|s| s.0 == p).map(|s| s.1)));
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 1.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 1.0]);
             read(&device, &queue, &runner, 1).as_chunks::<4>().0.iter().map(|p| p.map(half)).collect()
         };
         let v = |x: f32| [x, 0.0, 0.0, 0.0];
@@ -2056,35 +1944,21 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
     }
 
     /// Not a check: `VELO_MESH_SHOT=<file.png> cargo test -p velo-engine mesh_shot -- --ignored`
-    /// draws a Mesh node on a torus (a mesh of 9,000 triangles), chrome and rim light, 640 × 360.
+    /// draws a Mesh node on its built-in torus (4,096 triangles), chrome and rim light, 640 × 360.
     #[test]
     #[ignore]
     fn mesh_shot() {
         let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else { return };
+        let Some((device, queue)) = crate::test_gpu() else { return };
         let programs = [program(&device, "mesh")];
         let (w, h) = (640u32, 360u32);
         let mut runner = Runner::new(&device, &programs, &[NodeSpec { program: 0, inputs: vec![] }], &[], [w, h], &wave_texture(&device)).unwrap();
-        let (nu, nv) = (96, 48);
-        let at = |i: usize, j: usize| {
-            let (u, v) = (i as f32 / nu as f32 * std::f32::consts::TAU, j as f32 / nv as f32 * std::f32::consts::TAU);
-            let ring = 0.7 + 0.3 * v.cos();
-            [ring * u.cos(), ring * u.sin(), 0.3 * v.sin(), v.cos() * u.cos(), v.cos() * u.sin(), v.sin()]
-        };
-        let mut corners = Vec::new();
-        for i in 0..nu {
-            for j in 0..nv {
-                let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
-                corners.extend([a, b, c, a, c, d]);
-            }
-        }
-        runner.set_mesh(&device, 0, &corners, &[]);
+        let torus = crate::model::load(std::path::Path::new("shape:torus")).unwrap();
+        runner.set_mesh(&device, 0, &torus.mesh, &torus.uv);
         let v = |x: f32| [x, 0.0, 0.0, 0.0];
         let set = [("mirror", v(0.55)), ("shine", v(1.0)), ("rim", v(0.8)), ("orbit", v(0.08)), ("tilt", v(0.1)), ("turn", v(0.0)), ("tint", [0.55, 0.7, 1.0, 1.0]), ("distance", v(1.9)), ("size", v(0.9))];
         runner.set_params(&queue, &programs, 0, &programs[0].node.values(|p| set.iter().find(|s| s.0 == p).map(|s| s.1)));
-        let mut encoder = device.create_command_encoder(&Default::default());
-        runner.render(&queue, &mut encoder, &programs, &[1.0, 1.0 / 60.0, 60.0, 16.0 / 9.0]);
-        queue.submit([encoder.finish()]);
+        draw(&device, &queue, &mut runner, &programs, &[1.0, 1.0 / 60.0, 60.0, 16.0 / 9.0]);
         let texels = read(&device, &queue, &runner, 0);
         let mut img = image::RgbaImage::new(w, h);
         for (i, p) in texels.as_chunks::<4>().0.iter().enumerate() {
@@ -2103,7 +1977,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
     #[ignore]
     fn orbit_shot() {
         let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else { return };
+        let Some((device, queue)) = crate::test_gpu() else { return };
         let programs = [program(&device, "particles")];
         let (w, h) = (640u32, 360u32);
         let mut runner = Runner::new(&device, &programs, &[NodeSpec { program: 0, inputs: vec![] }], &[], [w, h], &wave_texture(&device)).unwrap();
@@ -2128,9 +2002,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         let set = [("emission", 5000.0), ("speed", 0.0), ("size", 0.004), ("life", 10.0), ("shape", 5.0), ("view", 1.0), ("width", 0.5), ("distance", 1.9), ("orbit", 0.1), ("tilt", 0.08), ("turn", 0.0), ("count", 65536.0)];
         runner.set_params(&queue, &programs, 0, &programs[0].node.values(|p| set.iter().find(|s| s.0 == p).map(|s| [s.1, 0.0, 0.0, 0.0]).or_else(|| (p == "tint").then_some([0.6, 0.8, 1.0, 1.0]))));
         for frame in 0..700 {
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 16.0 / 9.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 16.0 / 9.0]);
         }
         let texels = read(&device, &queue, &runner, 0);
         let mut img = image::RgbaImage::new(w, h);
@@ -2143,11 +2015,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn particles_are_born_where_the_emit_picture_is_lit() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         // a burst on shape Picture over a 64 × 64 canvas: where each lit pixel is, with the
         // square `lit` (x0, x1, y0, y1, in 0..1) wired into emit, or nothing wired
         let burst = |lit: Option<[f32; 4]>| -> Vec<(usize, usize)> {
@@ -2161,9 +2029,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             let set = [("emission", 3000.0), ("speed", 0.0), ("size", 0.03), ("life", 5.0), ("shape", 3.0)];
             runner.set_params(&queue, &programs, 1, &programs[1].node.values(|p| set.iter().find(|s| s.0 == p).map(|s| [s.1, 0.0, 0.0, 0.0])));
             for frame in 0..4 {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                runner.render(&queue, &mut encoder, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 1.0]);
-                queue.submit([encoder.finish()]);
+                draw(&device, &queue, &mut runner, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 1.0]);
             }
             read(&device, &queue, &runner, 1).as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[3] != 0).map(|(i, _)| (i % 64, i / 64)).collect()
         };
@@ -2179,11 +2045,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn buffers_keep_their_pictures_and_read_each_other_in_order() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         // a counts up from its own last frame and shows what b held the frame before; b (half
         // size) copies what a drew this frame; the picture shows a's, a's second and b's
         let source = r#"/*{ "name": "Buffers", "buffers": [{ "id": "a" }, { "id": "b", "scale": 0.5 }] }*/
@@ -2201,9 +2063,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         let mut runner = Runner::new(&device, &programs, &[NodeSpec { program: 0, inputs: vec![] }], &[], [32, 8], &wave_texture(&device)).unwrap();
         runner.set_params(&queue, &programs, 0, &[]);
         for (frame, want) in [[0.25, 0.0, 0.25], [0.5, 0.25, 0.5], [0.75, 0.5, 0.75]].into_iter().enumerate() {
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 1.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 1.0]);
             let texels = read(&device, &queue, &runner, 0);
             let got = [half(texels[0]), half(texels[1]), half(texels[2])];
             assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3), "frame {frame}: {got:?}, wanted {want:?}");
@@ -2212,18 +2072,12 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn every_preset_draws_a_picture() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         for (slug, source) in crate::PRESETS {
             let programs = [Program::new(&device, ShaderNode::parse(source).unwrap()).unwrap()];
             let mut runner = Runner::new(&device, &programs, &[NodeSpec { program: 0, inputs: vec![] }], &[], [32, 32], &wave_texture(&device)).unwrap();
             runner.set_params(&queue, &programs, 0, &programs[0].node.values(|_| None));
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
             let texels = read(&device, &queue, &runner, 0);
             let shades = texels.chunks(4).map(|t| t[..3].to_vec()).collect::<std::collections::HashSet<_>>().len();
             assert!(shades > 8, "{slug} draws {shades} colors");
@@ -2232,11 +2086,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn motion_shows_only_what_moves() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let motion = crate::EFFECT_PRESETS.iter().find(|p| p.0 == "motion").unwrap().1;
         let programs = [Program::new(&device, ShaderNode::parse(PATTERN).unwrap()).unwrap(), Program::new(&device, ShaderNode::parse(motion).unwrap()).unwrap()];
         let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs: vec![Some(0)] }];
@@ -2245,9 +2095,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         runner.set_params(&queue, &programs, 1, &programs[1].node.values(|_| None));
         // the brightest channel anywhere in the picture after a frame at time t
         let mut brightest = |t: f32| {
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[t, 1.0 / 60.0, 0.0, 16.0 / 9.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[t, 1.0 / 60.0, 0.0, 16.0 / 9.0]);
             read(&device, &queue, &runner, 1).as_chunks::<4>().0.iter().map(|p| p[..3].iter().map(|&c| half(c)).fold(0.0, f32::max)).fold(0.0, f32::max)
         };
         // the pattern held at one moment for two seconds: all gone
@@ -2260,34 +2108,38 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
     }
 
     #[test]
-    fn the_crystal_ball_draws_its_glass_over_its_background() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
+    fn erode_grows_a_dot_into_a_round_brush_or_rubs_it_out() {
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        // one white pixel in the middle of a black 256 x 256: a brush of 6.4 pixels at full grow
+        let dot = ShaderNode::parse(
+            r#"/*{ "name": "Dot" }*/
+fn main_image(uv: vec2f, px: vec2f) -> vec4f { return vec4f(vec3f(select(0.0, 1.0, all(floor(px) == vec2f(128.0)))), 1.0); }"#,
+        )
+        .unwrap();
+        let erode = crate::EFFECT_PRESETS.iter().find(|p| p.0 == "erode").unwrap().1;
+        let programs = [Program::new(&device, dot).unwrap(), Program::new(&device, ShaderNode::parse(erode).unwrap()).unwrap()];
+        let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs: vec![Some(0)] }];
+        let mut runner = Runner::new(&device, &programs, &nodes, &[], [256, 256], &wave_texture(&device)).unwrap();
+        runner.set_params(&queue, &programs, 0, &[]);
+        let mut lit = |grow: f32| {
+            runner.set_params(&queue, &programs, 1, &programs[1].node.values(|id| (id == "grow").then_some([grow, 0.0, 0.0, 0.0])));
+            draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 1.0]);
+            read(&device, &queue, &runner, 1).as_chunks::<4>().0.iter().map(|p| half(p[0]) > 0.5).collect::<Vec<bool>>()
         };
-        let source = crate::PRESETS.iter().find(|p| p.0 == "crystal_ball").unwrap().1;
-        let programs = [Program::new(&device, ShaderNode::parse(source).unwrap()).unwrap()];
-        let mut runner = Runner::new(&device, &programs, &[NodeSpec { program: 0, inputs: vec![] }], &[], [64, 32], &wave_texture(&device)).unwrap();
-        runner.set_params(&queue, &programs, 0, &programs[0].node.values(|_| None));
-        let mut encoder = device.create_command_encoder(&Default::default());
-        runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
-        queue.submit([encoder.finish()]);
-        let texels: Vec<[u16; 4]> = read(&device, &queue, &runner, 0).as_chunks::<4>().0.to_vec();
-        // half floats: positive ones order as their bits do
-        let (middle, corner) = (texels[16 * 64 + 32], texels[0]);
-        assert!(middle[0] > corner[0] && middle[2] > corner[2], "the glass {middle:?} over the background {corner:?}");
+        let grown = lit(1.0);
+        let at = |x: usize, y: usize| grown[y * 256 + x];
+        assert!(at(134, 128) && at(122, 128) && at(128, 122), "as far as the radius");
+        assert!(!at(135, 128) && !at(121, 128) && !at(128, 121), "and no further");
+        // round, not square: a diagonal 5.7 away is in, one 7.1 away is out
+        assert!(at(132, 132) && at(124, 124));
+        assert!(!at(133, 133) && !at(123, 123));
+        assert!(lit(-1.0).iter().all(|l| !l), "the dark grows over it");
     }
 
     #[test]
     fn a_blend_lays_each_input_over_the_ones_before() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
-        let flat = |rgb: &str| Program::new(&device, ShaderNode::parse(&format!("/*{{ \"name\": \"Flat\" }}*/\nfn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return vec4f({rgb}, 1.0); }}")).unwrap()).unwrap();
-        let programs = [flat("1.0, 0.0, 0.0"), flat("0.0, 1.0, 0.0"), flat("0.0, 0.0, 1.0"), program(&device, "blend")];
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let programs = [flat(&device, "1.0, 0.0, 0.0"), flat(&device, "0.0, 1.0, 0.0"), flat(&device, "0.0, 0.0, 1.0"), program(&device, "blend")];
         let mut inputs = vec![None; 16];
         (inputs[0], inputs[1], inputs[2]) = (Some(0), Some(1), Some(2));
         let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs: vec![] }, NodeSpec { program: 2, inputs: vec![] }, NodeSpec { program: 3, inputs }];
@@ -2299,9 +2151,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             // inputs, mode, opacity, intensity, key, softness
             let values = [3.0, mode, 1.0, 1.0, key, 0.1].map(|v| [v, 0.0, 0.0, 0.0]);
             runner.set_params(&queue, &programs, 3, &values);
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
             read(&device, &queue, &runner, 3)[..3].to_vec()
         };
         let one = 0x3C00;
@@ -2315,15 +2165,11 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_mapping_lays_each_wired_input_on_its_surface() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let flat = |body: &str| Program::new(&device, ShaderNode::parse(&format!("/*{{ \"name\": \"Flat\" }}*/\nfn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return {body}; }}")).unwrap()).unwrap();
         // red; blue on its left half, green on its right
         let programs = [flat("vec4f(1.0, 0.0, 0.0, 1.0)"), flat("select(vec4f(0.0, 1.0, 0.0, 1.0), vec4f(0.0, 0.0, 1.0, 1.0), uv.x < 0.5)"), program(&device, "mapping")];
-        let mut inputs = vec![None; 8];
+        let mut inputs = vec![None; 16];
         (inputs[0], inputs[1]) = (Some(0), Some(1));
         let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs: vec![] }, NodeSpec { program: 2, inputs }];
         let mut runner = Runner::new(&device, &programs, &nodes, &[], [32, 32], &wave_texture(&device)).unwrap();
@@ -2331,8 +2177,10 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             runner.set_params(&queue, &programs, n, &[]);
         }
         // surface 1 the left half; surface 2 the right half narrowing to the right, as a box's
-        // side going away; 3 to 8 where they start, with nothing wired
+        // side going away, each a quad with its input wired, as the engine says of them
+        // (velo-core's engine_param); 3 to 16 where they start, not there
         let values = programs[2].node.values(|p| match p {
+            "shape_1" | "shape_2" => Some([1.0, 1.0, 0.0, 0.0]),
             "top_1" => Some([0.0, 0.0, 0.5, 0.0]),
             "bottom_1" => Some([0.0, 1.0, 0.5, 1.0]),
             "top_2" => Some([0.5, 0.0, 1.0, 0.25]),
@@ -2340,9 +2188,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
             _ => None,
         });
         runner.set_params(&queue, &programs, 2, &values);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
-        queue.submit([encoder.finish()]);
+        draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
         let texels: Vec<[u16; 4]> = read(&device, &queue, &runner, 2).as_chunks::<4>().0.to_vec();
         let at = |x: usize, y: usize| texels[y * 32 + x][..3].to_vec();
         let one = 0x3C00;
@@ -2350,24 +2196,75 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         assert_eq!(at(18, 16), [0, 0, one], "surface 2's near side: the picture's left, not flipped");
         assert_eq!(at(30, 16), [0, one, 0], "surface 2's far side: the picture's right");
         // above surface 2's slanted top, where surface 4 would be if something fed it
-        assert_eq!(at(28, 2), [0, 0, 0], "the background, and nothing from an unwired surface");
+        assert_eq!(at(28, 2), [0, 0, 0], "the background, and nothing from a surface that isn't there");
+    }
+
+    #[test]
+    fn a_mapping_lays_a_triangle_and_chases_its_surfaces_on_the_beat() {
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        // blue on its left half, green on its right
+        let halves =
+            Program::new(&device, ShaderNode::parse("/*{ \"name\": \"Halves\" }*/\nfn main_image(uv: vec2f, px: vec2f) -> vec4f { return select(vec4f(0.0, 1.0, 0.0, 1.0), vec4f(0.0, 0.0, 1.0, 1.0), uv.x < 0.5); }").unwrap()).unwrap();
+        let programs = [halves, program(&device, "mapping")];
+        let mut inputs = vec![None; 16];
+        inputs[0] = Some(0);
+        let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs }];
+        let mut runner = Runner::new(&device, &programs, &nodes, &[], [32, 32], &wave_texture(&device)).unwrap();
+        runner.set_params(&queue, &programs, 0, &[]);
+        let one = 0x3C00;
+        // surface 1 a triangle on the left half, its top in the middle of that half's top, the
+        // picture wired in; surface 3 a quad on the right half, added by hand with nothing wired
+        // (its top and left edges through the middle of a row and a column of pixels)
+        let mut shown = |set: &[(&str, f32)], beats: f32, kick: f32| {
+            let values = programs[1].node.values(|p| match p {
+                "shape_1" => Some([2.0, 1.0, 0.0, 0.0]),
+                "top_1" => Some([0.25, 0.0, 0.9, 0.9]),
+                "bottom_1" => Some([0.0, 1.0, 0.5, 1.0]),
+                "shape_3" => Some([1.0, 0.0, 0.0, 0.0]),
+                "top_3" => Some([16.5 / 32.0, 0.5 / 32.0, 1.0, 0.5 / 32.0]),
+                "bottom_3" => Some([16.5 / 32.0, 1.0, 1.0, 1.0]),
+                _ => set.iter().find(|s| s.0 == p).map(|s| [s.1, 0.0, 0.0, 0.0]),
+            });
+            runner.set_params(&queue, &programs, 1, &values);
+            // time, delta, frame, aspect, bpm, the phases, the bands, kick (the twelfth), then on to beats (the twentieth)
+            let mut globals = [0.0; 20];
+            (globals[1], globals[3], globals[11], globals[19]) = (1.0 / 60.0, 1.0, kick, beats);
+            draw(&device, &queue, &mut runner, &programs, &globals);
+            let texels: Vec<[u16; 4]> = read(&device, &queue, &runner, 1).as_chunks::<4>().0.to_vec();
+            move |x: usize, y: usize| texels[y * 32 + x][..3].to_vec()
+        };
+        let at = shown(&[], 0.0, 0.0);
+        assert_eq!(at(5, 28), [0, 0, one], "the triangle's bottom left: the picture's left");
+        assert_eq!(at(12, 28), [0, one, 0], "its bottom right: the picture's right");
+        assert_eq!(at(1, 4), [0, 0, 0], "beside its top: outside it, and top_1's second corner isn't one of its three");
+        assert_eq!(at(24, 16), [one, one, one], "a surface added with nothing wired: white");
+        // the chase at full: on beat 0 the first of the two is lit and the other dark, on beat 1
+        // the second; going back, the other way round
+        let at = shown(&[("chase", 1.0)], 0.5, 0.0);
+        assert_eq!((at(5, 28), at(24, 16)), (vec![0, 0, one], vec![0, 0, 0]));
+        let at = shown(&[("chase", 1.0)], 1.5, 0.0);
+        assert_eq!((at(5, 28), at(24, 16)), (vec![0, 0, 0], vec![one, one, one]));
+        let at = shown(&[("chase", 1.0), ("chase_order", 1.0)], 0.5, 0.0);
+        assert_eq!((at(5, 28), at(24, 16)), (vec![0, 0, 0], vec![one, one, one]), "back: the last first");
+        // the flash: every surface white on the kick, the background as it was
+        let at = shown(&[("flash", 1.0)], 0.0, 1.0);
+        assert_eq!((at(5, 28), at(1, 4)), (vec![one, one, one], vec![0, 0, 0]));
+        // the trace, the quad dark under the chase: half a beat into its four, the light is an
+        // eighth of the way round, along the top edge from its left, bright just behind it and
+        // dark ahead (half floats: 0x3400 is a quarter, 0x2C00 a sixteenth)
+        let at = shown(&[("chase", 1.0), ("trace", 1.0)], 0.5, 0.0);
+        assert!(at(26, 0)[0] > 0x3400 && at(30, 0)[0] < 0x2C00, "{:x} behind the light, {:x} ahead of it", at(26, 0)[0], at(30, 0)[0]);
     }
 
     #[test]
     fn every_kind_of_noise_draws_its_own_picture() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let programs = [program(&device, "noise")];
         let mut runner = Runner::new(&device, &programs, &[NodeSpec { program: 0, inputs: vec![] }], &[], [32, 32], &wave_texture(&device)).unwrap();
         let pictures: Vec<Vec<u16>> = (0..6)
             .map(|kind| {
                 runner.set_params(&queue, &programs, 0, &programs[0].node.values(|p| (p == "noise").then_some([kind as f32, 0.0, 0.0, 0.0])));
-                let mut encoder = device.create_command_encoder(&Default::default());
-                runner.render(&queue, &mut encoder, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
-                queue.submit([encoder.finish()]);
+                draw(&device, &queue, &mut runner, &programs, &[0.0, 1.0 / 60.0, 0.0, 2.0]);
                 read(&device, &queue, &runner, 0)
             })
             .collect();
@@ -2396,11 +2293,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn the_picture_math_and_layout_nodes_do_what_they_say() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let wave = wave_texture(&device);
         let shader = |body: &str| {
             Program::new(
@@ -2427,9 +2320,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return {body}; }}"
             }
             runner.set_params(&queue, &programs, n, &programs[n].node.values(|id| set.iter().find(|s| s.0 == id).map(|s| s.1)));
             for &t in times {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                runner.render(&queue, &mut encoder, &programs, &[t, 1.0 / 60.0, 0.0, 1.0, 120.0]);
-                queue.submit([encoder.finish()]);
+                draw(&device, &queue, &mut runner, &programs, &[t, 1.0 / 60.0, 0.0, 1.0, 120.0]);
             }
             let texels = read(&device, &queue, &runner, n);
             let i = (at.1 * 32 + at.0) as usize * 4;
@@ -2478,11 +2369,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return {body}; }}"
 
     #[test]
     fn the_outputs_grade_changes_nothing_until_it_is_set() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let wave = wave_texture(&device);
         let programs = [Program::new(&device, ShaderNode::parse(PATTERN).unwrap()).unwrap(), program(&device, "output")];
         let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs: vec![Some(0)] }];
@@ -2491,9 +2378,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return {body}; }}"
         // the picture and the Output's, its parameters `set` by id
         let mut graded = |set: &[(&str, f32)]| {
             runner.set_params(&queue, &programs, 1, &programs[1].node.values(|id| set.iter().find(|s| s.0 == id).map(|s| [s.1, 0.0, 0.0, 0.0])));
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[1.0, 1.0 / 60.0, 0.0, 16.0 / 9.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[1.0, 1.0 / 60.0, 0.0, 16.0 / 9.0]);
             (read(&device, &queue, &runner, 0), read(&device, &queue, &runner, 1))
         };
         let (picture, out) = graded(&[]);
@@ -2507,11 +2392,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return {body}; }}"
 
     #[test]
     fn warp_and_map_knobs_change_nothing_at_their_defaults() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let wave = wave_texture(&device);
         // Feedback, Transform and Kaleido against themselves before the warp, the centre and the
         // map came, set alike and nothing wired into a map: the same pictures to the bit
@@ -2529,9 +2410,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {{ return {body}; }}"
                 runner.set_params(&queue, &programs, 0, &[]);
                 runner.set_params(&queue, &programs, 1, &programs[1].node.values(|p| set.iter().find(|s| s.0 == p).map(|s| [s.1, 0.0, 0.0, 0.0])));
                 for frame in 0..4 {
-                    let mut encoder = device.create_command_encoder(&Default::default());
-                    runner.render(&queue, &mut encoder, &programs, &[1.0 + frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 16.0 / 9.0]);
-                    queue.submit([encoder.finish()]);
+                    draw(&device, &queue, &mut runner, &programs, &[1.0 + frame as f32 / 60.0, 1.0 / 60.0, frame as f32, 16.0 / 9.0]);
                 }
                 read(&device, &queue, &runner, 1)
             });
@@ -2690,9 +2569,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
                 // a second of frames before (`VELO_SHOTS_WARM` of them), for what feeds back or
                 // grows; the music only on the last
                 for f in 0..warm {
-                    let mut encoder = device.create_command_encoder(&Default::default());
-                    runner.render(&queue, &mut encoder, &programs, &globals(t + (f as f32 - warm as f32) / 30.0, loud && f == warm - 1));
-                    queue.submit([encoder.finish()]);
+                    draw(&device, &queue, &mut runner, &programs, &globals(t + (f as f32 - warm as f32) / 30.0, loud && f == warm - 1));
                 }
                 let texels = read(&device, &queue, &runner, 2);
                 for (i, p) in texels.as_chunks::<4>().0.iter().enumerate() {
@@ -2743,11 +2620,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn a_time_machine_shows_its_input_as_it_was_frames_ago() {
-        let _gpu = crate::gpu_lock();
-        let Some((device, queue)) = gpu() else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         // a picture whose red is the time, into a Time Machine
         let clock = ShaderNode::parse(
             r#"/*{ "name": "Clock" }*/
@@ -2761,9 +2634,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f { return vec4f(g.time, 0.0, 0.0, 1.
             let values = programs[1].node.values(|p| (p == "frames").then_some([back, 0.0, 0.0, 0.0]));
             runner.set_params(&queue, &programs, 1, &values);
             for frame in from..to {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                runner.render(&queue, &mut encoder, &programs, &[frame as f32 / 10.0, 1.0 / 60.0, frame as f32, 16.0 / 9.0]);
-                queue.submit([encoder.finish()]);
+                draw(&device, &queue, runner, &programs, &[frame as f32 / 10.0, 1.0 / 60.0, frame as f32, 16.0 / 9.0]);
             }
             half(read(&device, &queue, runner, 1)[0])
         };
@@ -2787,9 +2658,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv.x, uv.x, uv.x, 1.
         let mut runner = Runner::new(&device, &programs, &nodes, &[], [64, 36], &wave_texture(&device)).unwrap();
         runner.set_params(&queue, &programs, 2, &programs[1].node.values(|p| (p == "frames").then_some([10.0, 0.0, 0.0, 0.0])));
         for frame in 0..20 {
-            let mut encoder = device.create_command_encoder(&Default::default());
-            runner.render(&queue, &mut encoder, &programs, &[frame as f32 / 10.0, 1.0 / 60.0, frame as f32, 16.0 / 9.0]);
-            queue.submit([encoder.finish()]);
+            draw(&device, &queue, &mut runner, &programs, &[frame as f32 / 10.0, 1.0 / 60.0, frame as f32, 16.0 / 9.0]);
         }
         let row = read(&device, &queue, &runner, 2);
         let at = |x: usize| half(row[(18 * 64 + x) * 4]);

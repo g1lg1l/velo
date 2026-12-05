@@ -163,7 +163,7 @@ impl DrumNet {
             self.re[self.rev[i]] = self.ring[(self.at + i) % WIN] * self.window[i];
             self.im[self.rev[i]] = 0.0;
         }
-        self.fft();
+        crate::spectrum::fft(&mut self.re, &mut self.im, &self.cos, &self.sin);
         for (k, power) in self.power.iter_mut().enumerate() {
             *power = (self.re[k] * self.re[k] + self.im[k] * self.im[k]) / WIN as f32;
         }
@@ -183,25 +183,6 @@ impl DrumNet {
             self.previous[b] = db;
         }
         self.first = false;
-    }
-
-    /// In place, with the input in bit-reversed order (radix 2).
-    fn fft(&mut self) {
-        let mut len = 2;
-        while len <= WIN {
-            let step = WIN / len;
-            for start in (0..WIN).step_by(len) {
-                for k in 0..len / 2 {
-                    let (c, s) = (self.cos[k * step], -self.sin[k * step]);
-                    let (a, b) = (start + k, start + k + len / 2);
-                    let (tr, ti) = (self.re[b] * c - self.im[b] * s, self.re[b] * s + self.im[b] * c);
-                    (self.re[b], self.im[b]) = (self.re[a] - tr, self.im[a] - ti);
-                    self.re[a] += tr;
-                    self.im[a] += ti;
-                }
-            }
-            len <<= 1;
-        }
     }
 }
 

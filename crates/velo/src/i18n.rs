@@ -150,7 +150,9 @@ mod tests {
         let params = velo_core::CANVAS.iter().map(|p| p.name).chain([velo_core::LAUNCH_BEATS.name, "On", "Off"]);
         let nodes = velo_core::NODE_KINDS.iter().flat_map(|k| [k.label, k.group()]).chain(velo_core::Category::ALL.map(velo_core::Category::label));
         let nodes = nodes.chain(velo_core::NODE_KINDS.iter().filter_map(|k| crate::canvas::node_about(k.id)));
-        let tables = ops.chain(commands).chain(fixed).chain(params).chain(nodes);
+        // the preset menus' groups
+        let groups = || velo_engine::presets::GROUPS.iter().chain(&velo_engine::effects::EFFECT_GROUPS).map(|g| g.0);
+        let tables = ops.chain(commands).chain(fixed).chain(params).chain(nodes).chain(groups());
         missing.extend(tables.filter(|s| !seen.contains_key(s)).map(|s| format!("table: {s:?}")));
         assert!(missing.is_empty(), "missing Italian for:\n{}", missing.join("\n"));
         // no line is left over from text that's gone
@@ -168,6 +170,7 @@ mod tests {
                 all.extend(infos.iter().map(|i| format!("{:?}", i.name)).chain(param.names.iter().map(|n| format!("{n:?}"))));
             }
         }
+        all.extend(groups().map(|g| format!("{g:?}")));
         let stale: Vec<&&str> = seen.keys().filter(|en| !all.contains(&format!("{en:?}"))).collect();
         assert!(stale.is_empty(), "Italian lines for text the app no longer has: {stale:?}");
     }

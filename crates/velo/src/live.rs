@@ -222,6 +222,11 @@ pub struct Live {
     /// The output held on one frame (Freeze), and the test pattern on it instead.
     pub frozen: bool,
     pub pattern: bool,
+    /// A Mapping node whose corners are placed on the outputs, and the one picked (the shader's
+    /// `_picked`): its outlines show there whatever the project says ([`Self::show_corners`]).
+    corners: Option<(String, f32)>,
+    /// The master speed: how fast the looks' time runs (1 as made).
+    pub speed: f32,
     pub audio: Audio,
     /// Engine frames per second, measured over half a second; frames at the last measurement.
     pub fps: f32,
@@ -241,6 +246,9 @@ pub struct Live {
     pub keep_frame: bool,
     /// The macros looping their recorded moves, by scene and index (memory only, see looper.rs).
     pub loops: HashMap<(String, usize), crate::looper::Loop>,
+    /// The clock the Texts' live words ([`velo_core::live_text`]) were last set by: the local
+    /// second of the day, the tempo shown.
+    now: (u32, f32),
     /// Ableton Link, in builds with it.
     #[cfg(feature = "link")]
     link: crate::link::Link,
@@ -278,6 +286,8 @@ impl Live {
             blackout: false,
             frozen: false,
             pattern: false,
+            corners: None,
+            speed: 1.0,
             audio,
             fps: 0.0,
             counted,
@@ -288,6 +298,7 @@ impl Live {
             frame: Vec::new(),
             keep_frame: false,
             loops: HashMap::new(),
+            now: (0, 0.0),
             #[cfg(feature = "link")]
             link: crate::link::Link::new(),
         }
@@ -367,12 +378,18 @@ impl Live {
                 (slot.asked, slot.seen) = (None, None);
             }
         }
-        for slot in self.slots.iter_mut().filter(|s| s.seen != Some(revision) || s.asked.is_none()) {
+        // a Text's {time}, {bpm} and {to 23:00}: each second, and when the tempo leaves the whole
+        // BPM shown by over a half (a heard tempo wavers), the scenes are looked at again, rebuilt
+        // where their words read different
+        let bpm = self.clock()[0];
+        let now = (crate::local_now().rem_euclid(86_400) as u32, if (bpm - self.now.1).abs() > 0.6 { bpm.round() } else { self.now.1 });
+        let ticked = std::mem::replace(&mut self.now, now) != now;
+        for slot in self.slots.iter_mut().filter(|s| ticked || s.seen != Some(revision) || s.asked.is_none()) {
             let Some(scene) = project.scene(&slot.scene) else { continue };
-            let shape = structure(Some(scene), size);
+            let shape = structure(Some(scene), size, now);
             if slot.asked != Some(shape) {
                 slot.asked = Some(shape);
-                self.compiler.build(slot.key, scene.clone(), size);
+                self.compiler.build(slot.key, live_words(scene, now), size);
             }
         }
         let mut error = None;
@@ -488,7 +505,13 @@ impl Live {
             }
             for (n, (id, shader)) in slot.installed.iter().enumerate() {
                 let Some(node) = scene.node(id) else { continue };
-                let values = shader.values(|p| velo_core::engine_param(scene, node, p));
+                // its corners placed on the outputs: outlined there, the picked one larger
+                let shown = self.corners.as_ref().filter(|c| c.0 == *id);
+                let values = shader.values(|p| match (shown, p) {
+                    (Some(_), "outlines") => Some([1.0, 0.0, 0.0, 0.0]),
+                    (Some(c), "_picked") => Some([c.1, 0.0, 0.0, 0.0]),
+                    _ => velo_core::engine_param(scene, node, p),
+                });
                 if slot.sent[n] != values {
                     self.engine.send(Command::Params { key: slot.key, node: n, values: values.clone() });
                     slot.sent[n] = values;
@@ -616,12 +639,15 @@ impl Live {
         self.engine.send(Command::Share(kind));
     }
 
-    /// The program recorded to `path` at `size` and `fps`, with what's heard (`sound`), by
-    /// `ffmpeg`, or the recording stopped (`None`); the engine says how it went in its status's
-    /// `recorded`.
-    pub fn record(&mut self, to: Option<(std::path::PathBuf, [u32; 2], u32, bool, std::path::PathBuf)>) {
-        let spec = to.map(|(path, size, fps, sound, ffmpeg)| velo_engine::record::Spec { path, size, fps, audio: sound.then(|| self.audio.links.tap.clone()), ffmpeg });
+    /// The program recorded as `spec` says, or the recording stopped (`None`); the engine says
+    /// how it went in its status's `recorded`.
+    pub fn record(&mut self, spec: Option<velo_engine::record::Spec>) {
         self.engine.send(Command::Record(spec));
+    }
+
+    /// What's heard, for a recording or a replay to take.
+    pub fn heard(&self) -> Arc<velo_engine::record::Tap> {
+        self.audio.links.tap.clone()
     }
 
     /// The engine can't go on: its GPU was lost, or its render thread hasn't finished a frame
@@ -698,6 +724,16 @@ impl Live {
         self.shots.get(scene).map(egui::TextureHandle::id)
     }
 
+    /// A Mapping node's corners shown on the outputs while they are placed there (None: as the
+    /// project has its outlines), the picked one as the shader's `_picked` counts it. Nothing
+    /// of the project changes: the engine alone is told, at the next sync.
+    pub fn show_corners(&mut self, corners: Option<(String, f32)>) {
+        if self.corners != corners {
+            self.corners = corners;
+            self.slots.iter_mut().for_each(|s| s.seen = None);
+        }
+    }
+
     /// A node of the edited scene as the engine drew it lately: the grid's texture and the
     /// node's cell in it (none for a node that isn't a program: an Output, an LFO).
     pub fn thumb(&self, node: &str) -> Option<(egui::TextureId, egui::Rect)> {
@@ -718,6 +754,17 @@ impl Live {
             return None;
         }
         status.costs.0.get(self.edited(node)?).map(|v| f32::from_bits(v.load(Relaxed)))
+    }
+
+    /// The edited scene's id and what a frame of it cost the GPU lately, in ms: every pass its
+    /// graph runs, where the GPU says.
+    pub fn scene_cost(&self) -> Option<(&str, f32)> {
+        let status = &self.engine.status;
+        let slot = self.slots.iter().find(|s| s.key == self.edit && s.built)?;
+        if status.costed.load(Relaxed) != self.edit {
+            return None;
+        }
+        Some((&slot.scene, status.costs.0.iter().take(slot.installed.len()).map(|v| f32::from_bits(v.load(Relaxed))).sum()))
     }
 
     /// Where a node of the edited scene is in the graph the engine runs, once it's built.
@@ -817,6 +864,11 @@ impl Live {
         self.link.set_tempo(bpm);
     }
 
+    /// The beat count moved by whole `beats`, where the engine's clock is: the phase never jumps.
+    pub fn shift_beats(&self, beats: f64) {
+        self.engine.send(Command::Shift(beats));
+    }
+
     /// Ableton Link on or off (in builds with it).
     #[cfg_attr(not(feature = "link"), allow(unused_variables))]
     pub fn set_link(&self, on: bool) {
@@ -855,6 +907,11 @@ impl Live {
     pub fn set_freeze(&mut self, on: bool) {
         self.frozen = on;
         self.engine.send(Command::Freeze(on));
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = speed.clamp(0.0, velo_core::MAX_SPEED);
+        self.engine.send(Command::Speed(self.speed));
     }
 
     pub fn set_pattern(&mut self, on: bool) {
@@ -972,14 +1029,17 @@ fn evictions(held: &[(u64, bool, u64)], in_use: &[u64], room: Room) -> Vec<u64> 
 }
 
 /// A hash of what needs a rebuild when it changes: the scene, its nodes' kinds, its wires,
-/// the canvas size. Positions, names and values don't.
-fn structure(scene: Option<&Scene>, size: [u32; 2]) -> u64 {
+/// the canvas size, a Text's words as they show at `now` ([`live_words`]). Positions, names and
+/// values don't.
+fn structure(scene: Option<&Scene>, size: [u32; 2], (now, bpm): (u32, f32)) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     size.hash(&mut h);
     if let Some(s) = scene {
         s.id.hash(&mut h);
         for n in &s.nodes {
-            (&n.id, &n.kind, &n.code, &n.media, &n.text, n.off).hash(&mut h);
+            // a Text's words as they show
+            let text = n.text.as_deref().map(|t| if n.kind == velo_core::TEXT { velo_core::live_text(t, now, bpm) } else { t.into() });
+            (&n.id, &n.kind, &n.code, &n.media, text, n.off).hash(&mut h);
         }
         // a layer on top is built with the picture under it, for its Live nodes on the program
         (s.layer == velo_core::Layer::Top && s.nodes.iter().any(|n| n.media.as_deref() == Some(velo_core::LIVE_PROGRAM))).hash(&mut h);
@@ -988,6 +1048,18 @@ fn structure(scene: Option<&Scene>, size: [u32; 2]) -> u64 {
         }
     }
     h.finish()
+}
+
+/// `scene` with its Texts' words as they show at `now`, the local second of the day, and the
+/// tempo ([`velo_core::live_text`]): what the engine sets.
+fn live_words(scene: &Scene, (now, bpm): (u32, f32)) -> Scene {
+    let mut scene = scene.clone();
+    for n in scene.nodes.iter_mut().filter(|n| n.kind == velo_core::TEXT) {
+        if let Some(text) = &mut n.text {
+            *text = velo_core::live_text(text, now, bpm).into_owned();
+        }
+    }
+    scene
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1641,22 +1713,7 @@ mod tests {
     #[test]
     fn a_cards_picture_is_kept_under_all_its_scene_is() {
         let dir = Path::new("shots");
-        let node = |id: &str, kind: &str| velo_core::Node {
-            id: id.into(),
-            kind: kind.into(),
-            name: String::new(),
-            off: false,
-            pos: [0.0; 2],
-            params: Default::default(),
-            mappings: Vec::new(),
-            code: None,
-            file: None,
-            media: None,
-            text: None,
-            icon: String::new(),
-            link: None,
-        };
-        let scene = Scene { id: "s_a".into(), nodes: vec![node("n_a", "velo.noise"), node("n_b", "velo.output")], ..Default::default() };
+        let scene = Scene { id: "s_a".into(), nodes: vec![crate::test_node("n_a", "velo.noise", ""), crate::test_node("n_b", "velo.output", "")], ..Default::default() };
         let file = |s: &Scene| shot_file(dir, s, [1920, 1080]).unwrap();
         let kept = file(&scene);
         assert_eq!(kept, file(&scene.clone()), "the same scene, the same file");
@@ -1705,21 +1762,7 @@ mod tests {
     #[test]
     fn an_audio_in_starts_with_the_analyzers_defaults() {
         let params = velo_engine::signal::params(velo_core::AUDIO).unwrap();
-        let mut node = velo_core::Node {
-            id: "n_a".into(),
-            kind: velo_core::AUDIO.into(),
-            name: "Audio In".into(),
-            off: false,
-            pos: [0.0; 2],
-            params: Default::default(),
-            mappings: Vec::new(),
-            code: None,
-            file: None,
-            media: None,
-            text: None,
-            icon: String::new(),
-            link: None,
-        };
+        let mut node = crate::test_node("n_a", velo_core::AUDIO, "Audio In");
         assert_eq!(detection(Some(&node)), Settings::default());
         // its parameters at their defaults read the same as none set
         node.params = params.iter().map(|p| (p.id.clone(), p.default)).collect();
@@ -1806,20 +1849,27 @@ mod tests {
         s.run("scene.add", serde_json::json!({})).unwrap();
         s.run("node.add", serde_json::json!({ "kind": "velo.noise" })).unwrap();
         let scene = s.active().unwrap().clone();
-        let base = structure(Some(&scene), [1920, 1080]);
+        let base = structure(Some(&scene), [1920, 1080], (0, 0.0));
         let mut moved = scene.clone();
         moved.nodes[0].pos = [100.0, 0.0];
         moved.nodes[0].name = "Fog".into();
         moved.nodes[0].params.insert("scale".into(), [5.0; 4]);
         moved.nodes[0].mappings.push(velo_core::Mapping { param: "scale".into(), source: "kick".into(), amount: 0.5, attack_ms: 5.0, release_ms: 150.0, invert: false });
-        assert_eq!(structure(Some(&moved), [1920, 1080]), base, "moving, renaming, values and mappings don't rebuild");
-        assert_ne!(structure(Some(&scene), [1280, 720]), base, "the canvas size does");
+        assert_eq!(structure(Some(&moved), [1920, 1080], (0, 0.0)), base, "moving, renaming, values and mappings don't rebuild");
+        assert_ne!(structure(Some(&scene), [1280, 720], (0, 0.0)), base, "the canvas size does");
         let mut off = scene.clone();
         off.nodes[0].off = true;
-        assert_ne!(structure(Some(&off), [1920, 1080]), base, "turning a node off rebuilds");
+        assert_ne!(structure(Some(&off), [1920, 1080], (0, 0.0)), base, "turning a node off rebuilds");
         let mut other = scene.clone();
         other.nodes[0].kind = "velo.gradient".into();
-        assert_ne!(structure(Some(&other), [1920, 1080]), base, "a node's kind does");
+        assert_ne!(structure(Some(&other), [1920, 1080], (0, 0.0)), base, "a node's kind does");
+        assert_eq!(structure(Some(&scene), [1920, 1080], (60, 128.0)), base, "nor the clock, without a Text that shows it");
+        let mut clock = scene.clone();
+        (clock.nodes[0].kind, clock.nodes[0].text) = (velo_core::TEXT.into(), Some("{time}".into()));
+        let at = |now| structure(Some(&clock), [1920, 1080], now);
+        assert_eq!(at((60, 120.0)), at((119, 128.0)), "a Text's clock rebuilds once its words read different");
+        assert_ne!(at((60, 120.0)), at((120, 120.0)));
+        assert_eq!(live_words(&clock, (120, 0.0)).nodes[0].text.as_deref(), Some("00:02"));
     }
 
     /// Not a check: `VELO_PROFILE=<project> cargo test -p velo scene_costs -- --ignored --nocapture`

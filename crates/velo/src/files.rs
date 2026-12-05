@@ -38,7 +38,7 @@ pub struct Watch {
 
 /// Opens `path` in the outside editor: `editor` (an app's name on macOS, a command elsewhere)
 /// or the system's app for it. On macOS a type with no app falls back to the text editor.
-fn launch(editor: &str, path: &Path) -> Result<(), String> {
+pub fn launch(editor: &str, path: &Path) -> Result<(), String> {
     use std::process::Command;
     let editor = editor.trim();
     let mut command = if cfg!(target_os = "macos") {
@@ -89,6 +89,45 @@ pub enum Pending {
 /// separate profile, e.g. a second copy for testing), else the OS app-data folder.
 pub fn data_dir() -> Option<PathBuf> {
     std::env::var_os("VELO_DATA").map(PathBuf::from).or_else(|| eframe::storage_dir("Velo"))
+}
+
+/// In Velo's data folder: what each panic said, the newest last.
+pub const CRASH_LOG: &str = "crash.log";
+/// The crash log's newest bytes kept: a few dozen reports, backtraces and all.
+const CRASH_LOG_KEEP: usize = 256 * 1024;
+
+/// From now on a panic, on any thread, is added to the crash log (when, which Velo on which
+/// system, the thread, the message and where, a backtrace) before the usual hook runs. The path
+/// is found here, once: nothing is done on the render or audio threads until one panics.
+pub fn log_crashes() {
+    let Some(path) = data_file(CRASH_LOG) else { return };
+    let previous = std::panic::take_hook();
+    // two threads panicking at once write one after the other
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        // the compile worker catches a build's panic and goes on (that scene's error): a line, not a crash
+        let trace = if name == "velo compile" { "(caught: the scene's build failed, Velo went on)".to_string() } else { std::backtrace::Backtrace::force_capture().to_string() };
+        let report = format!("--- {} · Velo {} · {} {}\nthread '{name}' {info}\n{trace}\n", crate::stamp(), env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+        {
+            let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = std::fs::write(&path, appended(std::fs::read(&path).unwrap_or_default(), report.as_bytes(), CRASH_LOG_KEEP));
+        }
+        previous(info);
+    }));
+}
+
+/// `log` with `report` added, its oldest lines dropped to keep it to `keep` bytes.
+fn appended(mut log: Vec<u8>, report: &[u8], keep: usize) -> Vec<u8> {
+    log.extend_from_slice(report);
+    let over = log.len().saturating_sub(keep);
+    if over > 0 {
+        // from the start of a line: just after the first line end at or past `over - 1`
+        let cut = log[over - 1..].iter().position(|&b| b == b'\n').map_or(log.len(), |i| over + i);
+        log.drain(..cut);
+    }
+    log
 }
 
 /// `VELO_CAPTURE_TO=shot.png`: once the window has settled (5 s, past the "Opened…"
@@ -309,6 +348,70 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// The entries a search for missing files looks at, at most: a whole disk would take minutes.
+const SEARCH_ENTRIES: usize = 50_000;
+
+/// A path to a file that isn't there. What a node shows by name ("shape:torus", "ndi:…") isn't one.
+fn gone(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_absolute() && !path.exists()
+}
+
+/// The files the project's nodes show that aren't there (a list's one by one), each once.
+pub fn missing_media(project: &Project) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for media in project.graphs().flat_map(|g| &g.nodes).filter_map(|n| n.media.as_deref()) {
+        for path in media.lines().map(str::trim).filter(|p| gone(p)) {
+            if !missing.iter().any(|m| m == path) {
+                missing.push(path.to_string());
+            }
+        }
+    }
+    missing
+}
+
+/// A file or folder named as each of `names` under `dir`, the nearest first: its folders too,
+/// hidden ones left out, [`SEARCH_ENTRIES`] entries at most.
+fn find_by_name(dir: &Path, names: &[&str]) -> HashMap<String, PathBuf> {
+    let mut found = HashMap::new();
+    let mut folders = std::collections::VecDeque::from([dir.to_path_buf()]);
+    let mut seen = 0;
+    while let Some(folder) = folders.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > SEARCH_ENTRIES {
+                return found;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            // (a link to a folder isn't followed: it could lead back up)
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push_back(entry.path());
+            }
+            if names.contains(&name.as_str()) {
+                found.entry(name).or_insert_with(|| entry.path());
+            }
+        }
+    }
+    found
+}
+
+/// `media` with each missing file `found` has by its name pointed there (a list's lines one by one).
+// shortcut: two missing files of one name in different folders get the same one; match their folders too if that bites
+fn relinked(media: &str, found: &HashMap<String, PathBuf>) -> String {
+    let line = |line: &str| {
+        let name = Path::new(line.trim()).file_name().and_then(|n| n.to_str());
+        match name.and_then(|n| found.get(n)).filter(|_| gone(line.trim())) {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => line.to_string(),
+        }
+    };
+    media.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
 /// Writes a bundle: each Shader node's code to `shaders/` (only files that changed, so an
 /// outside editor isn't told about the others), then `project.ron` without the code.
 pub fn write_bundle(dir: &Path, project: &Project) -> Result<(), String> {
@@ -484,11 +587,44 @@ impl App {
         self.saved = saved;
         self.file = file;
         self.watch.seen.clear();
+        self.missing = missing_media(&self.session.project).len();
     }
 
-    /// New/Open: asks first if there are unsaved changes.
+    /// File → Find missing files…: a folder picked is searched for files named as the missing
+    /// ones; each found is relinked (one undo step), and Velo says how many were.
+    pub fn find_missing_dialog(&mut self) {
+        let missing = missing_media(&self.session.project);
+        if missing.is_empty() {
+            self.missing = 0;
+            return self.say(Tone::Done, tr!("No file is missing"));
+        }
+        let Some(dir) = self.project_dialog().pick_folder() else { return };
+        let names: Vec<&str> = missing.iter().filter_map(|m| Path::new(m).file_name()?.to_str()).collect();
+        let found = find_by_name(&dir, &names);
+        let mut edits = Vec::new();
+        for graph in self.session.project.graphs() {
+            for n in &graph.nodes {
+                let Some(media) = n.media.as_deref() else { continue };
+                let new = relinked(media, &found);
+                if new != media {
+                    edits.push(json!({ "scene": graph.id, "node": n.id, "media": new }));
+                }
+            }
+        }
+        for props in edits {
+            self.run_merge("node.set_media", props, "relink");
+        }
+        self.session.close_merge();
+        self.missing = missing_media(&self.session.project).len();
+        match missing.len() - self.missing {
+            0 => self.say(Tone::Error, tr!("None of the {} missing files is in {}", missing.len(), dir.display())),
+            n => self.say(Tone::Done, tr!("Found {} of the {} missing files", n, missing.len())),
+        }
+    }
+
+    /// New/Open: asks first if there are unsaved changes; Quit too while an output shows.
     pub fn request(&mut self, action: Pending) {
-        if self.dirty() {
+        if self.dirty() || matches!(action, Pending::Quit) && !self.live_outputs().is_empty() {
             self.pending = Some(action);
         } else {
             self.perform(action);
@@ -504,6 +640,10 @@ impl App {
                     self.remember(&path);
                     self.load_project(project.clone(), Some(path), project);
                     match missing.is_empty() {
+                        true if self.missing > 0 => {
+                            let said = tr!("Opened {}. Files missing: {}, their nodes show black", self.file_name(), self.missing);
+                            self.toast = Some(crate::shell::Toast::new(Tone::Action, said).with_action(tr!("Find them…"), "missing"));
+                        }
                         true => self.say(Tone::Done, tr!("Opened {}", self.file_name())),
                         false => self.say(Tone::Error, tr!("Opened {}, but these shader files are missing: {}", self.file_name(), missing.join(", "))),
                     }
@@ -745,12 +885,15 @@ impl App {
     }
 
     /// "Save changes?" (before New, Open, the demo, an update's restart, and the window's close
-    /// button) and "restore unsaved work?" dialogs.
+    /// button), "quit while the outputs show?" and "restore unsaved work?" dialogs.
     pub fn file_modals(&mut self, ctx: &egui::Context) {
-        // the close button: unsaved work asks first; saved work, or an answer given, just goes
-        // (a film's run ends by itself, with what it built unsaved: nobody's there to answer)
-        if ctx.input(|i| i.viewport().close_requested()) && self.quitting.is_none() && self.dirty() && self.reel.is_none() {
+        // the close button: unsaved work, or an output showing, asks first; otherwise, or with an
+        // answer given, it just goes (a film's run ends by itself, with what it built unsaved:
+        // nobody's there to answer)
+        if ctx.input(|i| i.viewport().close_requested()) && self.quitting.is_none() && (self.dirty() || !self.live_outputs().is_empty()) && self.reel.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // over an output on the same display, the question would be hidden
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.pending.get_or_insert(Pending::Quit);
         }
         if self.quitting == Some(false) {
@@ -762,9 +905,23 @@ impl App {
             let quit = matches!(action, Pending::Quit);
             let title = if quit { tr!("Quit Velo") } else { tr!("Unsaved changes") };
             let name = self.file_name();
+            // quitting with the work saved but an output showing: only that is asked
+            let (dirty, showing) = (self.dirty(), quit && !self.live_outputs().is_empty());
             let (choice, closed) = kit::modal(ctx, &t, "unsaved", title, 380.0, |ui| {
+                if !dirty {
+                    ui.label(RichText::new(tr!("Quit while the outputs show?")).strong().color(t.fg_text));
+                    ui.add(egui::Label::new(RichText::new(tr!("Their screens go dark.")).color(t.fg_muted)).wrap());
+                    ui.add_space(t.gap);
+                    let shown = kit::actions(ui, &t, &[(kit::Variant::Ghost, Some(crate::icons::X), tr!("Cancel")), (kit::Variant::Destructive, Some(crate::icons::POWER), tr!("Quit"))]);
+                    // (1 quits, 2 cancels, as below)
+                    return shown.iter().position(egui::Response::clicked).map(|i| 2 - i);
+                }
                 ui.label(RichText::new(tr!("Save changes to {}?", name)).strong().color(t.fg_text));
                 ui.label(RichText::new(tr!("Your changes will be lost if you don't save them.")).color(t.fg_muted));
+                // one question for both: the outputs going dark is said here too
+                if showing {
+                    ui.add(egui::Label::new(RichText::new(tr!("The outputs showing go dark too.")).color(t.fg_muted)).wrap());
+                }
                 ui.add_space(t.gap);
                 // the way out on the left, what's asked for on the right, as the system's own dialogs
                 let shown = kit::actions(
@@ -820,6 +977,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_crash_log_keeps_its_newest_lines() {
+        assert_eq!(appended(b"one\n".to_vec(), b"two\n", 100), b"one\ntwo\n", "room for both");
+        // 19 bytes, 10 kept: the oldest whole lines go
+        assert_eq!(appended(b"first\nsecond\n".to_vec(), b"third\n", 10), b"third\n");
+        assert_eq!(appended(b"a\nb\n".to_vec(), b"c\n", 4), b"b\nc\n", "cut where a line starts");
+        assert!(appended(Vec::new(), &[b'x'; 50], 10).is_empty(), "a line longer than all it may keep: nothing half");
+    }
+
+    #[test]
     fn the_writing_thread_keeps_the_order_and_quitting_waits_for_it() {
         let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         for i in 0..20 {
@@ -851,6 +1017,37 @@ mod tests {
         assert_eq!(recover_in(&dir), Some(session.project));
         drop(running);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_files_are_found_by_name_in_a_folder_and_relinked() {
+        let dir = std::env::temp_dir().join(format!("velo-missing-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for folder in ["one", "two/deeper/frames", ".hidden"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for file in ["one/clip.mov", "two/deeper/frames/0001.png", ".hidden/logo.png", "two/deeper/clip.mov"] {
+            std::fs::write(dir.join(file), b"").unwrap();
+        }
+        let gone = |name: &str| format!("{}/{name}", if cfg!(windows) { "C:/gone" } else { "/gone" });
+        let mut session = Session::default();
+        session.run("scene.add", json!({})).unwrap();
+        let here = dir.join("one/clip.mov").to_string_lossy().into_owned();
+        for (kind, media) in [("velo.video", gone("clip.mov")), ("velo.image", gone("frames")), ("velo.medialist", format!("{}\n{here}\n{}", gone("logo.png"), gone("clip.mov"))), ("velo.mesh", "shape:torus".into())] {
+            session.run("node.add", json!({ "kind": kind, "pos": [0, 0], "media": media })).unwrap();
+        }
+        // a name, a list's line, each once; what's there and a shape made in Velo aren't missing
+        assert_eq!(missing_media(&session.project), [gone("clip.mov"), gone("frames"), gone("logo.png")]);
+        // the nearest of each name, a folder of frames too, nothing hidden
+        let found = find_by_name(&dir, &["clip.mov", "frames", "logo.png"]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found["clip.mov"], dir.join("one").join("clip.mov"));
+        assert_eq!(found["frames"], dir.join("two").join("deeper").join("frames"));
+        // a list's missing lines pointed there, the rest as they were
+        let list = format!("{}\n{here}\n{}", gone("logo.png"), gone("clip.mov"));
+        assert_eq!(relinked(&list, &found), format!("{}\n{here}\n{here}", gone("logo.png")));
+        assert_eq!(relinked("shape:torus", &found), "shape:torus");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -922,21 +1119,7 @@ mod tests {
         // a node from a single-file project: code, no file
         let scene = session.project.scenes[0].id.clone();
         let mut project = session.project.clone();
-        Arc::make_mut(&mut project.scenes[0]).nodes.push(Node {
-            id: "n_old".into(),
-            kind: velo_core::SHADER.into(),
-            name: "Old".into(),
-            off: false,
-            pos: [0.0; 2],
-            params: Default::default(),
-            mappings: Vec::new(),
-            code: Some("old".into()),
-            file: None,
-            media: None,
-            text: None,
-            icon: String::new(),
-            link: None,
-        });
+        Arc::make_mut(&mut project.scenes[0]).nodes.push(Node { code: Some("old".into()), ..crate::test_node("n_old", velo_core::SHADER, "Old") });
         write_bundle(&dir, &project).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("shaders/tunnel.wgsl")).unwrap(), velo_engine::TEMPLATE);
         assert_eq!(std::fs::read_to_string(dir.join("shaders/n_old.wgsl")).unwrap(), "old");

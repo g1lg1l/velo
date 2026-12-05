@@ -251,7 +251,7 @@ pub fn mcp_json() -> String {
 
 /// Operators that change a scene: what the live scene is kept safe from.
 fn edits_a_scene(id: &str) -> bool {
-    id != "scene.add" && ["node.", "edge.", "mapping.", "macro.", "variation.", "scene."].iter().any(|p| id.starts_with(p))
+    id != "scene.add" && ["node.", "edge.", "surface.", "mapping.", "macro.", "variation.", "scene."].iter().any(|p| id.starts_with(p))
 }
 
 /// How a Shader node's code is written, for agents (docs/plugins.md §2).
@@ -319,6 +319,12 @@ impl App {
         // the preview's pixels, kept for snapshots while someone may ask
         if let Some(live) = &mut self.live {
             live.keep_frame = clients > 0;
+        }
+        // an agent's edits go to the scene being edited: the measuring walk stops and gives it back
+        if !calls.is_empty()
+            && let Some(m) = self.measure.take()
+        {
+            self.measured(m);
         }
         for call in calls {
             // a snapshot's PNG is made on a thread of its own, which answers: here it held a frame up
@@ -774,7 +780,7 @@ mod tests {
         assert!(describe_node(&json!({ "kind": "velo.nope" })).is_err());
         assert!(describe_node(&json!({})).is_err());
         // a preset by name, for either shader kind
-        assert!(preset(velo_core::SHADER, "starfield").is_some());
+        assert!(preset(velo_core::SHADER, "galaxy").is_some());
         assert!(preset(velo_core::SHADER_FX, "chromatic_aberration").is_some(), "its slug's - or _");
         assert!(preset(velo_core::SHADER, "glitch").is_none(), "an effect isn't a Shader node's");
     }

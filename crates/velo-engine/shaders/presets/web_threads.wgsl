@@ -9,8 +9,8 @@
     { "id": "spread", "type": "float", "default": 0.25, "min": 0.0, "max": 0.6 },
     { "id": "width", "type": "float", "default": 1.0, "min": 0.3, "max": 6.0 },
     { "id": "glow", "type": "float", "default": 0.6, "min": 0.0, "max": 2.0 },
-    { "id": "color_a", "type": "color", "default": [0.4, 0.6, 1.0, 1.0] },
-    { "id": "color_b", "type": "color", "default": [1.0, 0.5, 0.8, 1.0] },
+    { "id": "color_a", "type": "color", "default": [1.0, 0.7, 0.25, 1.0] },
+    { "id": "color_b", "type": "color", "default": [1.0, 0.28, 0.08, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/

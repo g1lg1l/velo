@@ -1,90 +1,116 @@
 /*{
   "name": "Fractal World",
   "category": "generator",
-  "description": "A camera flying without end through a fractal world of folded shells and beads, its colors drawn from the folds; the bass reshapes it and the kick lights it",
+  "description": "A flight without end through a world of nested domes and beads at dusk: a low sun gilds their near sides and throws long shadows, the far ones pale into a blue haze that glows towards the sun; the bass reshapes the folds and the kick lights the beads in their seams",
+  "buffers": [{ "id": "scout", "scale": 0.125 }, { "id": "land", "scale": 0.42 }],
   "params": [
     { "id": "speed", "type": "float", "default": 0.5, "min": 0.0, "max": 3.0 },
     { "id": "shape", "type": "float", "default": 1.2, "min": 1.0, "max": 1.5 },
-    { "id": "detail", "type": "int", "default": 8, "min": 3, "max": 11 },
-    { "id": "zoom", "type": "float", "default": 1.0, "min": 0.4, "max": 2.5 },
-    { "id": "roll", "type": "float", "default": 0.2, "min": 0.0, "max": 1.0 },
-    { "id": "fog", "type": "float", "default": 0.5, "min": 0.0, "max": 2.0 },
-    { "id": "color_a", "type": "color", "default": [0.25, 0.75, 0.5, 1.0] },
-    { "id": "color_b", "type": "color", "default": [0.45, 0.2, 0.6, 1.0] },
-    { "id": "color_c", "type": "color", "default": [1.0, 0.75, 0.15, 1.0] },
+    { "id": "detail", "type": "int", "default": 7, "min": 3, "max": 9 },
+    { "id": "fog", "type": "float", "default": 1.0, "min": 0.0, "max": 2.0 },
+    { "id": "light", "type": "color", "default": [1.0, 0.6, 0.28, 1.0] },
+    { "id": "sky", "type": "color", "default": [0.1, 0.35, 0.85, 1.0] },
+    { "id": "glow", "type": "color", "default": [1.0, 0.2, 0.5, 1.0] },
     { "id": "audio", "type": "float", "default": 0.0, "min": 0.0, "max": 2.0 }
   ]
 }*/
 
-// the world: space folded into itself over and over (an Apollonian packing). The distance to
-// it, and how close each fold came to the axes and the middle: what it's colored by
-fn world(start: vec3f, s: f32) -> vec4f {
+const FOCAL = 0.9;
+const FAR = 12.0;
+
+// the world: space folded into itself over and over (an Apollonian packing). x: the distance
+// to it, y: how near the folds came to their middles, where the beads sit
+fn world(start: vec3f, folds: i32) -> vec2f {
+    // the bass breathes the folds wider
+    let s = shape + 0.04 * sin(0.15 * g.time) + 0.06 * audio * g.bass;
     var p = start;
     var scale = 1.0;
-    var trap = vec3f(1000.0);
-    for (var i = 0; i < detail; i++) {
-        p = -1.0 + 2.0 * fract(0.5 * p + 0.5);
+    var bead = 100.0;
+    for (var i = 0; i < folds; i++) {
+        p = 2.0 * fract(0.5 * p + 0.5) - 1.0;
         let r2 = dot(p, p);
-        trap = min(trap, vec3f(abs(p.x), abs(p.y), r2));
+        bead = min(bead, r2);
         let k = s / r2;
         p *= k;
         scale *= k;
     }
-    return vec4f(0.25 * abs(p.y) / scale, trap);
+    return vec2f(0.33 * abs(p.y) / scale, bead);
 }
 
-fn world_normal(p: vec3f, s: f32, e: f32) -> vec3f {
-    let h = vec2f(e, 0.0);
-    return normalize(vec3f(world(p + h.xyy, s).x - world(p - h.xyy, s).x, world(p + h.yxy, s).x - world(p - h.yxy, s).x, world(p + h.yyx, s).x - world(p - h.yyx, s).x));
+struct Ray {
+    eye: vec3f,
+    dir: vec3f,
+}
+
+// low over the ground between two decks, weaving ahead, the look swinging towards the sun and off it
+fn camera(uv: vec2f) -> Ray {
+    let t = g.time * speed;
+    let eye = vec3f(1.0 + 0.6 * sin(0.17 * t), 0.5 + 0.22 * sin(0.29 * t), 0.5 * t);
+    let yaw = 0.5 * sin(0.11 * t) + 0.3;
+    let look = normalize(vec3f(sin(yaw), 0.1 * sin(0.19 * t), cos(yaw)));
+    let right = normalize(vec3f(look.z, 0.0, -look.x));
+    let q = (uv - 0.5) * vec2f(g.aspect, -1.0);
+    return Ray(eye, normalize(FOCAL * look + q.x * right + q.y * cross(look, right)));
+}
+
+// one ray for every dozen of the picture's: how far the world stays out of the cone they fill
+fn buffer_scout(uv: vec2f, px: vec2f) -> vec4f {
+    let ray = camera(uv);
+    let spread = 0.8 / (FOCAL * f32(textureDimensions(scout).y));
+    var travel = 0.02;
+    var clear = travel;
+    for (var i = 0; i < 48; i++) {
+        let d = world(ray.eye + ray.dir * travel, detail).x;
+        if d < spread * travel || travel > FAR {
+            break;
+        }
+        clear = travel;
+        travel += d;
+    }
+    return vec4f(select(clear, FAR, travel > FAR), 0.0, 0.0, 1.0);
+}
+
+fn buffer_land(uv: vec2f, px: vec2f) -> vec4f {
+    let ray = camera(uv);
+    let sun = normalize(vec3f(-0.7, 0.3, 0.3));
+    var travel = textureLoad(scout, vec2i(uv * vec2f(textureDimensions(scout))), 0).x;
+    var hit = vec2f(0.0);
+    for (var i = 0; i < 28; i++) {
+        hit = world(ray.eye + ray.dir * travel, detail);
+        if hit.x < 0.0013 * travel || travel > FAR {
+            break;
+        }
+        travel += hit.x;
+    }
+    // the haze: blue, glowing with the sun's color towards it
+    let toward = max(dot(ray.dir, sun), 0.0);
+    let haze = sky.rgb * 0.42 + light.rgb * (0.3 * pow(toward, 4.0) + 1.0 * pow(toward, 40.0));
+    var col = haze;
+    if travel < FAR {
+        let p = ray.eye + ray.dir * travel;
+        let e = 0.0015 * travel;
+        let n = normalize(vec3f(world(p + vec3f(e, 0.0, 0.0), detail).x, world(p + vec3f(0.0, e, 0.0), detail).x, world(p + vec3f(0.0, 0.0, e), detail).x) - hit.x);
+        // the sun's shadow, soft where its edge is far from what throws it; the finest folds throw none
+        var lit = 1.0;
+        var reach = 0.03;
+        for (var i = 0; i < 5; i++) {
+            let d = world(p + n * 0.006 + sun * reach, detail - 2).x;
+            lit = min(lit, 10.0 * d / reach);
+            reach += clamp(d, 0.03, 0.35);
+        }
+        lit = clamp(lit, 0.0, 1.0) * max(dot(n, sun), 0.0);
+        // dim in the creases, where the world closes in round the point
+        let crease = 0.25 + 0.75 * clamp(3.0 * world(p + n * 0.08, detail - 2).x / 0.08, 0.0, 1.0);
+        let facing = clamp(dot(n, -ray.dir), 0.0, 1.0);
+        col = vec3f(0.6) * (light.rgb * 3.0 * lit + sky.rgb * (0.18 + 0.17 * n.y) * crease);
+        col += light.rgb * 0.4 * pow(1.0 - facing, 4.0) * toward * crease;
+        // the beads in the seams glow
+        col += glow.rgb * pow(clamp(1.0 - 2.5 * hit.y, 0.0, 1.0), 6.0) * (0.35 + 2.5 * audio * g.kick);
+        col = mix(haze, col, exp(-0.16 * fog * travel) * smoothstep(FAR, 0.7 * FAR, travel));
+    }
+    return vec4f(col, 1.0);
 }
 
 fn main_image(uv: vec2f, px: vec2f) -> vec4f {
-    let s2 = (uv - 0.5) * vec2f(g.aspect, -1.0);
-    let t = g.time * speed * 0.4;
-    // the bass breathes the folds wider
-    let s = shape + 0.08 * sin(t * 0.7) + 0.06 * audio * g.bass;
-    // the camera: wandering round the middle on three unrelated turns, looking at a point that wanders too
-    let ro = vec3f(2.8 * cos(0.1 + 0.33 * t), 0.4 + 0.3 * cos(0.37 * t), 2.8 * cos(0.5 + 0.35 * t));
-    let ta = vec3f(1.9 * cos(1.2 + 0.41 * t), 0.4 + 0.1 * cos(0.27 * t), 1.9 * cos(2.0 + 0.38 * t));
-    let lean = roll * cos(0.1 * t);
-    let cw = normalize(ta - ro);
-    let cu = normalize(cross(cw, vec3f(sin(lean), cos(lean), 0.0)));
-    let cv = cross(cu, cw);
-    let rd = normalize(s2.x * cu + s2.y * cv + 2.0 * zoom * cw);
-    // marched, the step and the hit finer near the eye than far off
-    var d = 0.01;
-    var hit = false;
-    var trap = vec3f(0.0);
-    for (var i = 0; i < 110; i++) {
-        let w = world(ro + rd * d, s);
-        trap = w.yzw;
-        if (w.x < 0.0008 * d) {
-            hit = true;
-            break;
-        }
-        d += w.x;
-        if (d > 30.0) {
-            break;
-        }
-    }
-    let haze = mix(color_a.rgb * 0.35, color_b.rgb * 0.25, 0.5 + 0.5 * rd.y);
-    var col = haze;
-    if (hit) {
-        let p = ro + rd * d;
-        let n = world_normal(p, s, 0.0006 * d);
-        // the folds' colors: the first where a fold lay flat, the second in its creases, the
-        // third in the beads at its middle
-        var paint = mix(color_a.rgb, color_b.rgb, clamp(6.0 * trap.y, 0.0, 1.0));
-        paint = mix(paint, color_c.rgb, pow(clamp(1.0 - 2.0 * trap.z, 0.0, 1.0), 8.0));
-        let key = normalize(vec3f(0.6, 0.7, 0.4));
-        let lit = clamp(dot(n, key), 0.0, 1.0);
-        let sky = 0.5 + 0.5 * n.y;
-        let rim = pow(1.0 - clamp(dot(n, -rd), 0.0, 1.0), 3.0);
-        // darker deep in the creases
-        let deep = clamp(pow(trap.z * 2.0, 1.2), 0.0, 1.0);
-        col = paint * (0.25 * sky + 1.1 * lit) * (0.35 + 0.65 * deep) + color_c.rgb * rim * (0.15 + 0.6 * audio * g.kick);
-        col = mix(col, haze, 1.0 - exp(-fog * 0.08 * d * d));
-    }
-    col *= 1.0 + 0.3 * audio * g.kick;
-    return vec4f(pow(col, vec3f(0.8)), 1.0);
+    return vec4f(1.0 - exp(-1.6 * textureSampleLevel(land, smp, uv, 0.0).rgb), 1.0);
 }
