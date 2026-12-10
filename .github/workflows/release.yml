@@ -32,11 +32,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # "v0.9.1-beta" is "Velo 0.9.1 beta", its notes the commits since the last release. A tag
-      # on a commit whose CI failed isn't released (one still running doesn't hold it up)
+      # is released only once CI has passed on its commit: a CI still running is waited for
+      # (0.9.11 went out while its Windows tests were failing). A commit CI never ran on (one
+      # pushed under a newer one) goes ahead
       - run: |
           sha=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
-          ci=$(gh run list --workflow CI --commit "$sha" --json conclusion --jq '.[0].conclusion // ""')
-          if [ "$ci" = "failure" ]; then echo "::error::CI failed on $sha: fix it before releasing"; exit 1; fi
+          # a tag pushed with its commit gets here before CI has started: a minute for it to show up
+          for _ in 1 2 3 4 5 6; do
+            run=$(gh run list --workflow CI --commit "$sha" --json databaseId --jq '.[0].databaseId // ""')
+            if [ -n "$run" ]; then break; fi
+            sleep 10
+          done
+          ci=success
+          while [ -n "$run" ]; do
+            ci=$(gh api "repos/$GH_REPO/actions/runs/$run" --jq '.conclusion // ""')
+            if [ -n "$ci" ]; then break; fi
+            sleep 30
+          done
+          if [ "$ci" != "success" ]; then echo "::error::CI ended as $ci on $sha: fix it before releasing"; exit 1; fi
           version="${TAG#v}"
           gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --draft --verify-tag --generate-notes --title "Velo ${version//-/ }"
 

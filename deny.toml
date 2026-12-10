@@ -29,13 +29,3 @@ exceptions = [
 
 [licenses.private]
 ignore = true
-
-[advisories]
-# "Unmaintained" notices on transitive crates with no maintained replacement yet. None is a
-# vulnerability; drop each line once the crate that pulls it in moves on.
-ignore = [
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: winit's Wayland window decorations (sctk-adwaita)" },
-    { id = "RUSTSEC-2026-0370", reason = "zvariant: zbus, via accesskit on Linux" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names: zbus, via accesskit on Linux" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: zbus, via accesskit on Linux" },
-]

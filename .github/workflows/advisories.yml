@@ -1,0 +1,18 @@
+name: Advisories
+
+# RustSec advisories against Cargo.lock, weekly and by hand rather than on every push: one
+# published overnight shouldn't turn an unrelated push red. One with no fix yet is accepted in
+# deny.toml (`[advisories] ignore`), with its reason.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories

@@ -28,7 +28,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # every crate's tests run even after one fails: a red run names all that's broken at once
+      - run: cargo test --workspace --no-fail-fast
 
   rules:
     runs-on: ubuntu-latest
