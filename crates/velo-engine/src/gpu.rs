@@ -315,6 +315,7 @@ fn target_slots(nodes: &[NodeSpec], order: &[usize], feedback: &[bool], policy: 
 
 /// A graph ready to render frames, with its textures allocated and bind groups built.
 pub struct Runner {
+    pub(crate) reuse: Option<crate::compile::FrameReuse>,
     target_bytes: u64,
     /// One backup only while a shared pass is rate-limited.
     held: Option<(usize, wgpu::TextureView)>,
@@ -490,7 +491,7 @@ impl Runner {
         for (node, views) in run.iter_mut().zip(targets) {
             node.targets = views;
         }
-        Ok(Self { target_bytes, held: None, cards_due: false, list_images: Default::default(), size, globals, nodes: run, inputs: nodes.iter().map(|n| n.inputs.clone()).collect(), order, frame: 0, record, sampler, black })
+        Ok(Self { reuse: None, target_bytes, held: None, cards_due: false, list_images: Default::default(), size, globals, nodes: run, inputs: nodes.iter().map(|n| n.inputs.clone()).collect(), order, frame: 0, record, sampler, black })
     }
 
     /// The file `node` reads as its first input from the next frame on (a Media List's slot
@@ -616,6 +617,12 @@ impl Runner {
             }
         }
         bytes
+    }
+
+    /// On leaving whole-frame reuse there may be no backup yet. Draw the
+    /// limited node once before allowing a skip on a shared target.
+    pub(crate) fn can_skip(&self, n: usize) -> bool {
+        !self.nodes[n].shared || self.held.as_ref().is_some_and(|h| h.0 == n)
     }
 
     pub(crate) fn prepare_frame(&mut self, device: &wgpu::Device, cards_due: bool, limited: Option<usize>) {
@@ -1250,6 +1257,46 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         queue.submit([encoder.finish()]);
         frames(&mut new, 1);
         assert!((0x3600..0x3700).contains(&red(&new)), "0.4, not 0.1: {:#x}", red(&new));
+    }
+
+    #[test]
+    fn unrolled_discs_match_the_original_sunflower() {
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let wave = wave_texture(&device);
+        for (name, taps) in [("blur", 25), ("lumablur", 41)] {
+            let original = r#"/*{ "name": "Reference", "category": "effect", "inputs": [{ "id": "src" }], "params": [{ "id": "radius", "type": "float" }] }*/
+fn main_image(uv: vec2f, px: vec2f) -> vec4f {
+    var sum = vec4f(0.0);
+    for (var i = 0; i < COUNT; i++) {
+        let t = (f32(i) + 0.5) / COUNT.0;
+        let a = f32(i) * 2.39996;
+        let off = vec2f(cos(a), sin(a)) * sqrt(t) * radius / g.resolution;
+        sum += textureSampleLevel(src, smp, uv + off, 0.0);
+    }
+    return sum / COUNT.0;
+}"#
+            .replace("COUNT", &taps.to_string());
+            let make = |source| Program::new(&device, ShaderNode::parse(source).unwrap()).unwrap();
+            let programs = [make(PATTERN), make(&original), program(&device, name)];
+            let nodes = [0, 1, 2].map(|program| NodeSpec { program, inputs: if program == 0 { vec![] } else { vec![Some(0)] } });
+            let mut runner = Runner::new(&device, &programs, &nodes, &[], [256, 144], &wave).unwrap();
+            for (radius, amount) in [(4., 1.), (17.5, 0.43), (32., 1.)] {
+                for (i, p) in programs.iter().enumerate() {
+                    let values = p.node.values(|id| match id {
+                        "radius" => Some([radius, 0., 0., 0.]),
+                        "amount" => Some([amount, 0., 0., 0.]),
+                        _ => None,
+                    });
+                    runner.set_params(&queue, &programs, i, &values);
+                }
+                draw(&device, &queue, &mut runner, &programs, &[1., 0.016, 1., 16. / 9.]);
+                let reference = read(&device, &queue, &runner, 1);
+                let actual = read(&device, &queue, &runner, 2);
+                assert!(reference.as_chunks::<4>().0.iter().any(|p| half(p[0]) > 0.5));
+                let error = reference.iter().zip(actual).map(|(&a, b)| (half(a) - half(b)).abs()).fold(0., f32::max);
+                assert!(error < 1. / 255., "{name} at {radius}: largest channel difference {error}");
+            }
+        }
     }
 
     #[test]

@@ -106,6 +106,89 @@ pub enum Code {
     Own(String),
 }
 
+/// Only compiled, stateless scenes may keep the finished frame. Never try to retain
+/// intermediate textures: later passes can already have overwritten those slots.
+pub(crate) struct FrameReuse {
+    /// Parameters that enable a built-in's clock or audio input, resolved at compile time.
+    motion: Vec<(usize, usize)>,
+    /// A custom shader is always moving, unless the rate limiter repeats that very node.
+    custom: Option<usize>,
+    previous: Vec<[f32; 4]>,
+    valid: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum FramePlan {
+    /// Normal scheduling, including a backup for a limited pass in a shared slot.
+    Draw,
+    /// Capture the retained output and all cards before the first repeat.
+    Prime,
+    /// No change outside the limited pass (if any).
+    Ready,
+}
+
+impl FrameReuse {
+    fn new<'a>(nodes: impl Iterator<Item = (&'a Code, &'a ShaderNode)>) -> Option<Self> {
+        let mut motion = Vec::new();
+        let mut custom = None;
+        let mut count = 0;
+        for (n, (code, shader)) in nodes.enumerate() {
+            if shader.feedback || shader.history || shader.particles || shader.mesh || !shader.buffers.is_empty() {
+                return None;
+            }
+            // Opt in explicitly. A shader pasted by the user may have any name, even
+            // that of a built-in. File players, simulations and live feeds always run.
+            let switches: &[&str] = match code {
+                Code::Builtin("noise") => &["speed", "evolve", "audio"],
+                Code::Builtin("gradient") => &["scroll", "audio"],
+                Code::Builtin("shapes") => &["expand", "spin", "audio", "pulse", "wobble", "march"],
+                Code::Builtin("transform") => &["spin", "scroll", "music"],
+                Code::Builtin("kaleido") => &["spin", "music"],
+                Code::Builtin("blur" | "lumablur" | "color" | "edges" | "lookup" | "threshold" | "displace" | "polar") => &["music"],
+                Code::Builtin("output" | "opacity" | "levels" | "crop" | "channels" | "key" | "mask" | "uvmap" | "merge" | "grid" | "blend") => &[],
+                Code::Own(_) if custom.is_none() => {
+                    custom = Some(n);
+                    &[]
+                }
+                _ => return None,
+            };
+            for &id in switches {
+                motion.push((n, shader.params.iter().position(|p| p.id == id)?));
+            }
+            count += shader.params.len();
+        }
+        Some(Self { motion, custom, previous: vec![[0.; 4]; count], valid: false })
+    }
+
+    pub(crate) fn check(&mut self, mods: &[Modulator], all_awake: bool, limited: Option<usize>) -> FramePlan {
+        if !all_awake || self.custom.is_some_and(|n| Some(n) != limited) || self.motion.iter().any(|&(n, p)| Some(n) != limited && mods[n].current()[p][..2].iter().any(|&v| v != 0.0)) {
+            self.valid = false;
+            return FramePlan::Draw;
+        }
+        let mut same = true;
+        let mut previous = self.previous.as_mut_slice();
+        for m in mods {
+            let values = m.current();
+            let (old, rest) = previous.split_at_mut(values.len());
+            if old != values {
+                old.copy_from_slice(values);
+                same = false;
+            }
+            previous = rest;
+        }
+        // While dragging a control or playing a modulation, leave the card
+        // cadence and the per-node limiter alone. Prime once movement stops.
+        let ready = std::mem::replace(&mut self.valid, same);
+        if !same {
+            FramePlan::Draw
+        } else if ready {
+            FramePlan::Ready
+        } else {
+            FramePlan::Prime
+        }
+    }
+}
+
 /// A Shader node's code, parsed, as the node can run it (naga validates it when it's built):
 /// Velo's WGSL format, or an ISF shader (GLSL, translated).
 pub fn own(code: &str) -> Result<ShaderNode, ShaderError> {
@@ -428,6 +511,9 @@ fn build(
         return Err(crate::gpu_error(&e));
     }
     let mut runner = runner?;
+    if plan.output.is_some() {
+        runner.reuse = FrameReuse::new(plan.nodes.iter().zip(&specs).map(|((_, code), spec)| (code, &programs[spec.program].node)));
+    }
     // a model's points up for a Particles node, its triangles for a Mesh node (the other does nothing)
     for (n, media) in &models {
         if let Some(model) = &media.model {
@@ -551,6 +637,65 @@ mod tests {
                 Code::Own(_) => "own",
             })
             .collect()
+    }
+
+    #[test]
+    fn reuse_tracks_motion_both_axes_and_effective_parameters() {
+        let codes = ["noise", "transform", "blur", "kaleido", "color", "output"].map(Code::Builtin);
+        let shaders = codes.each_ref().map(|code| {
+            let Code::Builtin(id) = code else { unreachable!() };
+            ShaderNode::parse(BUILTINS.iter().find(|b| b.0 == *id).unwrap().1).unwrap()
+        });
+        let mut mods = shaders.each_ref().map(|s| Modulator::new(s, &[], vec![]));
+        let mut r = FrameReuse::new(codes.iter().zip(&shaders)).unwrap();
+        let prime = |r: &mut FrameReuse, mods: &[Modulator]| {
+            assert_ne!(r.check(mods, true, None), FramePlan::Ready);
+            r.check(mods, true, None);
+            assert_eq!(r.check(mods, true, None), FramePlan::Ready);
+        };
+        prime(&mut r, &mods);
+        assert_eq!(r.check(&mods, false, None), FramePlan::Draw, "a partial render invalidates the cache");
+        prime(&mut r, &mods);
+        for (n, id, axis) in [(0, "evolve", 0), (0, "speed", 0), (0, "audio", 0), (1, "scroll", 1), (2, "music", 0), (3, "spin", 0)] {
+            let index = shaders[n].params.iter().position(|p| p.id == id).unwrap();
+            mods[n].set_base_at(index, axis, 0.5);
+            for _ in 0..3 {
+                assert_eq!(r.check(&mods, true, None), FramePlan::Draw, "{id} keeps moving");
+            }
+            mods[n].set_base_at(index, axis, 0.);
+            prime(&mut r, &mods);
+        }
+        let m = &mut mods[2];
+        m.driven = true;
+        m.set_base_at(0, 0, 9.);
+        m.step(&[], 0.016);
+        prime(&mut r, &mods);
+        mods[2].set_base_at(0, 0, 12.);
+        mods[2].step(&[], 0.016);
+        assert_eq!(r.check(&mods, true, None), FramePlan::Draw);
+    }
+
+    #[test]
+    fn only_a_held_custom_pass_can_reuse_a_frame_and_stateful_passes_never_can() {
+        let shader = |id: &str| ShaderNode::parse(BUILTINS.iter().find(|b| b.0 == id).unwrap().1).unwrap();
+        let custom = Code::Own("even if named like a built-in".into());
+        let src = shader("gradient");
+        let blur = shader("blur");
+        let mut r = FrameReuse::new([(&custom, &src), (&Code::Builtin("blur"), &blur)].into_iter()).unwrap();
+        let mut mods = [&src, &blur].map(|s| Modulator::new(s, &[], vec![]));
+        for limited in [None, Some(1), None] {
+            assert_eq!(r.check(&mods, true, limited), FramePlan::Draw);
+        }
+        for expected in [FramePlan::Draw, FramePlan::Prime, FramePlan::Ready] {
+            assert_eq!(r.check(&mods, true, Some(0)), expected);
+        }
+        mods[1].set_base_at(0, 0, 15.);
+        assert_eq!(r.check(&mods, true, Some(0)), FramePlan::Draw, "a downstream control changed");
+        assert_eq!(r.check(&mods, true, None), FramePlan::Draw, "the pass is no longer held");
+        for id in ["feedback", "timemachine", "mesh", "particles"] {
+            assert!(FrameReuse::new([(&custom, &shader(id))].into_iter()).is_none(), "{id}");
+        }
+        assert!(FrameReuse::new([(&Code::Builtin("image"), &shader("image"))].into_iter()).is_none());
     }
 
     #[test]

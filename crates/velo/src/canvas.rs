@@ -1371,7 +1371,7 @@ struct Look<'a> {
     glow: f32,
     /// What it cost the GPU lately, in ms, where the GPU says.
     cost: Option<f32>,
-    rate: Option<(f32, bool)>,
+    rate: Option<crate::live::NodeRate>,
     /// Nothing it feeds shows now: it sleeps, its picture the last it drew.
     asleep: bool,
     /// The card with its jacks in its foot: what its fill, its border and its glow go round.
@@ -2015,9 +2015,10 @@ fn paint_node(ui: &Ui, painter: &Painter, t: &Theme, r: Rect, zoom: f32, look: L
             right = at.left() - 6.0 * zoom;
         }
         let left = footer.left() + 8.0 * zoom;
-        if let Some((fps, limited)) = look.rate {
+        if let Some(rate) = look.rate {
+            let limited = rate.limited;
             let color = if limited { t.warn } else { t.fg_text };
-            let text = if limited { format!("½ {fps:.0} fps") } else { format!("{fps:.0} fps") };
+            let text = rate.label();
             let at = painter.text(pos2(right, footer.center().y), Align2::RIGHT_CENTER, text, mono(t.text_xs * zoom), color);
             right = at.left() - 6.0 * zoom;
             if !look.live
@@ -3633,9 +3634,10 @@ impl App {
             let n = &nodes[i];
             let mut label = n.name.clone();
             if !n.off
-                && let Some((fps, limited)) = self.live.as_ref().and_then(|l| l.node_rate(&n.id, signal(i)))
+                && let Some(rate) = self.live.as_ref().and_then(|l| l.node_rate(&n.id, signal(i)))
             {
-                label.push_str(&format!("  {}{fps:.0} fps", if limited { "½ " } else { "" }));
+                label.push_str("  ");
+                label.push_str(&rate.label());
             }
             let galley = painter.layout_no_wrap(label, t.body(), t.fg_text);
             let pos = pos2((rects[i].center().x - galley.size().x * 0.5).clamp(view.left() + 6.0, (view.right() - galley.size().x - 6.0).max(view.left() + 6.0)), (rects[i].top() - galley.size().y - 8.0).max(view.top() + 4.0));

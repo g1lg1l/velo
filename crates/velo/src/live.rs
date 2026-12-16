@@ -22,6 +22,19 @@ use velo_engine::{BUILTINS, Command, Compiler, Engine, MacroRoute, PREVIEW, Rout
 
 use crate::host::Shared;
 
+#[derive(Clone, Copy)]
+pub struct NodeRate {
+    pub fps: f32,
+    pub limited: bool,
+    pub cached: bool,
+}
+
+impl NodeRate {
+    pub fn label(self) -> String {
+        if self.cached { tr!("cached").to_string() } else { format!("{}{:.0} fps", if self.limited { "½ " } else { "" }, self.fps) }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Shaders, as the inspector shows them
 
@@ -770,18 +783,18 @@ impl Live {
     }
 
     /// Actual passes per second, not the reciprocal of a GPU timestamp.
-    pub fn node_rate(&self, node: &str, signal: bool) -> Option<(f32, bool)> {
+    pub fn node_rate(&self, node: &str, signal: bool) -> Option<NodeRate> {
         if signal && self.edit == 0 {
-            return Some((self.fps, false));
+            return Some(NodeRate { fps: self.fps, limited: false, cached: false });
         }
         if self.rates.key != self.edit || self.edit == 0 {
             return None;
         }
         if signal {
-            return Some((self.rates.signals, false));
+            return Some(NodeRate { fps: self.rates.signals, limited: false, cached: false });
         }
         let n = self.edited(node)?;
-        Some((*self.rates.fps.get(n)?, self.rates.limited == Some(n)))
+        Some(NodeRate { fps: *self.rates.fps.get(n)?, limited: self.rates.limited == Some(n), cached: self.rates.cached })
     }
 
     /// What a node of the edited scene cost the GPU lately, in ms, where the GPU says.

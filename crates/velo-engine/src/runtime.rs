@@ -415,6 +415,8 @@ pub struct Status {
 pub struct NodeRates {
     pub key: u64,
     pub fps: Vec<f32>,
+    /// A complete output was reused for this entire measurement window.
+    pub cached: bool,
     pub signals: f32,
     pub limited: Option<usize>,
 }
@@ -1312,7 +1314,7 @@ impl Thread {
                     timing = Some(Timing::new(&self.device, edit, nodes));
                 }
             }
-            let time_now = timed && !resting && now - last_timing >= TIMING_EVERY && timing.as_ref().is_some_and(|x| x.key == edit && x.state.load(Relaxed) == FREE);
+            let mut time_now = timed && !resting && now - last_timing >= TIMING_EVERY && timing.as_ref().is_some_and(|x| x.key == edit && x.state.load(Relaxed) == FREE);
             // what renders, each graph once: the program (two graphs in a crossfade) and the
             // edited graph; the warm ones wait
             let watch = self.status.watch.load(Relaxed);
@@ -1388,26 +1390,38 @@ impl Thread {
                 if *key == edit && awake.is_none() {
                     self.status.asleep.store(0, Relaxed);
                 }
-                let mut hold = None;
+                use crate::compile::FramePlan;
+                let adaptive = *key == edit && self.status.adaptive.load(Relaxed) && *key == show.live && fading == 0 && timed;
+                if *key == edit && (!adaptive || rates.limited.is_some_and(|n| !awake.as_ref().is_some_and(|a| a.get(n) == Some(&true)))) {
+                    rates.pressure = 0;
+                    rates.limited = None;
+                }
+                let mut hold = if *key == edit { rates.limited } else { None };
+                let plan = g.runner.reuse.as_mut().map_or(FramePlan::Draw, |r| r.check(&g.mods, awake.as_ref().is_some_and(|mask| mask.iter().all(|&a| a)), hold));
+                let mut repeat = plan == FramePlan::Ready && hold.is_none();
                 if *key == edit {
-                    let adaptive = self.status.adaptive.load(Relaxed) && *key == show.live && fading == 0 && timed;
-                    if !adaptive {
-                        rates.pressure = 0;
-                        rates.limited = None;
-                    }
-                    if let (Some(n), Some(mask)) = (rates.limited, &mut awake) {
-                        // Timed frames measure the full graph, including the limited pass.
-                        if !mask[n] {
-                            rates.pressure = 0;
-                            rates.limited = None;
-                        } else if rates.skip && set.is_none() {
+                    if let (Some(n), Some(mask)) = (hold, &mut awake) {
+                        // Timed frames still measure the full graph. When only the
+                        // limited pass moves, its entire result can stay in place.
+                        let skip = rates.skip && set.is_none() && (plan == FramePlan::Ready || (plan == FramePlan::Draw && g.runner.can_skip(n)));
+                        if skip {
                             mask[n] = false;
-                            rates.skip = false;
-                        } else {
-                            rates.skip = true;
+                            repeat = plan == FramePlan::Ready;
+                        }
+                        rates.skip = !skip;
+                    }
+                    if repeat && let Some(mask) = &mut awake {
+                        mask.fill(false);
+                        if time_now {
+                            // No passes wrote timestamps. A static frame costs no node time.
+                            time_now = false;
+                            last_timing = now;
+                            for cost in &self.status.costs.0 {
+                                cost.store(0, Relaxed);
+                            }
+                            self.status.costed.store(edit, Relaxed);
                         }
                     }
-                    hold = rates.limited;
                     rates.count(g.runner.len(), awake.as_deref());
                     if now.duration_since(rates.since) >= Duration::from_millis(500) {
                         let elapsed = now.duration_since(rates.since);
@@ -1447,8 +1461,11 @@ impl Thread {
                         g.runner.write_param(&self.queue, p.node, i, [f32::from(u8::from(stopped)), 0.0, 0.0, 0.0]);
                     }
                 }
-                g.runner.prepare_frame(&self.device, *key == edit && now - last_thumbs >= THUMBS_EVERY, hold);
-                g.runner.render_timed(&self.queue, &mut encoder, &g.programs, &globals, set, awake.as_deref());
+                if !repeat {
+                    let cards = plan == FramePlan::Prime || (*key == edit && now - last_thumbs >= THUMBS_EVERY);
+                    g.runner.prepare_frame(&self.device, cards, hold.filter(|_| plan == FramePlan::Draw));
+                    g.runner.render_timed(&self.queue, &mut encoder, &g.programs, &globals, set, awake.as_deref());
+                }
                 for p in &g.probes {
                     if let Some(crate::signal::Kind::Probe(s)) = g.signals.get(p.signal).map(|s| s.kind) {
                         p.encode(&self.queue, &mut encoder, &g.runner, s.position, s.size);
@@ -1769,6 +1786,7 @@ impl RateWindow {
             rates.key = key;
             rates.signals = self.frames as f32 / seconds;
             rates.limited = self.limited;
+            rates.cached = self.frames > 0 && !self.draws.is_empty() && self.draws.iter().all(|&n| n == 0);
             rates.fps.clear();
             rates.fps.extend(self.draws.iter().map(|&n| n as f32 / seconds));
         }
@@ -2075,6 +2093,10 @@ fn pattern(uv: vec2<f32>, aspect: f32) -> vec3<f32> {
     let uv = place(v.uv);
     let t = clamp(u.y, 0.0, 1.0);
     let style = u.z;
+    // The usual case: no transition, including all node thumbnails.
+    if t == 0.0 && (style < 3.5 || style > 4.5) {
+        return finish(textureSampleLevel(a, smp, uv, 0.0).rgb, v.pos.xy);
+    }
     let s = smoothstep(0.0, 1.0, t);
     // where each is read: Zoom pushes the old one in and brings the new one from further away
     var ua = uv;
@@ -2624,6 +2646,38 @@ mod tests {
         assert_eq!(&pixels[WAVE_COLUMNS - 2..WAVE_COLUMNS], &[[0.25; 4], [0.5; 4]]);
         assert_eq!(pixels[WAVE_COLUMNS * 2 - 2][0], -1.0);
         assert_eq!(pixels[WAVE_COLUMNS * 2 - 1][0], 1.0);
+    }
+
+    #[test]
+    fn a_cached_scene_keeps_its_preview_and_redraws_on_edits() {
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
+        let compiler = crate::Compiler::new(engine.device().clone(), engine.queue().clone(), engine.wave_texture().clone());
+        let mut session = velo_core::Session::default();
+        session.run("scene.add", serde_json::json!({})).unwrap();
+        for kind in ["velo.gradient", "velo.blur", "velo.output"] {
+            session.run("node.add", serde_json::json!({ "kind": kind })).unwrap();
+        }
+        let mut scene = session.active().unwrap().clone();
+        scene.edges = scene.nodes.windows(2).map(|w| velo_core::Edge { from: (w[0].id.clone(), 0), to: (w[1].id.clone(), 0) }).collect();
+        compiler.build(1, scene, [128, 72]);
+        let graph = compiler.built.recv_timeout(Duration::from_secs(20)).unwrap().1.unwrap().graph;
+        let color = |r, b| graph.programs[0].node.values(|p| p.starts_with("color").then_some([r, 0., b, 1.]));
+        let (red, blue) = (color(1., 0.), color(0., 1.));
+        engine.send(Command::Install { key: 1, graph });
+        engine.send(Command::Edit(1));
+        engine.send(Command::Launch { scene: 1, transition: Transition::Cut, duration_beats: 0., quantize: Quantize::Off });
+        engine.send(Command::Params { key: 1, node: 0, values: red });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !engine.status.rates.lock().unwrap().cached {
+            assert!(Instant::now() < deadline, "the static graph should stop drawing");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(red_blue(&engine).is_some_and(|[r, b]| r > 250. && b < 5.));
+        engine.send(Command::Params { key: 1, node: 0, values: blue });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !red_blue(&engine).is_some_and(|[r, b]| b > 250. && r < 5.) {
+            assert!(Instant::now() < deadline, "an edit should reach the preview");
+        }
     }
 
     #[test]

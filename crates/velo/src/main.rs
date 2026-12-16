@@ -2274,9 +2274,9 @@ impl App {
                 egui::Image::new((tex, preview.size())).uv(uv).corner_radius(t.radius_sm).tint(t.picture_tint()).paint_at(ui, preview);
                 left = preview.right() + t.pad;
             }
-            if let Some((fps, limited)) = rate {
-                p.circle_filled(egui::pos2(left + 3., r.center().y), 3., if limited { t.warn } else { dot });
-                left = p.text(egui::pos2(left + 12., r.center().y), egui::Align2::LEFT_CENTER, format!("{fps:.0} fps"), Theme::mono(t.text_sm), t.fg_text).right() + t.gap;
+            if let Some(rate) = rate {
+                p.circle_filled(egui::pos2(left + 3., r.center().y), 3., if rate.limited { t.warn } else { dot });
+                left = p.text(egui::pos2(left + 12., r.center().y), egui::Align2::LEFT_CENTER, rate.label(), Theme::mono(t.text_sm), t.fg_text).right() + t.gap;
             }
             if let Some(ms) = cost {
                 kit::fit_text(&p, r.right_center() - egui::vec2(t.pad, 0.), egui::Align2::RIGHT_CENTER, format!("{ms:.1} ms"), Theme::mono(t.text_sm), t.fg_muted, (r.right() - left - t.pad).max(0.));
@@ -5483,8 +5483,21 @@ impl eframe::App for App {
                 if let Some(scene) = self.session.active() {
                     let costs: Vec<String> = scene.nodes.iter().filter_map(|n| live.cost(&n.id).map(|c| format!("{} {c:.2}", n.kind))).collect();
                     eprintln!("velo: GPU ms per node of {}: {}", scene.name, costs.join(", "));
-                    let rates: Vec<_> =
-                        scene.nodes.iter().filter_map(|n| live.node_rate(&n.id, node_kind(&n.kind)?.category == Category::Signal).map(|(fps, limited)| format!("{} {fps:.1}{}", n.kind, if limited { " limited" } else { "" }))).collect();
+                    let rates: Vec<_> = scene
+                        .nodes
+                        .iter()
+                        .filter_map(|n| {
+                            let rate = live.node_rate(&n.id, node_kind(&n.kind)?.category == Category::Signal)?;
+                            let tag = if rate.cached {
+                                " cached"
+                            } else if rate.limited {
+                                " limited"
+                            } else {
+                                ""
+                            };
+                            Some(format!("{} {:.1}{tag}", n.kind, rate.fps))
+                        })
+                        .collect();
                     eprintln!("velo: node fps: {}", rates.join(", "));
                 }
             }

@@ -267,8 +267,11 @@ impl Modulator {
     /// A parameter's value now (its first axis): as the last step left it while it moves,
     /// else as set.
     pub fn value(&self, param: usize) -> f32 {
-        let values = if self.active() { &self.out } else { &self.base };
-        values.get(param).map_or(0.0, |v| v[0])
+        self.current().get(param).map_or(0.0, |v| v[0])
+    }
+
+    pub(crate) fn current(&self) -> &[[f32; 4]] {
+        if self.active() { &self.out } else { &self.base }
     }
 
     /// The values the last [`Self::step`] computed.

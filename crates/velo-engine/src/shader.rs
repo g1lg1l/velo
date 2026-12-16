@@ -392,7 +392,7 @@ impl ShaderNode {
         }
         post += "    let c = main_image(v.uv, v.uv * g.resolution);\n";
         match &mix_input {
-            Some(input) => post += &format!("    return mix(textureSample({input}, smp, v.uv), c, clamp(amount, 0.0, 1.0));\n}}\n"),
+            Some(input) => post += &format!("    if amount >= 1.0 {{ return c; }}\n    return mix(textureSampleLevel({input}, smp, v.uv, 0.0), c, amount);\n}}\n"),
             None if fade => post += "    return c * clamp(opacity, 0.0, 1.0);\n}\n",
             None => post += "    return c;\n}\n",
         }
@@ -541,7 +541,8 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         )
         .unwrap();
         assert_eq!(node.params.last().map(|p| p.id.as_str()), Some("amount"));
-        assert!(node.wgsl.contains("mix(textureSample(src, smp, v.uv), c, clamp(amount, 0.0, 1.0))"));
+        assert!(node.wgsl.contains("mix(textureSampleLevel(src, smp, v.uv, 0.0), c, amount)"));
+        assert!(node.wgsl.contains("if amount >= 1.0 { return c; }"));
         assert!(node.wgsl.contains("if amount <= 0.0 { return textureSampleLevel(src, smp, v.uv, 0.0); }"), "bypassed: not run");
         node.validate().unwrap();
     }
