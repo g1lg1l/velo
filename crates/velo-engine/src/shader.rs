@@ -259,6 +259,60 @@ const PAST_FRAME: &str = "fn past_frame(uv: vec2f, n: f32) -> vec4f {
 ";
 
 impl ShaderNode {
+    /// Compose only the built-ins admitted by fusion::Cache. Keep the original
+    /// entry logic for the head, including bypass, opacity and all map inputs.
+    pub(crate) fn fused(names: &[&str], stages: &[&Self]) -> Option<Self> {
+        let mut shader = stages[0].clone();
+        let count: usize = stages.iter().map(|s| s.params.len()).sum();
+        let entry = "@fragment\nfn velo_fs(v: VeloVertex) -> @location(0) vec4<f32>";
+        let (pre, body) = shader.wgsl.split_once(entry)?;
+        let mut module = pre.replace(&format!("v: array<vec4<f32>, {}>", shader.params.len()), &format!("v: array<vec4<f32>, {count}>"));
+        module += &format!("fn velo_head(v: VeloVertex) -> vec4f {body}\n");
+        let mut fragment = format!("{entry} {{\n    var pixel = velo_head(v);\n");
+        for (i, (&name, stage)) in names.iter().zip(stages).enumerate().skip(1) {
+            // Inline the same source that draws the individual card. Reject
+            // spatial sampling or new bindings instead of guessing at their UVs.
+            let source = BUILTINS.iter().find(|(id, _)| *id == name)?.1.split_once("*/")?.1;
+            let (helpers, body) = source.split_once("fn main_image(uv: vec2f, px: vec2f) -> vec4f {")?;
+            let body = body.replace("textureSample(src, smp, uv)", "input_pixel");
+            if body.contains("texture") || !body.contains("input_pixel") || helpers.contains("texture") {
+                return None;
+            }
+            // Color and Output share hue_rotate. A repeated stage needs
+            // its helper definitions only once.
+            if let Some(start) = helpers.find("fn ")
+                && let Some(end) = helpers.rfind('}')
+                && !module.contains(&helpers[start..=end])
+            {
+                module += helpers;
+            }
+            module += &format!("fn velo_grade_{i}(input_pixel: vec4f, uv: vec2f) -> vec4f {{\n");
+            let mut amount = None;
+            for param in &stage.params {
+                let value = param.ty.read(shader.params.len());
+                if param.id == "amount" {
+                    amount = Some(value);
+                } else {
+                    module += &format!("    let {} = {value};\n", param.id);
+                }
+                shader.params.push(param.clone());
+            }
+            module += &body;
+            // Each removed intermediate was RGBA16Float. Round before the
+            // next operation, particularly important for posterization.
+            fragment += "    pixel = quantizeToF16(pixel);\n";
+            let apply = format!("velo_grade_{i}(pixel, v.uv)");
+            if let Some(a) = amount {
+                fragment += &format!("    if {a} >= 1.0 {{ pixel = {apply}; }} else if {a} > 0.0 {{ pixel = mix(pixel, {apply}, {a}); }}\n");
+            } else {
+                fragment += &format!("    pixel = {apply};\n");
+            }
+        }
+        shader.name = names.join(" + ");
+        shader.wgsl = module + &fragment + "    return pixel;\n}\n";
+        Some(shader)
+    }
+
     /// Reads the header and wraps the file. Doesn't compile it: see [`ShaderNode::validate`].
     pub fn parse(source: &str) -> Result<ShaderNode, ShaderError> {
         let body = source.trim_start();
@@ -415,7 +469,7 @@ impl ShaderNode {
     pub fn validate(&self) -> Result<naga::Module, ShaderError> {
         let at = |line: Option<usize>| line.map(|l| l.saturating_sub(self.preamble_lines)).filter(|&l| l > 0);
         let module = naga::front::wgsl::parse_str(&self.wgsl).map_err(|e| ShaderError { line: at(e.location(&self.wgsl).map(|l| l.line_number as usize)), message: e.message().to_string() })?;
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32)
             .validate(&module)
             .map_err(|e| ShaderError { line: at(e.location(&self.wgsl).map(|l| l.line_number as usize)), message: e.as_inner().to_string() })?;
         Ok(module)

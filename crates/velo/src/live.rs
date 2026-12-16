@@ -794,7 +794,9 @@ impl Live {
             return Some(NodeRate { fps: self.rates.signals, limited: false, cached: false });
         }
         let n = self.edited(node)?;
-        Some(NodeRate { fps: *self.rates.fps.get(n)?, limited: self.rates.limited == Some(n), cached: self.rates.cached })
+        let fps = *self.rates.fps.get(n)?;
+        let cached = self.rates.cached || self.rates.cached_nodes.get(n).copied().unwrap_or(false);
+        Some(NodeRate { fps, limited: self.rates.limited == Some(n), cached })
     }
 
     /// What a node of the edited scene cost the GPU lately, in ms, where the GPU says.

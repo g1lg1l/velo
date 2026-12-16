@@ -4,6 +4,7 @@
 
 pub mod compile;
 pub mod effects;
+mod fusion;
 pub mod gpu;
 pub mod hap;
 pub mod input;

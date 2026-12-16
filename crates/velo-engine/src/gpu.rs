@@ -219,12 +219,17 @@ pub fn switch_shows(value: f32, count: f32, fade: f32) -> [Option<usize>; 2] {
 }
 
 /// One node of a graph to run: which program, and which node feeds each of its inputs.
+#[derive(Clone)]
 pub struct NodeSpec {
     pub program: usize,
     pub inputs: Vec<Option<usize>>,
 }
 
 struct RunNode {
+    /// Intermediate member of a fused draw. Only the card needs its own pass.
+    preview_only: bool,
+    /// Original parameter layout and slice in the combined uniform.
+    fused: Option<(usize, wgpu::Buffer, u64)>,
     program: usize,
     params: wgpu::Buffer,
     /// One texture, or two for feedback (written alternately).
@@ -272,9 +277,13 @@ struct Past {
 pub const MAX_TIMED: usize = 96;
 
 /// Only compiled scenes can recycle targets: public runners let callers read any node.
+#[derive(Default)]
 pub(crate) struct Targets {
     pub keep: Vec<bool>,
     pub half: Vec<bool>,
+    pub groups: Vec<crate::fusion::Group>,
+    pub motion: Vec<Option<Vec<usize>>>,
+    pub still: Vec<bool>,
 }
 
 /// Each slot is live through the last consumer, including unused ports in a bind group.
@@ -313,8 +322,163 @@ fn target_slots(nodes: &[NodeSpec], order: &[usize], feedback: &[bool], policy: 
     slots
 }
 
+/// Prefer dedicated slots for static branch ends when they fit the existing
+/// pool. Compare peak storage on the compiler thread.
+fn schedule(nodes: &[NodeSpec], physical: &[NodeSpec], order: &mut Vec<usize>, feedback: &[bool], policy: &Targets, cards: &[bool]) -> Vec<usize> {
+    let allocate = |order: &[usize], pins: &[bool]| {
+        let own: Vec<_> = (0..nodes.len()).map(|n| feedback[n] || cards[n] || pins[n]).collect();
+        let slots = target_slots(physical, order, &own, policy);
+        let mut weights = vec![0; nodes.len()];
+        for (n, &s) in slots.iter().enumerate() {
+            weights[s] = if cards[n] {
+                0
+            } else if policy.half[n] {
+                1
+            } else {
+                4
+            };
+        }
+        (slots, weights.iter().sum::<usize>())
+    };
+    let mut pins = vec![false; nodes.len()];
+    let (mut slots, mut cost) = allocate(order, &pins);
+    if feedback.contains(&true) || policy.motion.is_empty() {
+        return slots;
+    }
+    // Visit each input branch to completion, shortening the lifetime of
+    // temporaries compared with interleaving every layer at each depth.
+    let mut sequential = Vec::with_capacity(nodes.len());
+    let mut seen = vec![false; nodes.len()];
+    let mut stack = Vec::new();
+    for &root in order.iter().rev() {
+        stack.push((root, false));
+        while let Some((n, done)) = stack.pop() {
+            if done {
+                sequential.push(n);
+            } else if !std::mem::replace(&mut seen[n], true) {
+                stack.push((n, true));
+                stack.extend(nodes[n].inputs.iter().rev().flatten().map(|&i| (i, false)));
+            }
+        }
+    }
+    let (alternative, weight) = allocate(&sequential, &pins);
+    if weight <= cost {
+        *order = sequential;
+        slots = alternative;
+        cost = weight;
+    }
+    let mut still = policy.still.clone();
+    for &n in order.iter() {
+        let inputs = &nodes[n].inputs;
+        let multi = inputs.iter().flatten().count() > 1;
+        let moving = !still[n];
+        for &src in inputs.iter().flatten() {
+            if still[src] && (multi || moving) && !cards[src] {
+                pins[src] = true;
+            }
+            still[n] &= still[src];
+        }
+    }
+    if pins.contains(&true) {
+        let (pinned, weight) = allocate(order, &pins);
+        if weight <= cost {
+            return pinned;
+        }
+    }
+    slots
+}
+
+/// A clean branch ends at a texture still containing its result. Other
+/// intermediate slots can have been recycled any number of times.
+struct BranchCache {
+    motion: Vec<Option<Vec<usize>>>,
+    previous: Vec<Vec<[f32; 4]>>,
+    roots: Vec<bool>,
+    slots: Vec<usize>,
+    retained: Vec<bool>,
+    stable: Vec<bool>,
+    ready: Vec<bool>,
+    claimed: Vec<bool>,
+    demand: Vec<bool>,
+}
+
+impl BranchCache {
+    fn new(policy: Targets, nodes: &[NodeSpec], programs: &[Program], order: &[usize], slots: Vec<usize>, cards: &[bool]) -> Option<Self> {
+        if policy.motion.is_empty() || !policy.keep.contains(&true) {
+            return None;
+        }
+        let count = nodes.len();
+        let mut retained = vec![false; count];
+        let mut taken = vec![false; count];
+        for &n in order.iter().rev() {
+            if !std::mem::replace(&mut taken[slots[n]], true) && !cards[n] && !policy.keep[n] && policy.motion[n].is_some() {
+                retained[n] = true;
+            }
+        }
+        if !retained.contains(&true) {
+            return None;
+        }
+        let previous = nodes.iter().map(|n| vec![[0.; 4]; programs[n.program].node.params.len()]).collect();
+        Some(Self { motion: policy.motion, previous, roots: policy.keep, slots, retained, stable: vec![false; count], ready: vec![false; count], claimed: vec![false; count], demand: vec![false; count] })
+    }
+
+    /// Propagate changes forward, then demand backward. Only the last writer
+    /// of a slot can be cached. A draw on another branch may still need that
+    /// slot, in which case we fall back to the full draw.
+    fn prune(&mut self, order: &[usize], inputs: &[Vec<Option<usize>>], mods: &[crate::Modulator], awake: &mut [bool]) -> bool {
+        let mut prime = false;
+        let mut any = false;
+        for &n in order {
+            let values = mods[n].current();
+            let same = self.previous[n] == values;
+            if !same {
+                self.previous[n].copy_from_slice(values);
+            }
+            let stable = awake[n] && same && self.motion[n].as_ref().is_some_and(|indices| indices.iter().all(|&p| values[p][..2] == [0., 0.])) && inputs[n].iter().flatten().all(|&src| self.stable[src]);
+            // After a change, capture the individual cards once before skipping.
+            self.ready[n] = self.retained[n] && stable && self.stable[n];
+            prime |= self.retained[n] && stable && !self.stable[n];
+            self.stable[n] = stable;
+            any |= self.ready[n];
+        }
+        if !any {
+            return prime;
+        }
+        // Preserve the requested roots, including the occasional refresh
+        // of a disconnected card. Never wake a dormant input of a switch.
+        self.demand.copy_from_slice(awake);
+        for &n in order {
+            if awake[n] {
+                for &src in inputs[n].iter().flatten() {
+                    self.demand[src] = self.roots[src];
+                }
+            }
+        }
+        self.claimed.fill(false);
+        for &n in order.iter().rev() {
+            if !self.demand[n] {
+                continue;
+            }
+            if self.ready[n] {
+                self.demand[n] = false;
+                self.claimed[self.slots[n]] = true;
+            } else {
+                if self.claimed[self.slots[n]] {
+                    return prime;
+                }
+                for &src in inputs[n].iter().flatten() {
+                    self.demand[src] = awake[src];
+                }
+            }
+        }
+        awake.copy_from_slice(&self.demand);
+        prime
+    }
+}
+
 /// A graph ready to render frames, with its textures allocated and bind groups built.
 pub struct Runner {
+    branches: Option<BranchCache>,
     pub(crate) reuse: Option<crate::compile::FrameReuse>,
     target_bytes: u64,
     /// One backup only while a shared pass is rate-limited.
@@ -346,12 +510,31 @@ impl Runner {
 
     pub(crate) fn with_targets(device: &wgpu::Device, programs: &[Program], nodes: &[NodeSpec], media: &[(usize, wgpu::TextureView)], size: [u32; 2], wave: &wgpu::TextureView, policy: Option<Targets>) -> Result<Self, String> {
         let feedback: Vec<bool> = nodes.iter().map(|n| programs.get(n.program).is_some_and(|p| p.node.feedback)).collect();
-        let order = topological(nodes, &feedback)?;
+        let mut order = topological(nodes, &feedback)?;
         let buffer = |label, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let globals = buffer("globals", (GLOBAL_FLOATS * 4) as u64);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let black = texture(device, [1, 1]);
-        let slots = policy.as_ref().map_or_else(|| (0..nodes.len()).collect(), |p| target_slots(nodes, &order, &feedback, p));
+        let mut physical = nodes.to_vec();
+        let mut cards = vec![false; nodes.len()];
+        let mut slices = vec![None; nodes.len()];
+        if let Some(policy) = &policy {
+            for group in &policy.groups {
+                let first = group.nodes[0];
+                let last = *group.nodes.last().unwrap();
+                // Both the head card and the full-size tail bind the original
+                // inputs. Their storage must survive through the tail.
+                physical[last] = NodeSpec { program: group.program, inputs: nodes[first].inputs.clone() };
+                let params = buffer("fused params", (programs[group.program].node.params.len() * 16) as u64);
+                let mut offset = 0;
+                for &n in &group.nodes {
+                    cards[n] = n != last;
+                    slices[n] = Some((nodes[n].program, params.clone(), offset));
+                    offset += (programs[nodes[n].program].node.params.len() * 16) as u64;
+                }
+            }
+        }
+        let slots = policy.as_ref().map_or_else(|| (0..nodes.len()).collect(), |p| schedule(nodes, &physical, &mut order, &feedback, p, &cards));
         let mut uses = vec![0; nodes.len()];
         for &slot in &slots {
             uses[slot] += 1;
@@ -364,9 +547,15 @@ impl Runner {
         let mut targets = Vec::with_capacity(nodes.len());
         let mut pool = vec![None; nodes.len()];
         let mut target_bytes = 0;
-        for (n, spec) in nodes.iter().enumerate() {
+        for (n, spec) in physical.iter().enumerate() {
             let program = programs.get(spec.program).ok_or_else(|| format!("no program {}", spec.program))?;
-            let extent = if policy.as_ref().is_some_and(|p| p.half[n]) { size.map(|x| x.div_ceil(2)) } else { size };
+            let extent = if cards[n] {
+                crate::runtime::THUMB
+            } else if policy.as_ref().is_some_and(|p| p.half[n]) {
+                size.map(|x| x.div_ceil(2))
+            } else {
+                size
+            };
             let mut allocate = || {
                 target_bytes += u64::from(extent[0]) * u64::from(extent[1]) * 8;
                 texture(device, extent)
@@ -380,9 +569,12 @@ impl Runner {
         // what node `n` shows after a frame of parity `p`
         let shown = |n: usize, p: usize| &targets[n][p % targets[n].len()];
         let mut run = Vec::with_capacity(nodes.len());
-        for (n, spec) in nodes.iter().enumerate() {
+        for (n, spec) in physical.iter().enumerate() {
             let program = &programs[spec.program];
-            let params = buffer("params", (program.node.params.len().max(1) * 16) as u64);
+            let params = match &slices[n] {
+                Some((_, combined, _)) if !cards[n] => combined.clone(),
+                _ => buffer("params", (program.node.params.len().max(1) * 16) as u64),
+            };
             let first = |p: usize| spec.inputs.first().copied().flatten().map_or(&black, |from| shown(from, p));
             let past = record.as_ref().filter(|_| program.node.history).map(|record| {
                 let ring = device.create_texture(&wgpu::TextureDescriptor {
@@ -486,12 +678,43 @@ impl Runner {
                 target_bytes += u64::from(crate::runtime::THUMB.iter().product::<u32>()) * 8;
                 (texture(device, crate::runtime::THUMB), group)
             });
-            run.push(RunNode { shared, card, program: spec.program, params, targets: Vec::new(), buffers, groups, sim, alive: [PARTICLES.into(), PARTICLES.into()], mesh, past: past.map(|p| p.0) });
+            run.push(RunNode {
+                preview_only: cards[n],
+                fused: slices[n].take(),
+                shared,
+                card,
+                program: spec.program,
+                params,
+                targets: Vec::new(),
+                buffers,
+                groups,
+                sim,
+                alive: [PARTICLES.into(), PARTICLES.into()],
+                mesh,
+                past: past.map(|p| p.0),
+            });
         }
         for (node, views) in run.iter_mut().zip(targets) {
             node.targets = views;
         }
-        Ok(Self { reuse: None, target_bytes, held: None, cards_due: false, list_images: Default::default(), size, globals, nodes: run, inputs: nodes.iter().map(|n| n.inputs.clone()).collect(), order, frame: 0, record, sampler, black })
+        let branches = policy.filter(|_| !feedback.contains(&true)).and_then(|p| BranchCache::new(p, nodes, programs, &order, slots, &cards));
+        Ok(Self {
+            branches,
+            reuse: None,
+            target_bytes,
+            held: None,
+            cards_due: false,
+            list_images: Default::default(),
+            size,
+            globals,
+            nodes: run,
+            inputs: nodes.iter().map(|n| n.inputs.clone()).collect(),
+            order,
+            frame: 0,
+            record,
+            sampler,
+            black,
+        })
     }
 
     /// The file `node` reads as its first input from the next frame on (a Media List's slot
@@ -544,8 +767,8 @@ impl Runner {
     /// Sets a node's parameter values (one vec4 per parameter, in header order).
     pub fn set_params(&self, queue: &wgpu::Queue, programs: &[Program], node: usize, values: &[[f32; 4]]) {
         let n = &self.nodes[node];
-        let shader = &programs[n.program].node;
-        queue.write_buffer(&n.params, 0, &shader.param_bytes(values));
+        let shader = &programs[n.fused.as_ref().map_or(n.program, |f| f.0)].node;
+        self.write_params(queue, node, &shader.param_bytes(values));
         if n.sim.is_some()
             && let Some(count) = shader.params.iter().position(|p| p.id == "count").and_then(|i| values.get(i))
         {
@@ -587,7 +810,18 @@ impl Runner {
 
     /// Writes a node's parameter buffer as it is (what [`crate::Modulator`] computed).
     pub fn write_params(&self, queue: &wgpu::Queue, node: usize, bytes: &[u8]) {
-        queue.write_buffer(&self.nodes[node].params, 0, bytes);
+        self.write_values(queue, node, 0, bytes);
+    }
+
+    fn write_values(&self, queue: &wgpu::Queue, node: usize, start: u64, bytes: &[u8]) {
+        let n = &self.nodes[node];
+        if let Some((_, combined, offset)) = &n.fused {
+            queue.write_buffer(combined, offset + start, bytes);
+            if !n.preview_only {
+                return;
+            }
+        }
+        queue.write_buffer(&n.params, start, bytes);
     }
 
     /// Writes one parameter (its index in the header) of a node, after what else wrote them.
@@ -597,7 +831,7 @@ impl Runner {
         for (chunk, x) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(value) {
             *chunk = x.to_ne_bytes();
         }
-        queue.write_buffer(&self.nodes[node].params, param as u64 * 16, &bytes);
+        self.write_values(queue, node, param as u64 * 16, &bytes);
     }
 
     /// Unique color targets, cards and persistent shader state, before driver overhead.
@@ -617,6 +851,17 @@ impl Runner {
             }
         }
         bytes
+    }
+
+    pub(crate) fn prune_branches(&mut self, mods: &[crate::Modulator], awake: Option<&mut [bool]>) -> bool {
+        let Some(cache) = &mut self.branches else {
+            return false;
+        };
+        let Some(mask) = awake else {
+            cache.stable.fill(false);
+            return false;
+        };
+        cache.prune(&self.order, &self.inputs, mods, mask)
     }
 
     /// On leaving whole-frame reuse there may be no backup yet. Draw the
@@ -669,6 +914,9 @@ impl Runner {
         let parity = (self.frame % 2) as usize;
         for &n in &self.order {
             let node = &self.nodes[n];
+            if node.preview_only && !self.cards_due {
+                continue;
+            }
             let program = &programs[node.program];
             let target = &node.targets[parity % node.targets.len()];
             let held = self.held.as_ref().filter(|h| h.0 == n).map(|h| h.1.texture());
@@ -782,7 +1030,7 @@ impl Runner {
     /// Repeating the last picture is safe only for a single persistent output with no history.
     pub(crate) fn repeatable(&self, n: usize) -> bool {
         let node = &self.nodes[n];
-        node.targets.len() == 1 && node.buffers.is_empty() && node.sim.is_none() && node.past.is_none()
+        !node.preview_only && node.targets.len() == 1 && node.buffers.is_empty() && node.sim.is_none() && node.past.is_none()
     }
 
     /// The nodes a frame needs: those `roots` read through, where `reads(n, i)` says whether
@@ -1090,10 +1338,153 @@ mod tests {
     }
 
     #[test]
+    fn fused_grades_match_full_passes_including_edits_and_bypass() {
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let wave = wave_texture(&device);
+        let compiler = crate::Compiler::new(device.clone(), queue.clone(), wave.clone());
+        for head in ["transform", "blur", "kaleido", "gradient"] {
+            let names = ["gradient", head, "color", "levels", "channels", "opacity", "color", "output"];
+            let mut scene = velo_core::Scene::default();
+            let start = usize::from(head == "gradient");
+            for (i, &id) in names[start..].iter().enumerate() {
+                scene.nodes.push(velo_core::Node { id: format!("n{i}"), kind: format!("velo.{id}"), ..Default::default() });
+                if i > 0 {
+                    scene.edges.push(velo_core::Edge { from: (format!("n{}", i - 1), 0), to: (format!("n{i}"), 0) });
+                }
+            }
+            compiler.build(1, scene, [256, 144]);
+            let built = compiler.built.recv().unwrap().1.unwrap();
+            let g = *built.graph;
+            let mut combined = g.runner;
+            let out = g.output.unwrap();
+            assert!(combined.nodes[out - 1].preview_only, "{head}: no fusion");
+            let mut programs = Vec::new();
+            for shader in &built.shaders {
+                programs.push(Program::new(&device, shader.clone()).unwrap());
+            }
+            let specs: Vec<_> = built.plan.inputs.into_iter().enumerate().map(|(program, inputs)| NodeSpec { program, inputs }).collect();
+            let mut separate = Runner::new(&device, &programs, &specs, &[], [256, 144], &wave).unwrap();
+            assert!(combined.picture_bytes() < separate.picture_bytes() / 2);
+            for (k, amount) in [1., 0.35, 0.].into_iter().enumerate() {
+                for (i, shader) in built.shaders.iter().enumerate() {
+                    let values = shader.values(|id| {
+                        let v = match id {
+                            "amount" => amount,
+                            "brightness" => 0.035,
+                            "hue" => 0.076,
+                            "opacity" => 0.92,
+                            "contrast" => 0.87,
+                            "gamma" => 0.94,
+                            "curve" => 0.17,
+                            "exposure" => 0.12,
+                            "spin" => 0.04,
+                            "music" => 0.3,
+                            _ => return None,
+                        };
+                        Some([v, 0., 0., 0.])
+                    });
+                    separate.set_params(&queue, &programs, i, &values);
+                    combined.set_params(&queue, &g.programs, i, &values);
+                }
+                for n in [out - 1, out] {
+                    separate.write_param(&queue, n, 0, [0.09, 0., 0., 0.]);
+                    combined.write_param(&queue, n, 0, [0.09, 0., 0., 0.]);
+                }
+                let globals = [k as f32, 0.016, 0., 16. / 9., 120., 0., 0., 0.6];
+                combined.prepare_frame(&device, k == 0, None);
+                draw(&device, &queue, &mut combined, &g.programs, &globals);
+                draw(&device, &queue, &mut separate, &programs, &globals);
+                let actual = read(&device, &queue, &combined, out);
+                let expected = read(&device, &queue, &separate, out);
+                let error = actual.iter().zip(expected).map(|(&a, b)| (half(a) - half(b)).abs()).fold(0., f32::max);
+                assert!(error < 1. / 255., "{head}, amount {amount}: {error}");
+                if k == 0 {
+                    let card = combined.card(out - 1).texture();
+                    assert_eq!(card.width(), crate::runtime::THUMB[0]);
+                    assert!(read_texture(&device, &queue, card).iter().any(|&v| half(v) > 0.1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn static_branch_reuses_its_picture_until_an_input_changes() {
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let wave = wave_texture(&device);
+        let compiler = crate::Compiler::new(device.clone(), queue.clone(), wave);
+        let mut scene = velo_core::Scene::default();
+        for (i, id) in ["gradient", "blur", "blur", "blur", "noise", "blur", "blur", "blur", "blend", "output"].iter().enumerate() {
+            scene.nodes.push(velo_core::Node { id: format!("n{i}"), kind: format!("velo.{id}"), ..Default::default() });
+        }
+        scene.nodes[4].params.insert("evolve".into(), [0.5, 0., 0., 0.]);
+        scene.nodes[8].params.insert("opacity".into(), [0.5, 0., 0., 0.]);
+        for (a, b, port) in [(0, 1, 0), (1, 2, 0), (2, 3, 0), (4, 5, 0), (5, 6, 0), (6, 7, 0), (3, 8, 0), (7, 8, 1), (8, 9, 0)] {
+            scene.edges.push(velo_core::Edge { from: (format!("n{a}"), 0), to: (format!("n{b}"), port) });
+        }
+        compiler.build(1, scene, [256, 144]);
+        let built = compiler.built.recv().unwrap().1.unwrap();
+        let mut g = *built.graph;
+        let mut pictures = Vec::new();
+        for frame in 0..8 {
+            if frame == 4 {
+                let red = built.shaders[0].values(|id| id.starts_with("color").then_some([1., 0., 0., 1.]));
+                g.mods[0].set_base(&red);
+                g.runner.write_params(&queue, 0, g.mods[0].base_bytes());
+            }
+            if frame == 7 {
+                let scroll = built.shaders[0].values(|id| (id == "scroll").then_some([0.3, 0., 0., 0.]));
+                g.mods[0].set_base(&scroll);
+                g.runner.write_params(&queue, 0, g.mods[0].base_bytes());
+            }
+            let mut awake = [true; 10];
+            // A sleeping second branch stays asleep while the first is cached.
+            if frame == 3 {
+                awake[4..8].fill(false);
+            }
+            let prime = g.runner.prune_branches(&g.mods, Some(&mut awake));
+            assert_eq!(awake[..4], [!matches!(frame, 2 | 3 | 6); 4], "frame {frame}");
+            assert_eq!(awake[4..8], [frame != 3; 4]);
+            assert!(awake[8..].iter().all(|&a| a));
+            g.runner.prepare_frame(&device, prime, None);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            g.runner.render_timed(&queue, &mut encoder, &g.programs, &[frame as f32, 0.016, 0., 16. / 9.], None, Some(&awake));
+            queue.submit([encoder.finish()]);
+            pictures.push(read(&device, &queue, &g.runner, 3));
+        }
+        assert_eq!(pictures[0], pictures[3]);
+        assert_ne!(pictures[3], pictures[4]);
+        assert_eq!(pictures[4], pictures[6]);
+        assert_ne!(pictures[6], pictures[7]);
+    }
+
+    #[test]
+    fn fusion_stops_at_fanout_probe_and_half_resolution_boundaries() {
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let compiler = crate::Compiler::new(device.clone(), queue, wave_texture(&device));
+        let mut scene = velo_core::Scene::default();
+        for (i, id) in ["noise", "color", "opacity", "blur", "color", "output", "levels", "probe"].iter().enumerate() {
+            scene.nodes.push(velo_core::Node { id: format!("n{i}"), kind: format!("velo.{id}"), ..Default::default() });
+        }
+        // Color feeds two effects, Opacity also feeds a signal probe.
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (1, 6), (2, 7)] {
+            scene.edges.push(velo_core::Edge { from: (format!("n{a}"), 0), to: (format!("n{b}"), 0) });
+        }
+        compiler.build_scaled(1, scene, [256, 144], true);
+        let built = compiler.built.recv().unwrap().1.unwrap();
+        let runner = &built.graph.runner;
+        assert!(!runner.nodes[1].preview_only);
+        assert!(!runner.nodes[2].preview_only);
+        assert!(!runner.nodes[3].preview_only);
+        assert_eq!(runner.output(3).texture().width(), 128);
+        assert!(runner.nodes[4].preview_only);
+        assert_eq!(runner.output(built.graph.output.unwrap()).texture().width(), 256);
+    }
+
+    #[test]
     fn slots_keep_fanout_probes_and_back_edges_alive() {
         let node = |inputs: &[usize]| NodeSpec { program: 0, inputs: inputs.iter().copied().map(Some).collect() };
         let nodes = [node(&[]), node(&[0]), node(&[1]), node(&[2, 0]), node(&[3]), node(&[4])];
-        let policy = Targets { keep: vec![false, true, false, false, false, true], half: vec![false; 6] };
+        let policy = Targets { keep: vec![false, true, false, false, false, true], half: vec![false; 6], ..Default::default() };
         let slots = target_slots(&nodes, &[0, 1, 2, 3, 4, 5], &[false; 6], &policy);
         assert!(slots[1..4].iter().all(|&s| s != slots[0]));
         assert!(slots[2..].iter().all(|&s| s != slots[1]));
@@ -1113,7 +1504,7 @@ mod tests {
         let size = [256, 144];
         let wave = wave_texture(&device);
         let mut original = Runner::new(&device, &programs, &nodes, &[], size, &wave).unwrap();
-        let create = |half| Runner::with_targets(&device, &programs, &nodes, &[], size, &wave, Some(Targets { keep: vec![false, false, false, true], half: vec![false, half, false, false] })).unwrap();
+        let create = |half| Runner::with_targets(&device, &programs, &nodes, &[], size, &wave, Some(Targets { keep: vec![false, false, false, true], half: vec![false, half, false, false], ..Default::default() })).unwrap();
         let mut shared = create(false);
         let half = create(true);
         assert_eq!(half.output(1).texture().width(), 128);
@@ -1142,7 +1533,7 @@ mod tests {
         let nodes: Vec<_> = (0..programs.len()).map(|i| NodeSpec { program: i, inputs: if i == 0 { vec![] } else { vec![Some(i - 1)] } }).collect();
         let wave = wave_texture(&device);
         let mut a = Runner::new(&device, &programs, &nodes, &[], [256, 144], &wave).unwrap();
-        let mut b = Runner::with_targets(&device, &programs, &nodes, &[], [256, 144], &wave, Some(Targets { keep: vec![false, false, false, false, false, false, true], half: vec![false; 7] })).unwrap();
+        let mut b = Runner::with_targets(&device, &programs, &nodes, &[], [256, 144], &wave, Some(Targets { keep: vec![false, false, false, false, false, false, true], half: vec![false; 7], ..Default::default() })).unwrap();
         for r in [&mut a, &mut b] {
             for (i, p) in programs.iter().enumerate() {
                 r.set_params(&queue, &programs, i, &p.node.values(|_| None));

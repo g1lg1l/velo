@@ -417,6 +417,8 @@ pub struct NodeRates {
     pub fps: Vec<f32>,
     /// A complete output was reused for this entire measurement window.
     pub cached: bool,
+    /// Needed throughout the window but served by retained branch results.
+    pub cached_nodes: Vec<bool>,
     pub signals: f32,
     pub limited: Option<usize>,
 }
@@ -1398,6 +1400,16 @@ impl Thread {
                 }
                 let mut hold = if *key == edit { rates.limited } else { None };
                 let plan = g.runner.reuse.as_mut().map_or(FramePlan::Draw, |r| r.check(&g.mods, awake.as_ref().is_some_and(|mask| mask.iter().all(|&a| a)), hold));
+                if *key == edit
+                    && let Some(mask) = &awake
+                {
+                    rates.required.resize(mask.len(), true);
+                    for (needed, &active) in rates.required.iter_mut().zip(mask) {
+                        *needed &= active;
+                    }
+                }
+                let branches = plan == FramePlan::Draw && hold.is_none();
+                let prime_cards = g.runner.prune_branches(&g.mods, awake.as_deref_mut().filter(|_| branches));
                 let mut repeat = plan == FramePlan::Ready && hold.is_none();
                 if *key == edit {
                     if let (Some(n), Some(mask)) = (hold, &mut awake) {
@@ -1462,7 +1474,7 @@ impl Thread {
                     }
                 }
                 if !repeat {
-                    let cards = plan == FramePlan::Prime || (*key == edit && now - last_thumbs >= THUMBS_EVERY);
+                    let cards = prime_cards || plan == FramePlan::Prime || (*key == edit && now - last_thumbs >= THUMBS_EVERY);
                     g.runner.prepare_frame(&self.device, cards, hold.filter(|_| plan == FramePlan::Draw));
                     g.runner.render_timed(&self.queue, &mut encoder, &g.programs, &globals, set, awake.as_deref());
                 }
@@ -1737,6 +1749,7 @@ fn thumb_rows(nodes: usize) -> u32 {
 struct RateWindow {
     since: Instant,
     draws: Vec<u32>,
+    required: Vec<bool>,
     frames: u32,
     pressure: i8,
     limited: Option<usize>,
@@ -1745,7 +1758,7 @@ struct RateWindow {
 
 impl RateWindow {
     fn new(since: Instant) -> Self {
-        Self { since, draws: Vec::new(), frames: 0, pressure: 0, limited: None, skip: false }
+        Self { since, draws: Vec::new(), required: Vec::new(), frames: 0, pressure: 0, limited: None, skip: false }
     }
 
     fn count(&mut self, nodes: usize, awake: Option<&[bool]>) {
@@ -1787,11 +1800,14 @@ impl RateWindow {
             rates.signals = self.frames as f32 / seconds;
             rates.limited = self.limited;
             rates.cached = self.frames > 0 && !self.draws.is_empty() && self.draws.iter().all(|&n| n == 0);
+            rates.cached_nodes.clear();
+            rates.cached_nodes.extend(self.required.iter().zip(&self.draws).map(|(&needed, &count)| needed && count == 0));
             rates.fps.clear();
             rates.fps.extend(self.draws.iter().map(|&n| n as f32 / seconds));
         }
         self.since = now;
         self.draws.fill(0);
+        self.required.fill(true);
         self.frames = 0;
     }
 }

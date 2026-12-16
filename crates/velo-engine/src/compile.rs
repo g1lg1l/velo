@@ -127,33 +127,35 @@ pub(crate) enum FramePlan {
     Ready,
 }
 
+/// Only known, stateless built-ins can be cached. A custom shader may have
+/// the same name but read any global, the waveform, or a previous frame.
+fn motion_params(code: &Code, shader: &ShaderNode) -> Option<Vec<usize>> {
+    if shader.audio || shader.feedback || shader.history || shader.particles || shader.mesh || !shader.buffers.is_empty() {
+        return None;
+    }
+    let switches: &[&str] = match code {
+        Code::Builtin("noise") => &["speed", "evolve", "audio"],
+        Code::Builtin("gradient") => &["scroll", "audio"],
+        Code::Builtin("shapes") => &["expand", "spin", "audio", "pulse", "wobble", "march"],
+        Code::Builtin("transform") => &["spin", "scroll", "music"],
+        Code::Builtin("kaleido") => &["spin", "music"],
+        Code::Builtin("blur" | "lumablur" | "color" | "edges" | "lookup" | "threshold" | "displace" | "polar") => &["music"],
+        Code::Builtin("output" | "opacity" | "levels" | "crop" | "channels" | "key" | "mask" | "uvmap" | "merge" | "grid" | "blend") => &[],
+        _ => return None,
+    };
+    switches.iter().map(|&id| shader.params.iter().position(|p| p.id == id)).collect()
+}
+
 impl FrameReuse {
     fn new<'a>(nodes: impl Iterator<Item = (&'a Code, &'a ShaderNode)>) -> Option<Self> {
         let mut motion = Vec::new();
         let mut custom = None;
         let mut count = 0;
         for (n, (code, shader)) in nodes.enumerate() {
-            if shader.feedback || shader.history || shader.particles || shader.mesh || !shader.buffers.is_empty() {
-                return None;
-            }
-            // Opt in explicitly. A shader pasted by the user may have any name, even
-            // that of a built-in. File players, simulations and live feeds always run.
-            let switches: &[&str] = match code {
-                Code::Builtin("noise") => &["speed", "evolve", "audio"],
-                Code::Builtin("gradient") => &["scroll", "audio"],
-                Code::Builtin("shapes") => &["expand", "spin", "audio", "pulse", "wobble", "march"],
-                Code::Builtin("transform") => &["spin", "scroll", "music"],
-                Code::Builtin("kaleido") => &["spin", "music"],
-                Code::Builtin("blur" | "lumablur" | "color" | "edges" | "lookup" | "threshold" | "displace" | "polar") => &["music"],
-                Code::Builtin("output" | "opacity" | "levels" | "crop" | "channels" | "key" | "mask" | "uvmap" | "merge" | "grid" | "blend") => &[],
-                Code::Own(_) if custom.is_none() => {
-                    custom = Some(n);
-                    &[]
-                }
-                _ => return None,
-            };
-            for &id in switches {
-                motion.push((n, shader.params.iter().position(|p| p.id == id)?));
+            if matches!(code, Code::Own(_)) && custom.is_none() && !shader.feedback && !shader.history && !shader.mesh && !shader.particles && shader.buffers.is_empty() {
+                custom = Some(n);
+            } else {
+                motion.extend(motion_params(code, shader)?.into_iter().map(|p| (n, p)));
             }
             count += shader.params.len();
         }
@@ -346,6 +348,7 @@ impl Compiler {
             // Shader nodes' programs by their code: a preset in ten scenes, or a scene built
             // again after an edit elsewhere, is compiled once
             let mut by_code = HashMap::new();
+            let mut fusion = crate::fusion::Cache::default();
             while let Ok(job) = rx.recv() {
                 let mut todo = vec![job];
                 for newer in rx.try_iter() {
@@ -356,7 +359,7 @@ impl Compiler {
                 }
                 for (key, scene, size) in todo {
                     // a build that panics is that scene's error: the worker goes on with the next
-                    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build((&device, &queue, &wave), &mut cache, &mut by_code, &mut good, &mut library, &scene, size)));
+                    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build((&device, &queue, &wave), (&mut cache, &mut fusion), &mut by_code, &mut good, &mut library, &scene, size)));
                     if tx.send((key, built.unwrap_or_else(|_| Err("this scene couldn't be built".into())))).is_err() {
                         return;
                     }
@@ -392,7 +395,7 @@ fn cached(device: &wgpu::Device, cache: &mut HashMap<&'static str, Program>, nam
 
 fn build(
     (device, queue, wave): (&wgpu::Device, &wgpu::Queue, &wgpu::TextureView),
-    cache: &mut HashMap<&'static str, Program>,
+    (cache, fusion): (&mut HashMap<&'static str, Program>, &mut crate::fusion::Cache),
     by_code: &mut HashMap<String, Program>,
     good: &mut HashMap<String, Program>,
     library: &mut crate::media::Library,
@@ -505,8 +508,28 @@ fn build(
         keep[n] = true;
     }
     // Preserve the canvas resolution in globals: blur radii remain in output pixels.
-    let half = plan.nodes.iter().enumerate().map(|(n, (_, code))| half_blur && !keep[n] && matches!(code, Code::Builtin("blur"))).collect();
-    let runner = Runner::with_targets(device, &programs, &specs, &views, size, wave, Some(crate::gpu::Targets { keep, half }));
+    let half: Vec<bool> = plan.nodes.iter().enumerate().map(|(n, (_, code))| half_blur && !keep[n] && matches!(code, Code::Builtin("blur"))).collect();
+    let groups = fusion.plan(device, &plan, &specs, &mut programs, &keep, &half);
+    let motion: Vec<_> = plan.nodes.iter().zip(&specs).map(|((_, code), spec)| motion_params(code, &programs[spec.program].node)).collect();
+    // Initial controls only guide texture allocation. Actual reuse checks
+    // the effective parameters, including modulations, every frame.
+    let still = motion
+        .iter()
+        .enumerate()
+        .map(|(n, switches)| {
+            let shader = &programs[specs[n].program].node;
+            let node = scene.node(&plan.nodes[n].0);
+            switches.as_ref().is_some_and(|indices| {
+                indices.iter().all(|&i| {
+                    let p = &shader.params[i];
+                    let value = node.and_then(|node| velo_core::engine_param(scene, node, &p.id)).unwrap_or(p.default);
+                    value[..2] == [0., 0.]
+                })
+            })
+        })
+        .collect();
+    let policy = crate::gpu::Targets { keep, half, groups, motion, still };
+    let runner = Runner::with_targets(device, &programs, &specs, &views, size, wave, Some(policy));
     if let Some(e) = [pollster::block_on(valid.pop()), pollster::block_on(memory.pop())].into_iter().flatten().next() {
         return Err(crate::gpu_error(&e));
     }
@@ -926,7 +949,8 @@ mod tests {
         let (key, built) = compiler.built.recv_timeout(std::time::Duration::from_secs(20)).expect("a build");
         let built = built.expect("it compiles");
         assert_eq!(key, 7);
-        assert_eq!(built.graph.programs.len(), 3, "two kaleidos share one program, then the Output's");
+        let programs: Vec<_> = built.graph.programs.iter().map(|p| p.node.name.as_str()).collect();
+        assert_eq!(programs, ["Noise", "Kaleido", "Output", "kaleido + output"], "one shared Kaleido and the fused final pass");
         assert_eq!((built.graph.runner.len(), built.graph.output), (4, Some(3)));
         assert!(built.graph.mods.iter().all(|m| !m.active()));
         // mappings come with the build
