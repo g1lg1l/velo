@@ -252,6 +252,8 @@ const RESOLUTIONS: [(&str, u32, u32); 9] =
 struct Settings {
     reduce_motion: bool,
     static_grid: bool,
+    /// Cables drawn still: no flow, pulses or signal glow along them (on to start with).
+    static_cables: bool,
     disable_effects: bool,
     /// The theme in use.
     theme: Theme,
@@ -1894,13 +1896,6 @@ impl App {
                     }
                 });
                 kit::hint(ui, &t, tr!("Displays follow their refresh rate. Otherwise the canvas sets the pace."));
-                ui.add_space(t.gap);
-                let label = tr!("Half-resolution Blur");
-                kit::setting(ui, &t, label, "", |ui| kit::switch(ui, &t, &mut self.settings.half_blur, label))
-                    .on_hover_text(tr!("Render intermediate Blur nodes at half width and height. Saves GPU work but can soften detail even at radius zero."));
-                let label = tr!("Adaptive node FPS");
-                kit::setting(ui, &t, label, "", |ui| kit::switch(ui, &t, &mut self.settings.adaptive_nodes, label))
-                    .on_hover_text(tr!("When the live scene you are editing falls behind, repeat the heaviest eligible node every other frame. Requires GPU timings."));
             });
         });
     }

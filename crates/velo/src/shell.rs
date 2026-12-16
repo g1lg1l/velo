@@ -1504,7 +1504,7 @@ impl App {
                             if !query.is_empty() && kit::icon_button(ui, &t, icons::X, tr!("Clear"), false).clicked() {
                                 query.clear();
                             }
-                            ui.add(kit::field(&mut query).hint_text(tr!("Search…")).desired_width(ui.available_width().clamp(60., 212.)));
+                            kit::input(ui, &t, Some(icons::MAGNIFYING_GLASS), &mut query, tr!("Search…"), ui.available_width().clamp(60., 212.));
                         });
                     }
                 });
@@ -1718,32 +1718,43 @@ impl App {
 
     // ---- preferences (floating, not modal) ----------------------------------
 
-    /// Preferences: a modal with its sections down a sidebar (General, Appearance, Audio, AI
-    /// and agents, Control, Code, Updates, About), the picked one on the right.
+    /// Preferences: a modal with its pages down a sidebar, a search box over them, the picked
+    /// page on the right.
     pub fn preferences(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
+            // closed another way than its X: rows elsewhere shouldn't stay lit by an old search
+            if !kit::search_query(ctx).is_empty() {
+                kit::set_search_query(ctx, "");
+            }
             return;
         }
         let t = self.theme.clone();
         let mut window = t.clone();
         window.bg_card = t.bg_panel;
-        let pages = [
-            (icons::GEAR_SIX, tr!("General")),
-            (icons::SPEAKER_HIGH, tr!("Audio")),
-            (icons::ROBOT, tr!("AI and agents")),
-            (icons::BROADCAST, tr!("Control")),
-            (icons::PALETTE, tr!("Appearance")),
-            (icons::INFO, tr!("About")),
-            (icons::KEYBOARD, tr!("Shortcuts")),
+        // each page's name, and the words of its rows the search finds it by
+        // shortcut: the words are listed by hand, so a new row needs its title here to be found
+        let pages: [(&str, &str, Vec<&str>); 8] = [
+            (icons::GEAR_SIX, tr!("General"), vec![tr!("Language"), tr!("Editor for shader files"), tr!("UPDATES"), tr!("Check when Velo starts")]),
+            (icons::PALETTE, tr!("Appearance"), vec![tr!("THEME"), tr!("Stage theme"), tr!("Accent color"), tr!("Interface scale"), tr!("Full node previews"), tr!("Circuit cables"), tr!("Minimap")]),
+            (icons::GAUGE, tr!("Performance"), vec![tr!("Background effects"), tr!("Cable effects"), tr!("Interface effects"), tr!("Reduce motion"), tr!("Half-resolution Blur"), tr!("Adaptive node FPS")]),
+            (icons::SPEAKER_HIGH, tr!("Audio"), vec![tr!("Follow the music's tempo"), tr!("Open System Settings")]),
+            (icons::ROBOT, tr!("AI and agents"), vec!["MCP", tr!("Let agents use Velo"), tr!("AI IMAGE")]),
+            (icons::BROADCAST, tr!("Control"), vec!["OSC", "MIDI", tr!("Listen for OSC"), tr!("Send OSC"), tr!("Light the controllers")]),
+            (icons::KEYBOARD, tr!("Shortcuts"), vec![]),
+            (icons::INFO, tr!("About"), vec![tr!("IF VELO CRASHES"), "GitHub"]),
         ];
+        const SHORTCUTS: usize = 6;
+        let query_key = Id::unique("preferences query");
+        let mut query = ctx.data(|d| d.get_temp::<String>(query_key)).unwrap_or_default();
         let key = Id::unique("preferences page");
         // (VELO_DEMO_PREFS=n: opened on page n, for screenshots)
         let first = std::env::var("VELO_DEMO_PREFS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut page = ctx.data(|d| d.get_temp::<usize>(key)).unwrap_or(first).min(pages.len() - 1);
         let width = (ctx.content_rect().width() - 40.).clamp(320., 884.);
         let height = (ctx.content_rect().height() - t.bar_h - 48.).clamp(280., 672.);
-        let rail = (width * 0.23).clamp(136., 180.);
-        let row_height = ((height - 54.) / pages.len() as f32).min(40.);
+        let rail = (width * 0.23).clamp(150., 196.);
+        let search_h = t.control_h + t.gap * 4.0;
+        let row_height = ((height - 54. - search_h) / pages.len() as f32).min(38.);
         // the page turned to fades in and settles up a few pixels
         let (turned_key, now) = (Id::unique("preferences turned"), ctx.input(|i| i.time));
         let turned = ctx.data(|d| d.get_temp::<f64>(turned_key)).unwrap_or(now - 1.0);
@@ -1752,22 +1763,40 @@ impl App {
         let ((), close) = kit::modal_flush(ctx, &window, "preferences", tr!("Preferences"), width, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                // the sections, down the left
+                // the pages, down the left
                 ui.allocate_ui_with_layout(vec2(rail, height), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_min_size(vec2(rail, height));
                     // darker than the page beside it: the two are told apart by that, not by a line
                     let side = egui::Rect::from_min_size(ui.max_rect().min, vec2(rail, height));
                     ui.painter().rect_filled(side, CornerRadius { sw: t.radius_md, ..CornerRadius::ZERO }, t.bg_base);
                     ui.add_space(t.gap * 2.0);
-                    for i in [0, 4, 1, 2, 3, 6, 5] {
-                        let (icon, label) = pages[i];
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
+                        kit::input(ui, &t, Some(icons::MAGNIFYING_GLASS), &mut query, tr!("Search settings…"), f32::INFINITY);
+                    });
+                    ui.add_space(t.gap * 2.0);
+                    let needle = query.trim().to_lowercase();
+                    let finds = |i: usize| needle.is_empty() || std::iter::once(pages[i].1).chain(pages[i].2.iter().copied()).any(|w| w.to_lowercase().contains(&needle));
+                    // what's typed picks the first page that has it
+                    if !finds(page)
+                        && let Some(first) = (0..pages.len()).find(|&i| finds(i))
+                    {
+                        page = first;
+                    }
+                    let mut shown = 0;
+                    for i in (0..pages.len()).filter(|&i| finds(i)) {
+                        shown += 1;
+                        let (icon, label, _) = pages[i].clone();
                         let r = kit::row_sized(ui, &t, Id::unique(("preferences row", i)), i == page, row_height);
                         let painter = ui.painter();
-                        kit::icon_at(painter, pos2(r.rect.left() + 24.0, r.rect.center().y), icon, 19.0, if i == page { t.accent } else { t.fg_muted });
+                        kit::icon_at(painter, pos2(r.rect.left() + 24.0, r.rect.center().y), icon, 18.0, if i == page { t.accent } else { t.fg_muted });
                         kit::fit_text(painter, pos2(r.rect.left() + 44., r.rect.center().y), Align2::LEFT_CENTER, label, t.body(), if i == page { t.fg_text } else { t.fg_muted }, rail - 50.);
                         if r.clicked() {
                             page = i;
                         }
+                    }
+                    if shown == 0 {
+                        ui.add_space(t.gap);
+                        egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 0)).show(ui, |ui| kit::hint(ui, &t, tr!("No settings match.")));
                     }
                     // which Velo this is, at the foot
                     let foot = pos2(ui.max_rect().left() + 20.0, ui.max_rect().top() + height - 18.0);
@@ -1785,31 +1814,34 @@ impl App {
                         ui.multiply_opacity(k);
                         ui.add_space(8.0 * (1.0 - k));
                         match page {
-                            // General: the language, the theme, motion, the shader editor
-                            0 => {
-                                self.prefs_general(ui, &t);
-                                self.prefs_code(ui, &t);
-                            }
-                            1 => self.prefs_audio(ui, &t),
-                            2 => self.prefs_agents(ui, &t),
-                            3 => self.prefs_osc(ui, &t),
-                            4 => self.prefs_theme(ui, &t),
-                            6 => self.prefs_keys(ui, &t),
-                            // About: which Velo this is, its updates, who makes it
+                            0 => self.prefs_general(ui, &t),
+                            1 => self.prefs_theme(ui, &t),
+                            2 => self.prefs_performance(ui, &t),
+                            3 => self.prefs_audio(ui, &t),
+                            4 => self.prefs_agents(ui, &t),
+                            5 => self.prefs_osc(ui, &t),
+                            SHORTCUTS => self.prefs_keys(ui, &t),
                             _ => self.prefs_about(ui, &t),
                         }
                     });
                 });
             });
         });
-        ctx.data_mut(|d| d.insert_temp(key, page));
+        kit::set_search_query(ctx, query.trim());
+        ctx.data_mut(|d| {
+            d.insert_temp(key, page);
+            d.insert_temp(query_key, if close { String::new() } else { query });
+        });
         if page != was {
             ctx.data_mut(|d| d.insert_temp(turned_key, now));
         }
         if k < 1.0 || page != was {
             ctx.request_repaint();
         }
-        if close || page != 6 {
+        if close {
+            kit::set_search_query(ctx, "");
+        }
+        if close || page != SHORTCUTS {
             ctx.data_mut(|d| d.remove::<String>(Id::unique("capture shortcut")));
         }
         if close {
@@ -1862,27 +1894,26 @@ impl App {
     }
 
     fn prefs_general(&mut self, ui: &mut Ui, t: &Theme) {
-        // each language under its own name, so it's found whatever the current one is
-        kit::page_title(ui, t, icons::GEAR_SIX, tr!("General"), tr!("Choose your language, reduce motion and set up your shader editor."));
-        kit::card(ui, t, tr!("LANGUAGE"), |ui| {
+        kit::page_title(ui, t, icons::GEAR_SIX, tr!("General"), tr!("Language, the shader editor and updates."));
+        kit::card(ui, t, "", |ui| {
+            // each language under its own name, so it's found whatever the current one is
             let current = Lang::ALL.iter().position(|l| *l == self.settings.language).unwrap_or(0);
-            // a list to pick from: it stays one row however many languages there are
-            let r = kit::select(ui, t, Some(icons::TRANSLATE), Lang::ALL[current].name());
-            let picked = kit::choice_menu(ui, t, &r, Some(current), || Lang::ALL.iter().map(|l| l.name()));
+            let picked = kit::setting(ui, t, tr!("Language"), "", |ui| {
+                ui.allocate_ui(vec2(200., t.control_h), |ui| {
+                    // a list to pick from: it stays one row however many languages there are
+                    let r = kit::select(ui, t, Some(icons::TRANSLATE), Lang::ALL[current].name());
+                    kit::choice_menu(ui, t, &r, Some(current), || Lang::ALL.iter().map(|l| l.name()))
+                })
+                .inner
+            });
             if let Some(i) = picked {
                 self.settings.language = Lang::ALL[i];
                 i18n::set(Lang::ALL[i]);
             }
-            ui.add_space(t.pad);
+            kit::divider(ui, t);
+            self.prefs_code(ui, t);
         });
-        kit::card(ui, t, tr!("MOTION"), |ui| {
-            let mut reduce = self.settings.reduce_motion;
-            let detail = tr!("Open panels and menus without transitions. Canvas effects have separate controls in Appearance.");
-            if kit::setting(ui, t, tr!("Reduce motion"), detail, |ui| kit::switch(ui, t, &mut reduce, tr!("Reduce motion"))).changed() {
-                self.settings.reduce_motion = reduce;
-                self.use_theme(ui.ctx(), self.settings.theme.clone());
-            }
-        });
+        self.prefs_updates(ui, t);
     }
 
     /// Preferences → About: who makes Velo, its source, and its sister project, as Ravune's About
@@ -1902,7 +1933,6 @@ impl App {
             });
         });
         ui.add_space(t.pad * 2.0);
-        self.prefs_updates(ui, t);
         kit::card(ui, t, tr!("ABOUT"), |ui| {
             kit::para(ui, t, tr!("Live visuals played by the music."), t.fg_text);
             ui.label(RichText::new(tr!("Made by gilgil")).strong().color(t.accent));
@@ -2013,17 +2043,72 @@ impl App {
 
     fn prefs_theme(&mut self, ui: &mut Ui, t: &Theme) {
         kit::page_title(ui, t, icons::PALETTE, tr!("Appearance"), tr!("Customize the interface. These changes do not affect video output."));
-        kit::card(ui, t, tr!("Interface scale"), |ui| {
-            let current = self.settings.ui_percent.unwrap_or(100);
-            ui.horizontal_wrapped(|ui| {
-                for p in [80, 90, 100, 110, 125, 150] {
-                    if kit::button(ui, t, None, &format!("{p}%"), current == p).clicked() {
-                        self.settings.ui_percent = Some(p);
-                        ui.ctx().set_zoom_factor(p as f32 / 100.);
+        kit::card(ui, t, tr!("THEME"), |ui| {
+            let mut stage = self.settings.stage;
+            let detail = tr!("Dim the interface and previews in dark venues. Toggle with {}.", self.settings.keymap.label("app.stage_theme"));
+            if kit::setting(ui, t, tr!("Stage theme"), &detail, |ui| kit::switch(ui, t, &mut stage, tr!("Stage theme"))).changed() {
+                self.settings.stage = stage;
+                self.use_theme(ui.ctx(), self.settings.theme.clone());
+            }
+            ui.add_space(t.gap);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let current = self.settings.theme.name.clone();
+                let mut picked = None;
+                for theme in Theme::builtins().into_iter().chain(self.settings.themes.iter().cloned()) {
+                    if theme_row(ui, t, &theme, theme.name == current).clicked() {
+                        picked = Some(theme);
                     }
                 }
+                if let Some(theme) = picked {
+                    self.use_theme(ui.ctx(), theme);
+                }
             });
-            kit::hint(ui, t, tr!("Canvas zoom and video resolution stay unchanged."));
+            ui.add_space(t.gap);
+            if !self.settings.stage {
+                let mut theme = Theme::builtins().into_iter().find(|b| b.name == self.settings.theme.name).unwrap_or_else(|| self.settings.theme.clone());
+                let custom = theme.name == "Custom";
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    changed = !self.settings.themes.iter().any(|b| b.name == "Custom") && kit::button(ui, t, Some(icons::PALETTE), tr!("Customize theme"), false).clicked();
+                    if kit::button(ui, t, Some(icons::FOLDER_OPEN), tr!("Import…"), false).clicked() {
+                        self.import_theme(ui.ctx());
+                    }
+                });
+                if custom {
+                    ui.columns(2, |cols| {
+                        for (i, (label, color)) in [
+                            (tr!("Background"), &mut theme.bg_base),
+                            (tr!("Panels"), &mut theme.bg_panel),
+                            (tr!("Cards"), &mut theme.bg_card),
+                            (tr!("Controls"), &mut theme.bg_control),
+                            (tr!("Fields"), &mut theme.bg_field),
+                            (tr!("Borders"), &mut theme.line),
+                            (tr!("Text"), &mut theme.fg_text),
+                            (tr!("Secondary text"), &mut theme.fg_muted),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            cols[i % 2].horizontal(|ui| {
+                                let mut rgb = [color.r(), color.g(), color.b()];
+                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                    *color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    changed = true;
+                                }
+                                ui.label(label);
+                            });
+                        }
+                    });
+                }
+                if changed {
+                    theme.name = "Custom".into();
+                    self.settings.themes.retain(|b| b.name != theme.name);
+                    self.settings.themes.push(theme.clone());
+                    self.use_theme(ui.ctx(), theme);
+                }
+            }
+            ui.add_space(t.pad);
         });
         kit::card(ui, t, tr!("Accent color"), |ui| {
             // Audio In first, followed by Tailwind 500 swatches.
@@ -2067,86 +2152,65 @@ impl App {
                 self.use_theme(ui.ctx(), self.settings.theme.clone());
             }
         });
-        kit::card(ui, t, tr!("Visual effects"), |ui| {
+        kit::card(ui, t, tr!("Interface scale"), |ui| {
+            let current = self.settings.ui_percent.unwrap_or(100);
+            ui.horizontal_wrapped(|ui| {
+                for p in [80, 90, 100, 110, 125, 150] {
+                    if kit::button(ui, t, None, &format!("{p}%"), current == p).clicked() {
+                        self.settings.ui_percent = Some(p);
+                        ui.ctx().set_zoom_factor(p as f32 / 100.);
+                    }
+                }
+            });
+            kit::hint(ui, t, tr!("Canvas zoom and video resolution stay unchanged."));
+        });
+        kit::card(ui, t, tr!("Canvas"), |ui| {
             let mut full = !self.settings.framed_cards;
             if kit::setting(ui, t, tr!("Full node previews"), tr!("Extend the image behind the node title and frame rate."), |ui| kit::switch(ui, t, &mut full, tr!("Full node previews"))).changed() {
                 self.settings.framed_cards = !full;
             }
             kit::divider(ui, t);
+            kit::setting(ui, t, tr!("Circuit cables"), tr!("Draw cables as straight runs with 45° turns instead of soft curves."), |ui| kit::switch(ui, t, &mut self.settings.circuit_cables, tr!("Circuit cables")));
+            kit::divider(ui, t);
+            kit::setting(ui, t, tr!("Minimap"), tr!("A small map of the whole patch in the canvas corner."), |ui| kit::switch(ui, t, &mut self.settings.minimap, tr!("Minimap")));
+        });
+    }
+
+    /// Performance: the canvas' effects, each on to start with and each a saving off, and the
+    /// renderer's shortcuts.
+    fn prefs_performance(&mut self, ui: &mut Ui, t: &Theme) {
+        kit::page_title(ui, t, icons::GAUGE, tr!("Performance"), tr!("Trade eye candy for a lighter, smoother Velo. Your show's output looks the same either way."));
+        kit::card(ui, t, tr!("Effects"), |ui| {
+            kit::callout(ui, t, icons::LIGHTNING, tr!("All effects are on by default. Turning them off frees CPU and GPU for the show, which helps on older computers and large patches."), t.accent);
+            ui.add_space(t.pad);
             let mut reactive = !self.settings.static_grid;
-            if kit::setting(ui, t, tr!("Reactive grid"), tr!("Dots light up around nodes and follow cables as you drag."), |ui| kit::switch(ui, t, &mut reactive, tr!("Reactive grid"))).changed() {
+            if kit::setting(ui, t, tr!("Background effects"), tr!("Dots in the canvas grid light up around nodes and follow cables as you drag. Off: a still grid, less drawing every frame."), |ui| kit::switch(ui, t, &mut reactive, tr!("Background effects"))).changed() {
                 self.settings.static_grid = !reactive;
             }
             kit::divider(ui, t);
+            let mut cables = !self.settings.static_cables;
+            if kit::setting(ui, t, tr!("Cable effects"), tr!("Light flows along cables, new cables pulse and signals glow with their level. Off: still cables, the biggest saving in large patches."), |ui| kit::switch(ui, t, &mut cables, tr!("Cable effects"))).changed() {
+                self.settings.static_cables = !cables;
+            }
+            kit::divider(ui, t);
             let mut effects = !self.settings.disable_effects;
-            if kit::setting(ui, t, tr!("Decorative effects"), tr!("Animate cable pulses, beat highlights and hover effects."), |ui| kit::switch(ui, t, &mut effects, tr!("Decorative effects"))).changed() {
+            if kit::setting(ui, t, tr!("Interface effects"), tr!("Hover lights, selection glow, beat highlights and the bubbles around ports. Off: fewer repaints while you work."), |ui| kit::switch(ui, t, &mut effects, tr!("Interface effects"))).changed() {
                 self.settings.disable_effects = !effects;
                 self.use_theme(ui.ctx(), self.settings.theme.clone());
             }
-        });
-        kit::card(ui, t, tr!("THEME"), |ui| {
-            let mut stage = self.settings.stage;
-            let detail = tr!("Dim the interface and previews in dark venues. Toggle with {}.", self.settings.keymap.label("app.stage_theme"));
-            if kit::setting(ui, t, tr!("Stage theme"), &detail, |ui| kit::switch(ui, t, &mut stage, tr!("Stage theme"))).changed() {
-                self.settings.stage = stage;
+            kit::divider(ui, t);
+            let mut reduce = self.settings.reduce_motion;
+            if kit::setting(ui, t, tr!("Reduce motion"), tr!("Open panels and menus without transitions and stop the canvas animating."), |ui| kit::switch(ui, t, &mut reduce, tr!("Reduce motion"))).changed() {
+                self.settings.reduce_motion = reduce;
                 self.use_theme(ui.ctx(), self.settings.theme.clone());
             }
-            ui.add_space(t.gap);
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let current = self.settings.theme.name.clone();
-                let mut picked = None;
-                for theme in Theme::builtins().into_iter().chain(self.settings.themes.iter().cloned()) {
-                    if theme_row(ui, t, &theme, theme.name == current).clicked() {
-                        picked = Some(theme);
-                    }
-                }
-                if let Some(theme) = picked {
-                    self.use_theme(ui.ctx(), theme);
-                }
-            });
-            ui.add_space(t.gap);
-            if !self.settings.stage {
-                let mut theme = Theme::builtins().into_iter().find(|b| b.name == self.settings.theme.name).unwrap_or_else(|| self.settings.theme.clone());
-                let custom = theme.name == "Custom";
-                let mut changed = !self.settings.themes.iter().any(|b| b.name == "Custom") && kit::button(ui, t, Some(icons::PALETTE), tr!("Customize theme"), false).clicked();
-                if custom {
-                    ui.columns(2, |cols| {
-                        for (i, (label, color)) in [
-                            (tr!("Background"), &mut theme.bg_base),
-                            (tr!("Panels"), &mut theme.bg_panel),
-                            (tr!("Cards"), &mut theme.bg_card),
-                            (tr!("Controls"), &mut theme.bg_control),
-                            (tr!("Fields"), &mut theme.bg_field),
-                            (tr!("Borders"), &mut theme.line),
-                            (tr!("Text"), &mut theme.fg_text),
-                            (tr!("Secondary text"), &mut theme.fg_muted),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            cols[i % 2].horizontal(|ui| {
-                                let mut rgb = [color.r(), color.g(), color.b()];
-                                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                    *color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                                    changed = true;
-                                }
-                                ui.label(label);
-                            });
-                        }
-                    });
-                }
-                if changed {
-                    theme.name = "Custom".into();
-                    self.settings.themes.retain(|b| b.name != theme.name);
-                    self.settings.themes.push(theme.clone());
-                    self.use_theme(ui.ctx(), theme);
-                }
-            }
-            if kit::button(ui, t, Some(icons::FOLDER_OPEN), tr!("Import…"), false).clicked() {
-                self.import_theme(ui.ctx());
-            }
-            ui.add_space(t.pad);
+        });
+        kit::card(ui, t, tr!("Rendering"), |ui| {
+            let label = tr!("Half-resolution Blur");
+            kit::setting(ui, t, label, tr!("Render intermediate Blur nodes at half width and height. Saves GPU work but can soften detail even at radius zero."), |ui| kit::switch(ui, t, &mut self.settings.half_blur, label));
+            kit::divider(ui, t);
+            let label = tr!("Adaptive node FPS");
+            kit::setting(ui, t, label, tr!("When the live scene you are editing falls behind, repeat the heaviest eligible node every other frame. Requires GPU timings."), |ui| kit::switch(ui, t, &mut self.settings.adaptive_nodes, label));
         });
     }
 
@@ -2274,7 +2338,7 @@ impl App {
         let (_, close) = kit::modal_flush(ctx, &t, "palette", tr!("Commands"), 560.0, |ui| {
             // the search on a padded band, the list edge to edge under a divider: its scroll
             // bar on the modal's right edge
-            let r = egui::Frame::new().inner_margin(t.pad).show(ui, |ui| ui.add(kit::field(&mut pal.query).hint_text(format!("{}  {}", icons::MAGNIFYING_GLASS, tr!("Search commands…"))).desired_width(f32::INFINITY))).inner;
+            let r = egui::Frame::new().inner_margin(t.pad).show(ui, |ui| kit::input(ui, &t, Some(icons::MAGNIFYING_GLASS), &mut pal.query, tr!("Search commands…"), f32::INFINITY)).inner;
             r.request_focus();
             let line = ui.available_rect_before_wrap();
             ui.painter().hline(line.x_range(), line.top() - 0.5, Stroke::new(1.0, t.line));

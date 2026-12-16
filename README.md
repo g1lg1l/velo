@@ -56,6 +56,9 @@ Live visuals played by the music, for VJs, DJs and anyone with a projector.
 <tr>
 <td colspan="2"><img src="docs/screenshots/deck.png" alt="The deck: variations A to H, eight macros with their controller badges, and the sources as segment meters with keycap hits for kick, snare and hat"><br><sub><b>The deck.</b> Variations, eight macros and every source, live.</sub></td>
 </tr>
+<tr>
+<td colspan="2"><img src="docs/screenshots/settings.png" alt="Preferences on the Performance page: a search box over the pages, then switches for background, cable and interface effects, reduce motion, half-resolution Blur and adaptive node FPS"><br><sub><b>Preferences.</b> Search every setting; turn effects off for a lighter Velo.</sub></td>
+</tr>
 </table>
 
 ## Download

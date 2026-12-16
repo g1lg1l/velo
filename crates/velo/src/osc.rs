@@ -534,7 +534,7 @@ impl App {
             kit::setting(ui, t, tr!("Listen for OSC"), tr!("Receive commands from TouchOSC, a lighting console or another OSC app."), |ui| kit::switch(ui, t, &mut o.enabled, tr!("Listen for OSC")));
             if o.enabled {
                 kit::divider(ui, t);
-                kit::setting(ui, t, tr!("Port"), "", |ui| ui.add(egui::DragValue::new(&mut o.port).range(1024..=65535)));
+                kit::setting(ui, t, tr!("Port"), "", |ui| kit::number(ui, t, Some(icons::HASH), egui::DragValue::new(&mut o.port).range(1024..=65535), 110.0));
             }
             if o.enabled || o.ops {
                 kit::divider(ui, t);
@@ -550,30 +550,36 @@ impl App {
                 kit::callout(ui, t, icons::BROADCAST, &status, t.accent);
                 ui.add_space(t.pad);
             }
-        });
-        kit::card(ui, t, tr!("SEND OSC"), |ui| {
+            kit::divider(ui, t);
             let o = &mut self.settings.osc;
             kit::setting(ui, t, tr!("Send OSC"), tr!("Send selected values to another device or app, such as a TouchOSC fader."), |ui| kit::switch(ui, t, &mut o.send, tr!("Send OSC")));
             if o.send {
                 kit::divider(ui, t);
                 kit::setting(ui, t, tr!("To"), tr!("A computer's name or address, and its port."), |ui| {
-                    ui.add(egui::DragValue::new(&mut o.send_port).range(1..=65535));
-                    ui.add(kit::field(&mut o.send_host).desired_width(160.0));
+                    kit::number(ui, t, Some(icons::HASH), egui::DragValue::new(&mut o.send_port).range(1..=65535), 110.0);
+                    ui.add_space(t.gap);
+                    kit::input(ui, t, Some(icons::MONITOR), &mut o.send_host, "localhost", 180.0);
                 });
                 kit::divider(ui, t);
-                kit::setting(ui, t, tr!("Times a second"), tr!("0: each value as it changes."), |ui| ui.add(egui::DragValue::new(&mut o.send_rate).range(0..=120)));
+                kit::setting(ui, t, tr!("Times a second"), tr!("0: each value as it changes."), |ui| kit::number(ui, t, Some(icons::TIMER), egui::DragValue::new(&mut o.send_rate).range(0..=120), 110.0));
                 kit::divider(ui, t);
                 kit::setting(ui, t, tr!("Values"), tr!("An address a line: /velo/scene/live, /velo/tempo/bpm, /velo/tempo/beat, /velo/scene/macro/1, /velo/param/<node>/<param>, /velo/signal/<node>"), |_| ());
                 ui.add(egui::TextEdit::multiline(&mut o.send_values).desired_rows(4).desired_width(f32::INFINITY).font(Theme::mono(t.text_sm)));
+                ui.add_space(t.pad);
             }
-            ui.add_space(t.pad);
         });
         kit::card(ui, t, "MIDI", |ui| {
             let detail = tr!("Send scene and control states to the matching MIDI output. Set pads to momentary mode so Velo handles toggles.");
             kit::setting(ui, t, tr!("Light the controllers"), detail, |ui| kit::switch(ui, t, &mut self.settings.midi_feedback, tr!("Light the controllers")));
-            ui.add_space(t.pad);
         });
-        kit::card(ui, t, tr!("ADDRESSES"), |ui| {
+        // a reference to look up, folded away until it's wanted
+        kit::card(ui, t, "", |ui| {
+            let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), egui::Id::unique("osc addresses fold"), false);
+            if kit::section_title(ui, t, icons::LIST_BULLETS, tr!("OSC addresses"), fold.openness(ui.ctx())).clicked() {
+                fold.toggle(ui);
+            }
+            fold.show_body_unindented(ui, |ui| {
+                ui.add_space(t.gap);
             let addresses = [
                 ("/velo/scene/macro/1 f", tr!("Macro 1 to 8 of the selected scene, 0 to 1")),
                 ("/velo/scene/launch i|s", tr!("Launches a scene, by number or name")),
@@ -595,6 +601,7 @@ impl App {
                     ui.label(RichText::new(what).small().color(t.fg_muted));
                     ui.end_row();
                 }
+            });
             });
             ui.add_space(t.pad);
         });

@@ -96,6 +96,63 @@ pub fn field(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text).margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 4 })
 }
 
+/// The box an [`input`] or a [`number`] sits in: the field's fill, a hairline that lights up while
+/// it's typed in (or hovered), an icon on the left, `add` vertically centered in the rest.
+fn input_frame<R>(ui: &mut Ui, t: &Theme, icon: Option<&str>, width: f32, add: impl FnOnce(&mut Ui) -> (R, Response)) -> (R, Response) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, t.control_h), Sense::hover());
+    let pad = 10.0;
+    let text_left = rect.left() + if icon.is_some() { pad + 14.0 + 8.0 } else { pad };
+    let inner = Rect::from_min_max(pos2(text_left, rect.top()), pos2(rect.right() - pad, rect.bottom()));
+    let under = ui.painter().add(Shape::Noop);
+    let (out, resp) = ui
+        .scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.style_mut().spacing.text_edit_width = inner.width();
+            // the text's own height, so the centered layout centers the text and not a taller box
+            ui.spacing_mut().interact_size.y = 0.0;
+            let v = ui.visuals_mut();
+            for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+                (w.weak_bg_fill, w.bg_fill, w.bg_stroke) = (Color32::TRANSPARENT, Color32::TRANSPARENT, Stroke::NONE);
+            }
+            add(ui)
+        })
+        .inner;
+    let (focused, hovered) = (resp.has_focus(), ui.rect_contains_pointer(rect));
+    let edge = if focused { t.accent } else if hovered { Theme::mix(t.line, t.fg_muted, 0.45) } else { t.line };
+    let fill = egui::epaint::RectShape::new(rect, CornerRadius::same(t.radius_sm), t.bg_field, Stroke::new(1.0, edge), StrokeKind::Inside);
+    ui.painter().set(under, fill);
+    if let Some(icon) = icon {
+        icon_at(ui.painter(), pos2(rect.left() + pad + 7.0, rect.center().y), icon, 14.0, if focused { t.accent } else { t.fg_muted });
+    }
+    // a click anywhere in the box, the icon included, types in it
+    if !focused && ui.interact(rect, resp.id.with("box"), Sense::click()).clicked() {
+        resp.request_focus();
+    }
+    (out, resp)
+}
+
+/// A one-line text box: `icon` on its left, `hint` shown while it's empty, text centered in its
+/// height. `width` of `f32::INFINITY` takes the room there is.
+pub fn input(ui: &mut Ui, t: &Theme, icon: Option<&str>, text: &mut dyn egui::TextBuffer, hint: &str, width: f32) -> Response {
+    let width = width.min(ui.available_width());
+    input_frame(ui, t, icon, width, |ui| {
+        let edit = egui::TextEdit::singleline(text).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(t.body()).hint_text(RichText::new(hint).color(t.fg_muted)).desired_width(f32::INFINITY);
+        let r = ui.add(edit);
+        ((), r)
+    })
+    .1
+}
+
+/// A number in an [`input`]'s box: drag on it or click to type, its value in mono on the right.
+pub fn number(ui: &mut Ui, t: &Theme, icon: Option<&str>, drag: egui::DragValue<'_>, width: f32) -> Response {
+    let width = width.min(ui.available_width());
+    input_frame(ui, t, icon, width, |ui| {
+        ui.style_mut().override_font_id = Some(Theme::mono(t.text_sm));
+        let r = ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(drag)).inner;
+        ((), r)
+    })
+    .1
+}
+
 /// A number to scrub, as in Figma's fields: drag on it (up or right for more, down or left for
 /// less) or click it to type; `label` sits inside on the left, the number in mono.
 pub fn scrub<N: egui::emath::Numeric>(ui: &mut Ui, t: &Theme, label: &str, value: &mut N, range: std::ops::RangeInclusive<N>, width: f32) -> Response {
@@ -249,34 +306,42 @@ pub fn note(ui: &mut Ui, t: &Theme, icon: Option<&str>, text: &str, color: Color
 
 /// Preferences have their own reading scale and full-width groups.
 pub fn page_title(ui: &mut Ui, t: &Theme, icon: &str, title: &str, blurb: &str) {
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 14.;
-        let (tile, _) = ui.allocate_exact_size(vec2(46., 46.), Sense::hover());
-        ui.painter().rect_filled(tile, 12, Theme::mix(t.bg_panel, t.accent, 0.12));
-        icon_at(ui.painter(), tile.center(), icon, 24., t.accent);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.;
-            ui.label(RichText::new(title).size(t.text_lg + 5.).strong().color(t.fg_text));
-            hint(ui, t, blurb);
-        });
+    // compact: the sidebar already says which page this is, in bigger letters than a reminder needs
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.;
+        icon_at(ui.painter(), ui.cursor().min + vec2(9., t.text_lg * 0.5 + 3.), icon, 18., t.accent);
+        ui.add_space(26.);
+        ui.label(RichText::new(title).size(t.text_lg + 2.).strong().color(t.fg_text));
     });
+    if !blurb.is_empty() {
+        ui.add_space(2.);
+        hint(ui, t, blurb);
+    }
     ui.add_space(t.pad);
 }
 
-/// Group related controls on a single surface. Rows provide their own bottom space.
+/// What Preferences' search box holds: rows whose title has it are lit (empty: none are).
+pub fn search_query(ctx: &egui::Context) -> String {
+    ctx.data(|d| d.get_temp::<String>(Id::unique("preferences search"))).unwrap_or_default()
+}
+
+pub fn set_search_query(ctx: &egui::Context, query: &str) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique("preferences search"), query.to_lowercase()));
+}
+
+/// A section of a Preferences page: a hairline across above it, its title small and muted,
+/// then its rows (split by [`divider`]s). Flat, no box: the lines do the grouping.
 pub fn card<R>(ui: &mut Ui, t: &Theme, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let margin = egui::Margin { left: 18, right: 18, top: 15, bottom: 5 };
-    let out = Frame::new()
-        .fill(t.bg_card)
-        .stroke(Stroke::new(1., t.line))
-        .corner_radius(12)
-        .inner_margin(margin)
-        .show(ui, |ui| {
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, t.line));
+    ui.add_space(t.pad + 4.);
+    let out = ui
+        .vertical(|ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 2.;
             if !title.is_empty() {
-                ui.label(RichText::new(sentence(title)).size(t.text_md + 1.).strong().color(t.fg_text));
-                ui.add_space(8.);
+                ui.label(RichText::new(sentence(title)).size(t.text_sm).strong().color(t.fg_muted));
+                ui.add_space(10.);
             }
             add(ui)
         })
@@ -358,7 +423,11 @@ pub fn snippet(ui: &mut Ui, t: &Theme, text: &str) -> bool {
 /// A preference as a row: what it is with a line on what it does under it, its control on the
 /// right, room under it.
 pub fn setting<R>(ui: &mut Ui, t: &Theme, title: &str, detail: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let out = ui
+    // a row Preferences' search found gets a tint under it
+    let query = search_query(ui.ctx());
+    let found = !query.is_empty() && (title.to_lowercase().contains(&query) || detail.to_lowercase().contains(&query));
+    let under = ui.painter().add(egui::Shape::Noop);
+    let row = ui
         .horizontal_top(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 let out = add(ui);
@@ -375,10 +444,19 @@ pub fn setting<R>(ui: &mut Ui, t: &Theme, title: &str, detail: &str, add: impl F
                 out
             })
             .inner
-        })
-        .inner;
+        });
+    if found {
+        let rect = row.response.rect.expand2(vec2(8., 5.));
+        ui.painter().set(under, egui::Shape::rect_filled(rect, t.radius_sm, t.accent.gamma_multiply(0.12)));
+        // the first row a new search finds is scrolled into view, once
+        let shown = Id::unique("preferences search shown");
+        if ui.ctx().data(|d| d.get_temp::<String>(shown)).as_deref() != Some(query.as_str()) {
+            ui.scroll_to_rect(rect, Some(Align::Center));
+            ui.ctx().data_mut(|d| d.insert_temp(shown, query));
+        }
+    }
     ui.add_space(t.pad);
-    out
+    row.inner
 }
 
 /// An on/off switch: a pill whose knob springs to the lit side. A click flips `on`.

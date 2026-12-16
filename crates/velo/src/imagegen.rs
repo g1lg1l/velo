@@ -470,7 +470,7 @@ impl App {
             kit::para(ui, t, tr!("AI Image nodes ask a model on this computer for their pictures: stable-diffusion.cpp's sd-server, LocalAI, or any server with OpenAI's images API."), t.fg_text);
             ui.add_space(t.gap);
             let p = &mut self.settings.imagegen;
-            kit::setting(ui, t, tr!("Endpoint"), "", |ui| ui.add(kit::field(&mut p.endpoint).desired_width(240.0)));
+            kit::setting(ui, t, tr!("Endpoint"), "", |ui| kit::input(ui, t, Some(icons::LINK), &mut p.endpoint, "http://127.0.0.1:1234/v1", 260.0));
             ui.horizontal_wrapped(|ui| {
                 for (name, endpoint) in PRESETS {
                     if kit::button(ui, t, None, name, ai::host(&p.endpoint) == ai::host(endpoint)).clicked() {
@@ -479,7 +479,7 @@ impl App {
                 }
             });
             kit::divider(ui, t);
-            kit::setting(ui, t, tr!("Model"), tr!("Empty: the one the server runs."), |ui| ui.add(kit::field(&mut p.model).desired_width(240.0)));
+            kit::setting(ui, t, tr!("Model"), tr!("Empty: the one the server runs."), |ui| kit::input(ui, t, Some(icons::STACK), &mut p.model, "", 260.0));
             kit::divider(ui, t);
             kit::setting(ui, t, tr!("Size"), "", |ui| {
                 let labels: Vec<String> = SIZES.iter().map(|s| format!("{s}")).collect();
@@ -492,7 +492,7 @@ impl App {
             kit::divider(ui, t);
             kit::setting(ui, t, tr!("The canvas' shape"), tr!("As many pixels in the canvas' shape: they fill it uncut, in the same time."), |ui| kit::switch(ui, t, &mut p.canvas_shape, tr!("The canvas' shape")));
             kit::divider(ui, t);
-            kit::setting(ui, t, tr!("Steps"), tr!("Turbo models: 1 to 8. Others: 20 or more."), |ui| ui.add(egui::DragValue::new(&mut p.steps).range(1..=80)));
+            kit::setting(ui, t, tr!("Steps"), tr!("Turbo models: 1 to 8. Others: 20 or more."), |ui| kit::number(ui, t, Some(icons::STAIRS), egui::DragValue::new(&mut p.steps).range(1..=80), 110.0));
             ui.add_space(t.gap);
             test = kit::button(ui, t, Some(icons::LIGHTNING), tr!("Test the connection"), false).clicked();
             match (&self.gens.checking, &self.gens.checked) {

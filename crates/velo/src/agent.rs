@@ -570,7 +570,7 @@ impl App {
                 kit::divider(ui, t);
                 kit::setting(ui, t, tr!("May save the project"), "", |ui| kit::switch(ui, t, &mut a.files, tr!("May save the project")));
                 kit::divider(ui, t);
-                kit::setting(ui, t, tr!("Port"), "", |ui| ui.add(egui::DragValue::new(&mut a.port).range(1024..=65535)));
+                kit::setting(ui, t, tr!("Port"), "", |ui| kit::number(ui, t, Some(icons::HASH), egui::DragValue::new(&mut a.port).range(1024..=65535), 110.0));
             });
             let status = match self.agents_connected() {
                 Some(0) => tr!("Listening on 127.0.0.1:{} · no agent yet", self.settings.agent.port),

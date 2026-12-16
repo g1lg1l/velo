@@ -3012,10 +3012,15 @@ impl App {
         let detail = cam.zoom >= TEXT_ZOOM;
         let reactive = detail && !self.settings.static_grid;
         let motion = t.motion > 0.0 && detail && !t.disable_effects;
+        // cable effects (flow, pulses, signal glow) have their own switch: off, the canvas paints less
+        let cables = !self.settings.static_cables;
+        let wire_motion = motion && cables;
         if !motion {
+            st.loose = None;
+        }
+        if !wire_motion {
             st.pulses.clear();
             st.landings.clear();
-            st.loose = None;
         }
         if let Some((_, dots)) = grid.as_mut().filter(|_| reactive) {
             for (i, card) in rects.iter().enumerate().filter(|(_, r)| rect.expand(70.0).intersects(**r)).take(80) {
@@ -3135,7 +3140,7 @@ impl App {
         let feed = first_inputs(scene, &index);
         let read = |id: &str, port: u8| index.get(id).filter(|&&i| !nodes[i].off).and_then(|_| self.live.as_ref()?.signal(id, port)).unwrap_or(0.0);
         let beats = self.live.as_ref().map_or(now * 2., crate::live::Live::beats);
-        let flow = motion && wires.iter().flatten().count() <= 80;
+        let flow = wire_motion && wires.iter().flatten().count() <= 80;
         // Bound both the number of animated strokes and their tessellation far outside the viewport.
         let mut animated = false;
         let hits = &mut st.hits;
@@ -3148,7 +3153,7 @@ impl App {
                 return;
             }
             painter.extend(Shape::dashed_line(pts, stroke, 2.0 * cam.zoom, 5.0 * cam.zoom));
-            if motion && !nodes[i].off {
+            if wire_motion && !nodes[i].off {
                 let key = id().with((&nodes[i].id, port));
                 if let Some(phase) = hits.entry(key).or_default().sample(beats, v) {
                     if let Some(dots) = dots {
@@ -3221,7 +3226,7 @@ impl App {
             // numbers between signal nodes: dashed, like the wires into parameters, brighter and
             // wider with what they carry
             if kinds[*a].is_some_and(|k| k.category == velo_core::Category::Signal) {
-                let v = if t.disable_effects { 0. } else { read(&edge.from.0, edge.from.1).clamp(0.0, 1.0) };
+                let v = if t.disable_effects || !cables { 0. } else { read(&edge.from.0, edge.from.1).clamp(0.0, 1.0) };
                 if v > 0.05 {
                     painter.add(Shape::line(pts.clone(), Stroke::new(w * (2.0 + 4.0 * v), t.cat_signal.gamma_multiply(0.12 * v))));
                 }
@@ -3231,7 +3236,7 @@ impl App {
                     painter.circle_filled(at, w * (1.0 + v) * 1.3, dash);
                 }
             } else {
-                let moving = (flow || (motion && (chosen || hover == Some(Hit::Wire(e)))))
+                let moving = (flow || (wire_motion && (chosen || hover == Some(Hit::Wire(e)))))
                     && (!nodes[*a].off || picture_input(scene, &feed, *a).is_some())
                     && !self.live.as_ref().is_some_and(|l| l.asleep(&nodes[*a].id))
                     && Rect::from_points(pts).size().max_elem() <= 3200.0;
@@ -3337,7 +3342,7 @@ impl App {
                 continue;
             }
             let moved: Vec<&velo_core::Mapping> = n.mappings.iter().filter(|m| &m.source == source).collect();
-            let v = if t.disable_effects { 0. } else { read(&nodes[*i].id, *out).clamp(0.0, 1.0) };
+            let v = if t.disable_effects || !cables { 0. } else { read(&nodes[*i].id, *out).clamp(0.0, 1.0) };
             let hot = hover == Some(Hit::Map(g));
             let chosen = st.map.as_ref().is_some_and(|(node, s)| node == &n.id && s == source);
             if v > 0.05 || hot || chosen {
@@ -4534,7 +4539,7 @@ impl App {
         let title = if menu.replace.is_some() { tr!("Replace a node") } else { tr!("Add a node") };
         let (tab_key, close) = kit::modal_flush(ctx, &t, "node-menu", title, MENU_W, |ui| {
             let field = Margin { left: t.pad as i8, right: t.pad as i8, top: t.pad as i8, bottom: t.gap as i8 };
-            let r = egui::Frame::new().inner_margin(field).show(ui, |ui| ui.add(kit::field(&mut menu.query).hint_text(format!("{}  {}", icons::MAGNIFYING_GLASS, tr!("Search nodes…"))).desired_width(f32::INFINITY))).inner;
+            let r = egui::Frame::new().inner_margin(field).show(ui, |ui| kit::input(ui, &t, Some(icons::MAGNIFYING_GLASS), &mut menu.query, tr!("Search nodes…"), f32::INFINITY)).inner;
             r.request_focus();
             if r.changed() {
                 (menu.selected, menu.top) = (0, true);
@@ -6320,7 +6325,7 @@ mod tests {
         let mut h = Harness::new();
         h.ctx.enable_accesskit();
         h.app.show_settings = true;
-        h.ctx.data_mut(|d| d.insert_temp(Id::unique("preferences page"), 4usize));
+        h.ctx.data_mut(|d| d.insert_temp(Id::unique("preferences page"), 1usize));
         for _ in 0..5 {
             h.frame(Vec::new());
         }

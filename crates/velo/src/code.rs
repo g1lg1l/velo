@@ -190,15 +190,11 @@ impl App {
     }
 
     /// Preferences → Code: which outside editor opens shader files.
+    /// The shader editor's row, inside a card of Preferences → General.
     pub fn prefs_code(&mut self, ui: &mut Ui, t: &Theme) {
-        kit::card(ui, t, tr!("CODE"), |ui| {
-            ui.label(RichText::new(tr!("Editor for shader files")).font(t.body()).color(t.fg_text));
-            ui.add_space(2.0);
-            kit::hint(ui, t, tr!("Leave this blank to open shader files in the system’s default editor."));
-            ui.add_space(t.gap + 2.0);
-            let hint = if cfg!(target_os = "macos") { tr!("App name, e.g. Visual Studio Code") } else { tr!("Command, e.g. code, cursor or zed") };
-            ui.add(kit::field(&mut self.settings.editor).hint_text(hint).desired_width(f32::INFINITY));
-            ui.add_space(t.pad);
+        let hint = if cfg!(target_os = "macos") { tr!("App name, e.g. Visual Studio Code") } else { tr!("Command, e.g. code, cursor or zed") };
+        kit::setting(ui, t, tr!("Editor for shader files"), tr!("Leave this blank to open shader files in the system’s default editor."), |ui| {
+            kit::input(ui, t, Some(icons::CODE), &mut self.settings.editor, hint, 240.)
         });
     }
 }
