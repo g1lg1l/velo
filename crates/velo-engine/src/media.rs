@@ -446,6 +446,7 @@ pub struct Playing {
     pub texture: wgpu::Texture,
     pub(crate) alpha: Option<wgpu::Texture>,
     shown: usize,
+    sleeping: bool,
     /// Seconds of the clock (at its speed) since playback started, or was cued last.
     at: f64,
     /// Whether `cue` was past a half the last frame: it cues again once it has come back down.
@@ -595,7 +596,7 @@ impl Playing {
         };
         let texture = device.create_texture(&desc);
         let alpha = media.movie.as_ref().filter(|m| m.format == Format::YCoCgAlpha).map(|_| device.create_texture(&wgpu::TextureDescriptor { format: Format::Bc4.texture(), ..desc }));
-        let mut playing = Self { node, speed, range: None, transport: [None; 5], stop: None, media, texture, alpha, shown: 0, at: 0.0, cued: false, origin: None, reader: None, device: device.clone(), scratch: Vec::new() };
+        let mut playing = Self { node, speed, range: None, transport: [None; 5], stop: None, media, texture, alpha, shown: 0, sleeping: false, at: 0.0, cued: false, origin: None, reader: None, device: device.clone(), scratch: Vec::new() };
         // a movie's first frame now, the rest on the reader's thread as they come due
         let mut first = Vec::new();
         match (&playing.media.movie, &playing.media.video) {
@@ -648,9 +649,15 @@ impl Playing {
     /// stopped at its end. A movie's frame is read ahead, for the next frame; one that isn't read
     /// yet waits a frame.
     pub fn step(&mut self, queue: &wgpu::Queue, dt: f32, t: Transport) -> bool {
+        self.step_visible(queue, dt, t, true)
+    }
+
+    /// Keep cues and transport in sync even when the graph skips this input.
+    pub(crate) fn step_visible(&mut self, queue: &wgpu::Queue, dt: f32, t: Transport, visible: bool) -> bool {
+        let waking = std::mem::replace(&mut self.sleeping, !visible);
         // a live source's newest frame, if one came since the last: never waited for
         if let Some(feed) = self.media.live.clone() {
-            if feed.take(&mut self.scratch) {
+            if visible && feed.take(&mut self.scratch) {
                 self.upload(queue, &self.scratch);
             }
             return false;
@@ -692,11 +699,14 @@ impl Playing {
         };
         // held, or stopped, a hair before the end: its last frame that way
         let end = if t.end > 0 { pass(start, span, t.direction) - 1e-6 } else { f64::INFINITY };
+        if !visible {
+            return t.end == 2 && clock >= end;
+        }
         let media = &self.media;
         let due = |at: f64| media.frame_in(playhead(at.min(end), start, span, t.direction), from, to);
         match &self.reader {
             Some((reader, thread)) => {
-                let next = due(clock + ahead);
+                let next = if waking { due(clock) } else { due(clock + ahead) };
                 // a hair before the loop's start is its end
                 let seam = if t.direction == 0 { [media.frame_in(0.0, from, to), media.frame_in(-1e-9, from, to)] } else { [usize::MAX; 2] };
                 for (at, frame) in reader.seam.iter().zip(seam) {
@@ -708,6 +718,7 @@ impl Playing {
                 // never waits: the reader holds the lock only to swap a frame in
                 if let Ok(mut ready) = reader.ready.try_lock()
                     && ready.2
+                    && (!waking || ready.0 == next)
                 {
                     ready.2 = false;
                     self.shown = ready.0;

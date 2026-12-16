@@ -11,7 +11,7 @@ How the picture is made and where it goes. The code is in `crates/velo-engine` (
 | One GPU device or two | **Two**: the engine's own on the render thread, eframe's for the UI | With one shared device wgpu 30 fails a surface reconfigure whenever the other thread submits, and eframe reconfigures on every resize. Two devices also keep a UI fault away from the output (ARCHITECTURE.md D16) |
 | Working format | **`Rgba16Float`** textures | Feedback trails and glow without banding |
 | Color | **Display-referred values**, no implicit conversion; the output surface takes a non-sRGB format so values go out untouched | What VJ, Shadertoy and ISF shaders assume |
-| Pacing | **The output's vsync** (`Fifo`, `desired_maximum_frame_latency = 1`); a 60 Hz tick when no output takes frames | Lowest latency without tearing; `Fifo` works everywhere |
+| Pacing | **The output's vsync** (`Fifo`, `desired_maximum_frame_latency = 1`); the project frame rate (default 60 fps) when no output takes frames | Lowest latency without tearing; `Fifo` works everywhere |
 | Shader language | **WGSL**; ISF's GLSL translated by naga | wgpu-native and validated |
 
 ## 2. Threads
@@ -35,7 +35,7 @@ main thread (winit, egui)        render thread                     compile threa
 ```
 loop {
     drain commands: graphs installed, values, launches, the output attached or resized
-    pace: the output's next frame, else sleep to a 60 Hz tick
+    pace: the output's next frame, else sleep to the next canvas frame
     step launches on the beat clock; read the audio features; advance the clock
     signal nodes, then macros and mappings → each node's parameter values
     one render pass per node of the live graph (and of a fading or edited one)
@@ -50,6 +50,8 @@ loop {
 **Preview:** the program is drawn at 640×360 into a preview texture, copied into one of three `MAP_READ` buffers and mapped with `map_async`. The render thread polls without blocking and the UI thread copies the newest into an egui texture, so the render thread never waits and never copies pixels.
 
 ## 4. Media
+
+The engine advances hidden players' transport and cues without requesting new movie frames or uploading their pixels. On waking, a streaming reader requests the current frame. The UI receives only the populated rows of the thumbnail atlas.
 
 Pictures from files feed Image, Video, Media List, Text and Particles nodes. Each file loads once on the media thread; a graph built while a file loads shows black there and is built again once it's in. A Text's words, set in a few hundredths of a second, are waited for (half a second at most), so new words (a clock's, every second) never blink. A Media List loads on a thread of its own instead, the most pressing file first: three Image nodes of its own are its slots, turn k's file on slot k % 3. Streamed (its Load parameter, the default), the next turn's file loads during this one and only the turn before (fading out), this one and the next are in memory; each file plays from its start on its turn. In memory, every file loads and stays, so no turn waits, and each plays on from where its last turn left it. A rebuilt graph takes over what the old one had in. The list counts its turns on the CPU, a movie's lasting Movie every and a picture's Every: a round (each file once, or there and back) lasts as long whichever it is, so the turn at any time is found at once, and the list's shader is only told which slot shows and how much of the one before still does (its `_now` and `_fade`, parameters the inspector doesn't show). With its clock on Hits no clock counts: the turn is how many times its `hit` parameter has risen past a half. A Text List's turns are counted the same way and its line picked from the same deck, then told to its shader (`_now`, `_before`, `_turn`): a shuffle can't be dealt in a shader, where every pixel works alone. What it's told of a line is its words (the first in the atlas and how many, `text::items`, counted when the graph is built): finding them in the shader meant every pixel reading every word of the list (a list of 78 lines cost 2.7 ms at 1024×768, now 0.2 ms). On Windows Media Foundation decodes movies on the GPU's video decoder where there is one (an iPhone's 1080p HEVC: about 70 fps, against under 30 on the CPU), the frames copied back for the upload.
 
@@ -95,6 +97,8 @@ Not yet: a grid finer than 3 × 3, cylinder or sphere presets, a picture of its 
 - **Particles** keep 65,536 particles in a buffer of their own: a compute pass emits, one thread moves each particle, then a sprite each is added up over a clear picture. `count` caps them without a rebuild. With shape Picture they are born where the picture wired into `emit` is lit (its brightness times its alpha is the odds, guessed up to 512 times each, in the compute pass through `textureLoad`), so a lit logo, an edge map or a movie is where they come from; a picture lit on under a hundredth of it spawns fewer, a black one none. A file, or what is wired into `sprite`, is what each particle looks like.
 
   A particle is 48 bytes: a position and a velocity in 3D (z is 0 for a flat system). The shape Sphere is born in a ball; the shape Model on the points of the node's `.obj` or `.ply` file or of a Mesh's shape (`model.rs`, no crates: a shape's faces are sampled by area too; an .obj's faces are sampled by area, an .ply's vertices thinned to 131,072; both fitted into -1..1, y down), held in a read-only buffer of their own at binding 16, written by `Runner::set_points` after every build. The view Orbit projects them through a pinhole camera of 50 degrees turning round the middle of the canvas (distance, orbit, tilt, turn), each sprite scaled by depth and at most a third of the picture; there is no depth buffer, the sprites' light adds up, so nothing is solid, sorted or lit. The view Flat is the canvas as it was, z ignored.
+- **Node FPS** counts actual draws of the edited graph over half-second windows. A sleeping node can read zero. Signal cards show the signal graph's update rate. A movie can repeat the same source frame across several draws.
+- **Adaptive node FPS** is a local preference in Inspector → Canvas, off by default. With GPU timings available, the edited live scene can reuse one expensive node's last picture on alternate frames after two consecutive slow windows. Timed frames still run the full graph. The amber ½ marks the limited pass. Four windows below 80% of the GPU budget restore full rate. This leaves downstream effects running, though they may see repeated input. It cannot guarantee a deadline for an individual GPU submission. Crossfades, the program output, feedback, histories, shader buffers, particles, media players, media lists and probe roots are excluded.
 - **GPU cost**: where the GPU has timestamp queries, each pass of the edited graph is timed and shown on its node; their sum is the scene's cost, kept per computer for its card's HEAVY HERE ([scenes.md](scenes.md)).
 - A **Probe** reads a node's picture back as a color, a signal like any other.
 

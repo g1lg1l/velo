@@ -160,7 +160,7 @@ On the render thread (`velo_engine::runtime`), for the live scene, a scene fadin
 
 ```
 1. commands          new graphs, base values, mappings, macros, launches, taps, the shared signals' plan (a channel)
-2. pace and launch   the output's vsync (or a 60 Hz tick); a waiting launch lands on its boundary
+2. pace and launch   the output's vsync (or the canvas frame rate); a waiting launch lands on its boundary
 3. read sources      the latest audio features, the beat clock; then the shared signal graph, once
 4. signal pass       each graph's signal nodes in wiring order, Probes fed what they last read,
                      Bands the spectrum the audio thread last published

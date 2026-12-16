@@ -11,6 +11,7 @@
 }*/
 
 fn main_image(uv: vec2f, px: vec2f) -> vec4f {
+    if radius == 0.0 { return textureSampleLevel(src, smp, uv, 0.0); }
     // the kick blurs it more
     let texel = (1.0 + 2.0 * music * g.kick) / g.resolution;
     var sum = vec4f(0.0);

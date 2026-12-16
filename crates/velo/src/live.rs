@@ -193,6 +193,7 @@ pub struct Live {
     /// The last launch asked for, and the edited scene's graph, as the engine was told (0: none).
     launched: u64,
     edit: u64,
+    rates: std::sync::Arc<velo_engine::runtime::NodeRates>,
     /// The preview has something to show.
     showing: bool,
     /// A variation recalled with a morph, for the next sync: (scene, beats).
@@ -269,6 +270,7 @@ impl Live {
             keys: 0,
             launched: 0,
             edit: 0,
+            rates: Default::default(),
             showing: false,
             morph: None,
             preview: None,
@@ -311,6 +313,10 @@ impl Live {
     /// `revision`: the session's (see [`velo_core::Session::revision`]); while it's the same, what
     /// was sent of the project isn't looked at again.
     pub fn sync(&mut self, ctx: &egui::Context, project: &Project, revision: u64, selected: Option<&Scene>, preview: bool) -> Option<String> {
+        self.engine.status.canvas_fps.store(project.canvas.fps.clamp(1, 240), Relaxed);
+        if let Ok(rates) = self.engine.status.rates.try_lock() {
+            self.rates.clone_from(&rates);
+        }
         let size = [project.canvas.width, project.canvas.height];
         // the shared signals aren't a scene: while they're edited the preview shows the program
         let selected = selected.filter(|s| s.id != velo_core::SHARED);
@@ -568,20 +574,14 @@ impl Live {
         }
         // the cards' pictures, a few times a second
         let edited = self.slots.iter().find(|s| s.key == self.edit && s.built).and_then(|s| Some((s.scene.clone(), s.output?)));
-        let drawn = self.engine.status.thumbed.load(Relaxed);
         self.engine.take_thumbs(|rgba| {
             use velo_engine::runtime::{THUMB, THUMBS};
             let width = (THUMB[0] * THUMBS[0]) as usize;
-            match &mut self.thumbs {
-                // the rows the graph's nodes are in (a row more: one added since), not the whole sheet
-                Some(t) => {
-                    let rows = (drawn.div_ceil(THUMBS[0] as usize) + 1).min(THUMBS[1] as usize) * THUMB[1] as usize;
-                    t.set_partial([0, 0], egui::ColorImage::from_rgba_premultiplied([width, rows], &rgba[..width * rows * 4]), egui::TextureOptions::LINEAR);
-                }
-                None => self.thumbs = Some(ctx.load_texture("thumbs", egui::ColorImage::from_rgba_premultiplied([width, (THUMB[1] * THUMBS[1]) as usize], rgba), egui::TextureOptions::LINEAR)),
-            }
+            let rows = rgba.len() / (width * 4);
+            let texture = self.thumbs.get_or_insert_with(|| ctx.load_texture("thumbs", egui::ColorImage::filled([width, (THUMB[1] * THUMBS[1]) as usize], egui::Color32::BLACK), egui::TextureOptions::LINEAR));
+            texture.set_partial([0, 0], egui::ColorImage::from_rgba_premultiplied([width, rows], rgba), egui::TextureOptions::LINEAR);
             // the edited scene's picture, out of its output's cell: its card's
-            if let Some((scene, n)) = edited.filter(|(_, n)| (*n as u32) < THUMBS[0] * THUMBS[1]) {
+            if let Some((scene, n)) = edited.filter(|(_, n)| *n < THUMBS[0] as usize * (rows / THUMB[1] as usize)) {
                 let (cell_w, cell_h) = (THUMB[0] as usize, THUMB[1] as usize);
                 let (x0, y0) = ((n % THUMBS[0] as usize) * cell_w, (n / THUMBS[0] as usize) * cell_h);
                 let mut cell = Vec::with_capacity(cell_w * cell_h * 4);
@@ -745,6 +745,21 @@ impl Live {
         let (cols, rows) = (THUMBS[0] as f32, THUMBS[1] as f32);
         let min = egui::pos2((n % THUMBS[0]) as f32 / cols, (n / THUMBS[0]) as f32 / rows);
         Some((self.thumbs.as_ref()?.id(), egui::Rect::from_min_size(min, egui::vec2(1.0 / cols, 1.0 / rows))))
+    }
+
+    /// Actual passes per second, not the reciprocal of a GPU timestamp.
+    pub fn node_rate(&self, node: &str, signal: bool) -> Option<(f32, bool)> {
+        if signal && self.edit == 0 {
+            return Some((self.fps, false));
+        }
+        if self.rates.key != self.edit || self.edit == 0 {
+            return None;
+        }
+        if signal {
+            return Some((self.rates.signals, false));
+        }
+        let n = self.edited(node)?;
+        Some((*self.rates.fps.get(n)?, self.rates.limited == Some(n)))
     }
 
     /// What a node of the edited scene cost the GPU lately, in ms, where the GPU says.

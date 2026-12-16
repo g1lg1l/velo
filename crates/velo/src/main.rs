@@ -319,6 +319,8 @@ struct Settings {
     demo_seen: bool,
     /// The frame-time HUD over the canvas (click the fps in the top bar).
     hud: bool,
+    adaptive_nodes: bool,
+    minimap: bool,
     /// The scenes as a list of slim rows (many fit) instead of cards with their pictures large.
     scenes_compact: bool,
     /// The outside code editor for shader files: an app on macOS ("Visual Studio Code"), a
@@ -1842,7 +1844,11 @@ impl App {
                         }
                     }
                 });
-                kit::hint(ui, &t, tr!("The size and frame rate every output renders at."));
+                kit::hint(ui, &t, tr!("Displays follow their refresh rate. Otherwise the canvas sets the pace."));
+                ui.add_space(t.gap);
+                let label = tr!("Adaptive node FPS");
+                kit::setting(ui, &t, label, "", |ui| kit::switch(ui, &t, &mut self.settings.adaptive_nodes, label))
+                    .on_hover_text(tr!("When the live scene you are editing falls behind, repeat the heaviest eligible node every other frame. Requires GPU timings."));
             });
         });
     }
@@ -2667,6 +2673,7 @@ impl App {
             live.morph(scene, beats);
         }
         let scene = self.session.active();
+        live.engine.status.adaptive.store(self.settings.adaptive_nodes, Relaxed);
         let mut error = live.sync(ctx, &self.session.project, self.session.revision(), scene, wanted);
         // what the edited scene costs the GPU, kept for its card's heavy badge
         if let Some((id, ms)) = live.scene_cost() {
@@ -2856,7 +2863,7 @@ impl App {
         while self.frame_times.len() > 240 {
             self.frame_times.pop_front();
         }
-        let budget = 1000.0 / self.session.project.canvas.fps.max(1) as f32;
+        let budget = 1000.0 / self.output_hz();
         let (ui_avg, ui_worst) = self.cpu.stats();
         let times = &self.frame_times;
         egui::Area::new(Id::unique("hud")).order(egui::Order::Middle).fixed_pos(view.left_top() + egui::vec2(t.pad, t.pad)).interactable(false).show(ctx, |ui| {
@@ -5168,6 +5175,9 @@ impl eframe::App for App {
                 if let Some(scene) = self.session.active() {
                     let costs: Vec<String> = scene.nodes.iter().filter_map(|n| live.cost(&n.id).map(|c| format!("{} {c:.2}", n.kind))).collect();
                     eprintln!("velo: GPU ms per node of {}: {}", scene.name, costs.join(", "));
+                    let rates: Vec<_> =
+                        scene.nodes.iter().filter_map(|n| live.node_rate(&n.id, node_kind(&n.kind)?.category == Category::Signal).map(|(fps, limited)| format!("{} {fps:.1}{}", n.kind, if limited { " limited" } else { "" }))).collect();
+                    eprintln!("velo: node fps: {}", rates.join(", "));
                 }
             }
         }

@@ -1,5 +1,5 @@
 //! The render thread (ARCHITECTURE.md §4, spike S1): its own GPU device, a frame loop paced by
-//! the output's vsync (or 60 Hz without one), graphs installed whole at a frame boundary, the
+//! the output's vsync (or the canvas rate without one), graphs installed whole at a frame boundary, the
 //! preview read back for the UI, which has its own device (S1: sharing one with eframe crashes on
 //! resize). The loop never allocates pixels, compiles or waits for another thread. Each frame it
 //! also runs the beat clock and the mappings (docs/graph.md §5): the UI sends base values and
@@ -352,6 +352,11 @@ pub enum Command {
 #[derive(Default)]
 pub struct Status {
     pub frames: AtomicU64,
+    /// Zero until the UI supplies the project rate (default 60).
+    pub canvas_fps: AtomicU32,
+    pub adaptive: std::sync::atomic::AtomicBool,
+    /// Edited graph key, actual draws per second by index, signal updates/s, throttled index.
+    pub rates: Mutex<Arc<NodeRates>>,
     /// Output frames that came later than 1.5 refresh periods.
     pub late: AtomicU64,
     /// Times the output didn't hand out a frame in time (a covered or stuck display): the engine
@@ -393,13 +398,18 @@ pub struct Status {
     pub asleep: AtomicU64,
     /// Why sharing stopped (no NDI runtime, no DirectX 11), for the UI to say.
     pub share_error: Mutex<Option<String>>,
-    /// How many cells of the thumbnail sheet the last one drew (the edited graph's nodes, at most
-    /// a sheet): the rows past them are black.
-    pub thumbed: AtomicUsize,
     /// A recording finished: its movie, or why it failed.
     pub recorded: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
     /// A still or a replay saved: its file, or why not.
     pub saved: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
+}
+
+#[derive(Default, Clone)]
+pub struct NodeRates {
+    pub key: u64,
+    pub fps: Vec<f32>,
+    pub signals: f32,
+    pub limited: Option<usize>,
 }
 
 /// Node costs, published (arrays past 32 have no Default).
@@ -547,7 +557,7 @@ impl Engine {
         self.preview.take(show)
     }
 
-    /// Hands the newest pictures of the edited graph's nodes to `show`: RGBA8, sRGB, a grid of
+    /// Hands the newest pictures of the edited graph's nodes to `show`: RGBA8, sRGB, the populated rows of
     /// [`THUMBS`] cells of [`THUMB`] each, node n in cell n (left to right, then down).
     pub fn take_thumbs(&self, show: impl FnOnce(&[u8])) -> bool {
         self.thumbs.take(show)
@@ -585,6 +595,7 @@ struct Preview {
     staging: [(wgpu::Buffer, Arc<AtomicU8>); 3],
     /// Which buffer the newest mapped picture is in.
     newest: Mutex<Option<usize>>,
+    rows: [AtomicU32; 3],
 }
 
 impl Preview {
@@ -595,7 +606,7 @@ impl Preview {
         let staging = std::array::from_fn(|_| {
             (device.create_buffer(&wgpu::BufferDescriptor { label: Some("preview readback"), size: bytes, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false }), Arc::new(AtomicU8::new(FREE)))
         });
-        Self { size, stride, texture, staging, newest: Mutex::new(None) }
+        Self { size, stride, texture, staging, newest: Mutex::new(None), rows: Default::default() }
     }
 
     /// A free buffer to copy the next picture into, if one is.
@@ -605,7 +616,12 @@ impl Preview {
 
     /// Records the copy of the drawn picture into buffer `i`.
     fn copy(&self, encoder: &mut wgpu::CommandEncoder, i: usize) {
-        let [width, height] = self.size;
+        self.copy_rows(encoder, i, self.size[1]);
+    }
+
+    fn copy_rows(&self, encoder: &mut wgpu::CommandEncoder, i: usize, height: u32) {
+        let width = self.size[0];
+        self.rows[i].store(height, Release);
         let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.stride), rows_per_image: None };
         encoder.copy_texture_to_buffer(self.texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &self.staging[i].0, layout }, wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
     }
@@ -643,7 +659,7 @@ impl Preview {
         let Some(i) = self.newest.lock().ok().and_then(|mut n| n.take()) else { return false };
         let (buffer, state) = &self.staging[i];
         if let Ok(view) = buffer.slice(..).get_mapped_range() {
-            show(&view);
+            show(&view[..(self.rows[i].load(Acquire) * self.stride) as usize]);
         }
         buffer.unmap();
         state.store(FREE, Relaxed);
@@ -929,7 +945,7 @@ impl Thread {
         // the preview shows an output's projection landing while it's adjusted
         let mut preview_warp: Option<Warp> = None;
         let start = Instant::now();
-        let tick = Duration::from_micros(16_667);
+        let mut rates = RateWindow::new(start);
         // when the next tick is due, without an output's vsync to pace the frames
         let mut deadline = Instant::now();
         // the scene graphs it keeps (a dozen at most: the UI evicts), the live one and the launches
@@ -957,6 +973,11 @@ impl Thread {
         let mut aside = Aside::default();
         loop {
             for command in self.commands.try_iter() {
+                if matches!(&command, Command::Install { key, .. } if *key == edit) {
+                    rates = RateWindow::new(Instant::now());
+                    timing = None;
+                    self.status.costed.store(0, Relaxed);
+                }
                 match command {
                     Command::Install { key, mut graph } => match graphs.iter_mut().find(|g| g.0 == key) {
                         Some(slot) => {
@@ -1036,7 +1057,10 @@ impl Thread {
                         }
                     }
                     Command::Launch { scene, transition, duration_beats, quantize } => show.launch(scene, transition, duration_beats, quantize),
-                    Command::Edit(key) => edit = key,
+                    Command::Edit(key) => {
+                        edit = key;
+                        rates = RateWindow::new(Instant::now());
+                    }
                     Command::Peek(key) => peek = Some((key, PEEK)),
                     Command::Layers(on) => layers = on,
                     Command::Tap(at) => clock.tap(secs(at)),
@@ -1123,7 +1147,8 @@ impl Thread {
             if outputs.iter().all(|o| o.guides.is_none()) {
                 preview_warp = None;
             }
-            // pace: the outputs' vsync when they take frames, else a 60 Hz tick. A display that
+            let tick = canvas_tick(self.status.canvas_fps.load(Relaxed));
+            // pace: the outputs' vsync when they take frames, else the project rate. A display that
             // doesn't (covered, off-screen, stuck) never stops the graph or the preview (ARCHITECTURE.md §5).
             // shortcut: every output is drawn each frame, so the slowest display sets the pace
             // (a 30 Hz one holds a 60 Hz one to 30); a present thread per output would free them
@@ -1273,21 +1298,6 @@ impl Thread {
                         self.status.watched.store(watch, Relaxed);
                     }
                 }
-                // the files' frames due, at each node's speed (or in bars) and direction, in the part
-                // it loops, cued and scrubbed, held or stopped at the end (mappable like any parameter)
-                for p in &mut g.media {
-                    let value = |i: usize, or: f32| g.mods.get(p.node).map_or(or, |m| m.value(i));
-                    // at the master speed too: a breakdown at half time slows the films with the looks
-                    let speed = p.speed.map_or(1.0, |i| value(i, 1.0)) * speed.clamp(0.0, velo_core::MAX_SPEED);
-                    let window = p.range.map_or((0.0, 1.0), |(a, b)| (value(a, 0.0), value(b, 1.0)));
-                    let [direction, cue, scrub, length, end] = p.transport.map(|i| i.map_or(0.0, |i| value(i, 0.0)));
-                    let [direction, length, end] = [direction, length, end].map(|x| x.round() as i32);
-                    let stopped = p.step(&self.queue, delta, crate::media::Transport { speed, window, direction, cue, scrub, length, end, beats, bpm: clock.bpm() });
-                    // every frame, over what the mappings wrote: image.wgsl shows nothing once stopped
-                    if let Some(i) = p.stop {
-                        g.runner.write_param(&self.queue, p.node, i, [f32::from(u8::from(stopped)), 0.0, 0.0, 0.0]);
-                    }
-                }
                 let [w, h] = g.runner.size();
                 let mut globals = [0.0f32; 21];
                 globals[..7].copy_from_slice(&[time as f32, delta, frame as f32, w as f32 / h.max(1) as f32, clock.bpm(), beat_phase, bar_phase]);
@@ -1309,7 +1319,7 @@ impl Thread {
                 // doesn't reach the output. The edited graph's sleepers wake a frame in eight, for
                 // their cards, unless it's going out: a heavy one waking must never drop a frame
                 // of the show.
-                let awake = g.output.map(|out| {
+                let mut awake = g.output.map(|out| {
                     let reads = |n: usize, i: usize| {
                         g.lazy.iter().find(|l| l.0 == n).is_none_or(|(_, l)| l.reads(|p| g.mods.get(n).map_or(0.0, |m| m.value(p)), i))
                             // a Media List's slots that aren't showing or fading
@@ -1328,6 +1338,53 @@ impl Thread {
                 });
                 if *key == edit && awake.is_none() {
                     self.status.asleep.store(0, Relaxed);
+                }
+                if *key == edit {
+                    let adaptive = self.status.adaptive.load(Relaxed) && *key == show.live && fading == 0 && timed;
+                    if !adaptive {
+                        rates.pressure = 0;
+                        rates.limited = None;
+                    }
+                    if let (Some(n), Some(mask)) = (rates.limited, &mut awake) {
+                        // Timed frames measure the full graph, including the limited pass.
+                        if !mask[n] {
+                            rates.pressure = 0;
+                            rates.limited = None;
+                        } else if rates.skip && set.is_none() {
+                            mask[n] = false;
+                            rates.skip = false;
+                        } else {
+                            rates.skip = true;
+                        }
+                    }
+                    rates.count(g.runner.len(), awake.as_deref());
+                    if now.duration_since(rates.since) >= Duration::from_millis(500) {
+                        let elapsed = now.duration_since(rates.since);
+                        if adaptive && awake.is_some() && self.status.costed.load(Relaxed) == edit {
+                            let ms = |n: usize| f32::from_bits(self.status.costs.0[n].load(Relaxed));
+                            let candidate = (0..g.runner.len().min(crate::gpu::MAX_TIMED))
+                                .filter(|&n| Some(n) != g.output && rates.draws[n] > 0 && g.runner.repeatable(n) && !g.media.iter().any(|m| m.node == n) && !g.probes.iter().any(|p| p.node == n) && !g.lists.iter().any(|l| l.node == n))
+                                .max_by(|&a, &b| ms(a).total_cmp(&ms(b)));
+                            let total: f32 = (0..g.runner.len().min(crate::gpu::MAX_TIMED)).map(ms).sum();
+                            rates.adjust(elapsed, budget, total, candidate.map(|n| (n, ms(n))));
+                        }
+                        rates.publish(&self.status, edit, now);
+                    }
+                }
+                // the files' frames due, at each node's speed (or in bars) and direction, in the part
+                // it loops, cued and scrubbed, held or stopped at the end (mappable like any parameter)
+                for p in &mut g.media {
+                    let value = |i: usize, or: f32| g.mods.get(p.node).map_or(or, |m| m.value(i));
+                    // at the master speed too: a breakdown at half time slows the films with the looks
+                    let speed = p.speed.map_or(1.0, |i| value(i, 1.0)) * speed.clamp(0.0, velo_core::MAX_SPEED);
+                    let window = p.range.map_or((0.0, 1.0), |(a, b)| (value(a, 0.0), value(b, 1.0)));
+                    let [direction, cue, scrub, length, end] = p.transport.map(|i| i.map_or(0.0, |i| value(i, 0.0)));
+                    let [direction, length, end] = [direction, length, end].map(|x| x.round() as i32);
+                    let stopped = p.step_visible(&self.queue, delta, crate::media::Transport { speed, window, direction, cue, scrub, length, end, beats, bpm: clock.bpm() }, awake.as_ref().is_none_or(|a| a[p.node]));
+                    // every frame, over what the mappings wrote: image.wgsl shows nothing once stopped
+                    if let Some(i) = p.stop {
+                        g.runner.write_param(&self.queue, p.node, i, [f32::from(u8::from(stopped)), 0.0, 0.0, 0.0]);
+                    }
                 }
                 g.runner.render_timed(&self.queue, &mut encoder, &g.programs, &globals, set, awake.as_deref());
                 for p in &g.probes {
@@ -1498,13 +1555,12 @@ impl Thread {
                 if let Some(i) = thumbs_into {
                     last_thumbs = now;
                     let drawn = g.runner.len().min((THUMBS[0] * THUMBS[1]) as usize);
-                    self.status.thumbed.store(drawn, Relaxed);
                     let cells = (0..drawn).map(|n| {
                         let (col, row) = (n as u32 % THUMBS[0], n as u32 / THUMBS[0]);
                         (g.runner.output(n), [(col * THUMB[0]) as f32, (row * THUMB[1]) as f32, THUMB[0] as f32, THUMB[1] as f32])
                     });
                     thumb_blit.draw_cells(&self.device, &self.queue, &mut encoder, cells, &thumbs_view);
-                    self.thumbs.copy(&mut encoder, i);
+                    self.thumbs.copy_rows(&mut encoder, i, thumb_rows(drawn));
                 }
             }
             // a card's picture, once its graph has rendered long enough (one gone meanwhile: none)
@@ -1566,6 +1622,75 @@ impl Thread {
                 aside.frame(now.elapsed(), budget);
             }
         }
+    }
+}
+
+fn canvas_tick(fps: u32) -> Duration {
+    Duration::from_secs_f64(1.0 / f64::from(if fps == 0 { 60 } else { fps.min(240) }))
+}
+
+fn thumb_rows(nodes: usize) -> u32 {
+    (nodes as u32).div_ceil(THUMBS[0]).clamp(1, THUMBS[1]) * THUMB[1]
+}
+
+struct RateWindow {
+    since: Instant,
+    draws: Vec<u32>,
+    frames: u32,
+    pressure: i8,
+    limited: Option<usize>,
+    skip: bool,
+}
+
+impl RateWindow {
+    fn new(since: Instant) -> Self {
+        Self { since, draws: Vec::new(), frames: 0, pressure: 0, limited: None, skip: false }
+    }
+
+    fn count(&mut self, nodes: usize, awake: Option<&[bool]>) {
+        self.frames += 1;
+        self.draws.resize(nodes, 0);
+        for (i, count) in self.draws.iter_mut().enumerate() {
+            *count += u32::from(awake.is_none_or(|a| a[i]));
+        }
+    }
+
+    // Only react to sustained missed deadlines with a substantial GPU pass. Leave
+    // headroom on recovery so the pass doesn't keep switching on and off.
+    fn adjust(&mut self, elapsed: Duration, budget: Duration, total: f32, candidate: Option<(usize, f32)>) {
+        let ms = budget.as_secs_f32() * 1000.0;
+        let slow = self.frames as f32 * budget.as_secs_f32() < elapsed.as_secs_f32() * 0.92;
+        if self.limited.is_some() {
+            self.pressure = if total < ms * 0.8 { self.pressure - 1 } else { 0 };
+            if self.pressure <= -4 {
+                self.limited = None;
+                self.pressure = 0;
+            }
+        } else if let Some((n, _)) = candidate.filter(|(_, cost)| slow && total >= ms * 0.9 && *cost >= ms * 0.15) {
+            self.pressure += 1;
+            if self.pressure >= 2 {
+                self.limited = Some(n);
+                self.skip = true;
+                self.pressure = 0;
+            }
+        } else {
+            self.pressure = 0;
+        }
+    }
+
+    fn publish(&mut self, status: &Status, key: u64, now: Instant) {
+        let seconds = (now - self.since).as_secs_f32();
+        if let Ok(mut rates) = status.rates.try_lock() {
+            let rates = Arc::make_mut(&mut rates);
+            rates.key = key;
+            rates.signals = self.frames as f32 / seconds;
+            rates.limited = self.limited;
+            rates.fps.clear();
+            rates.fps.extend(self.draws.iter().map(|&n| n as f32 / seconds));
+        }
+        self.since = now;
+        self.draws.fill(0);
+        self.frames = 0;
     }
 }
 
@@ -2232,6 +2357,45 @@ fn out(c: vec3<f32>, a: f32) -> vec4<f32> {
 mod tests {
     use super::*;
     use crate::{BUILTINS, NodeSpec, ShaderNode};
+
+    #[test]
+    fn rates_count_rendered_passes_and_recover_with_headroom() {
+        let start = Instant::now();
+        let mut r = RateWindow::new(start);
+        let status = Status::default();
+        for i in 0..30 {
+            r.count(3, Some(&[true, i % 2 == 0, false]));
+        }
+        let window = Duration::from_millis(500);
+        r.publish(&status, 7, start + window);
+        let sample = status.rates.lock().unwrap();
+        assert_eq!(sample.key, 7);
+        assert_eq!(sample.fps, [60.0, 30.0, 0.0]);
+        assert_eq!(sample.signals, 60.0);
+        r.frames = 24;
+        r.adjust(window, canvas_tick(60), 19.0, Some((1, 8.0)));
+        assert_eq!(r.limited, None);
+        r.adjust(window, canvas_tick(60), 19.0, Some((1, 8.0)));
+        assert_eq!(r.limited, Some(1));
+        r.frames = 30;
+        for _ in 0..3 {
+            r.adjust(window, canvas_tick(60), 10.0, Some((1, 4.0)));
+            assert_eq!(r.limited, Some(1));
+        }
+        r.adjust(window, canvas_tick(60), 10.0, Some((1, 4.0)));
+        assert_eq!(r.limited, None);
+    }
+
+    #[test]
+    fn canvas_pacing_and_thumbnail_bounds() {
+        assert_eq!(canvas_tick(0), canvas_tick(60));
+        assert_eq!(canvas_tick(30).as_micros(), 33333);
+        assert_eq!(canvas_tick(120).as_micros(), 8333);
+        assert_eq!(thumb_rows(3), 72);
+        assert_eq!(thumb_rows(12), 72);
+        assert_eq!(thumb_rows(13), 144);
+        assert_eq!(thumb_rows(600), 576);
+    }
 
     #[test]
     fn node_costs_add_up_to_the_busy_time() {

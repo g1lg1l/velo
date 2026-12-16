@@ -1207,7 +1207,7 @@ impl App {
         };
         let mut loads = Vec::new();
         if let (Some(live), Some(fps)) = (&self.live, u.fps) {
-            let target = 60.0;
+            let target = self.output_hz();
             let frame = live.engine.status.frame_us.load(Relaxed) as f32 / 1000.0;
             let tip = tr!("The engine: {} frames a second, {} ms a frame on its thread; the interface {} ms a frame", format!("{fps:.0}"), format!("{frame:.1}"), format!("{:.1}", self.cpu.stats().0 * 1000.0));
             let strain = 1.0 - fps / target;

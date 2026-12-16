@@ -637,6 +637,12 @@ impl Runner {
         self.frame += 1;
     }
 
+    /// Repeating the last picture is safe only for a single persistent output with no history.
+    pub(crate) fn repeatable(&self, n: usize) -> bool {
+        let node = &self.nodes[n];
+        node.targets.len() == 1 && node.buffers.is_empty() && node.sim.is_none() && node.past.is_none()
+    }
+
     /// The nodes a frame needs: those `roots` read through, where `reads(n, i)` says whether
     /// node n reads its input i this frame.
     pub fn needed(&self, roots: impl IntoIterator<Item = usize>, reads: impl Fn(usize, usize) -> bool) -> Vec<bool> {
@@ -1038,6 +1044,25 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
     }
 
     #[test]
+    fn zero_radius_blur_copies_pixels_and_skipped_passes_hold_their_picture() {
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let programs = [program(&device, "gradient"), program(&device, "blur"), program(&device, "feedback")];
+        let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs: vec![Some(0)] }, NodeSpec { program: 2, inputs: vec![Some(1)] }];
+        let mut runner = Runner::new(&device, &programs, &nodes, &[], [32, 32], &wave_texture(&device)).unwrap();
+        assert!(runner.repeatable(1));
+        assert!(!runner.repeatable(2));
+        runner.write_param(&queue, 1, 0, [0.0; 4]);
+        draw(&device, &queue, &mut runner, &programs, &[]);
+        let original = read(&device, &queue, &runner, 0);
+        assert_eq!(original, read(&device, &queue, &runner, 1));
+        runner.write_param(&queue, 1, 0, [32.0; 4]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        runner.render_timed(&queue, &mut encoder, &programs, &[], None, Some(&[true, false, true]));
+        queue.submit([encoder.finish()]);
+        assert_eq!(original, read(&device, &queue, &runner, 1));
+    }
+
+    #[test]
     fn a_chain_with_feedback_renders_on_the_gpu() {
         crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
         let programs: Vec<Program> = ["gradient", "kaleido", "color", "feedback", "shapes", "blend"].iter().map(|id| program(&device, id)).collect();
@@ -1092,8 +1117,10 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
         assert!(at(&fitted, 0, 16)[0] > bright && at(&fitted, 31, 16)[1] > bright, "red at the left, green at the right");
         let filled = frame(&mut runner, 0.0);
         assert!(at(&filled, 1, 0)[3] > bright, "filled: no band");
-        // 0.6 s later the second frame is due
-        playing.step(&queue, 0.6, crate::media::Transport::default());
+        // The second frame is due while hidden. Keep the texture untouched until wake.
+        playing.step_visible(&queue, 0.6, crate::media::Transport::default(), false);
+        assert!(at(&frame(&mut runner, 1.0), 0, 16)[0] > bright);
+        playing.step(&queue, 0.0, crate::media::Transport::default());
         let next = frame(&mut runner, 1.0);
         assert!(at(&next, 0, 16)[2] > bright && at(&next, 0, 16)[0] < bright, "blue now");
         // which frame shows after `dt` more as `t` says: red (the first) or blue (the second)

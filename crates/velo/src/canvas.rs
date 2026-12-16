@@ -1294,6 +1294,7 @@ struct Look<'a> {
     glow: f32,
     /// What it cost the GPU lately, in ms, where the GPU says.
     cost: Option<f32>,
+    rate: Option<(f32, bool)>,
     /// Nothing it feeds shows now: it sleeps, its picture the last it drew.
     asleep: bool,
     /// The card with its jacks in its foot: what its fill, its border and its glow go round.
@@ -1849,6 +1850,12 @@ fn paint_node(ui: &Ui, painter: &Painter, t: &Theme, r: Rect, zoom: f32, look: L
             let at = painter.text(pos2(right, footer.center().y), Align2::RIGHT_CENTER, text, font(10.5 * zoom), Theme::mix(t.fg_muted, t.cat_signal, 0.5 + 0.5 * glow));
             right = at.left() - 6.0 * zoom;
         }
+        if let Some((fps, limited)) = look.rate {
+            let color = if limited { t.warn } else { t.fg_text };
+            let text = if limited { format!("½ {fps:.0} fps") } else { format!("{fps:.0} fps") };
+            let at = painter.text(pos2(right, footer.center().y), Align2::RIGHT_CENTER, text, mono(t.text_xs * zoom), color);
+            right = at.left() - 6.0 * zoom;
+        }
         // what it costs the GPU: quiet while it's light, amber past 1 ms, red past 4
         if let Some(ms) = look.cost.filter(|ms| *ms >= 0.05) {
             let color = if ms >= 4.0 {
@@ -1863,11 +1870,13 @@ fn paint_node(ui: &Ui, painter: &Painter, t: &Theme, r: Rect, zoom: f32, look: L
         }
         let kind = kind.map_or("?", |k| if name == k.label || name == i18n::t(k.label) { i18n::t(crate::role_of(k)) } else { i18n::t(k.label) }).to_uppercase();
         let left = footer.left() + 10.0 * zoom;
-        kit::fit_text(painter, pos2(left, footer.center().y), Align2::LEFT_CENTER, &kind, mono(t.text_xs * zoom), t.fg_muted, right - left);
+        if right - left > 20.0 * zoom {
+            kit::fit_text(painter, pos2(left, footer.center().y), Align2::LEFT_CENTER, &kind, mono(t.text_xs * zoom), t.fg_muted, right - left);
+        }
+    } else if zoom >= 0.3 {
+        kit::fit_text(painter, pos2(r.left(), r.top() - 3.0), Align2::LEFT_BOTTOM, name, font(t.text_sm), t.fg_text, r.width());
     } else {
-        // zoomed far out the name stays at reading size over the card, as a design tool names
-        // its frames: the graph is still told apart node by node
-        kit::fit_text(painter, pos2(r.left(), r.top() - 4.0), Align2::LEFT_BOTTOM, name, font(t.text_sm), t.fg_text, r.width().max(72.0));
+        painter.rect_filled(header, corner, cat.gamma_multiply(0.65));
     }
     if !look.rows {
         viewer_paint(ui, painter, t, viewer_rect(r, zoom), zoom, &look);
@@ -2815,6 +2824,17 @@ impl App {
             }
         }
         let selected: HashSet<&str> = st.selected.iter().map(String::as_str).collect();
+        let paths = (cam.zoom < TEXT_ZOOM && !selected.is_empty()).then(|| {
+            let roots: Vec<_> = selected.iter().filter_map(|id| index.get(id).copied()).collect();
+            let links: Vec<_> = scene
+                .edges
+                .iter()
+                .filter_map(|e| Some((*index.get(e.from.0.as_str())?, *index.get(e.to.0.as_str())?)))
+                .chain(nodes.iter().enumerate().flat_map(|(j, n)| n.mappings.iter().filter_map(|m| velo_core::signal_output(&m.source)).filter_map(|(id, _)| index.get(id).copied()).map(move |i| (i, j))))
+                .collect();
+            trace_paths(nodes.len(), &roots, &links)
+        });
+        let on_path = |a: usize, b: usize| paths.as_ref().is_some_and(|(up, down)| up[b] || down[a]);
         let lifted = match &st.drag {
             Some(Drag::Wire { lifted: Some(l), .. }) => Some(l),
             _ => None,
@@ -2850,6 +2870,8 @@ impl App {
                 (t.accent, width + 1.0)
             } else if hover == Some(Hit::Wire(e)) {
                 (Theme::mix(cat, t.fg_text, 0.4), width + 0.5)
+            } else if index.get(edge.to.0.as_str()).is_some_and(|&b| on_path(*a, b)) {
+                (t.accent, width + 0.75)
             } else if selected.contains(edge.from.0.as_str()) || selected.contains(edge.to.0.as_str()) {
                 (Theme::mix(t.line, cat, 0.85), width)
             } else {
@@ -2993,7 +3015,7 @@ impl App {
             }
             let fade = if nodes[*i].off { 0.45 } else { 1.0 };
             let lit = if hot || chosen { 0.7 } else { 0.4 * v };
-            let color = Theme::mix(t.cat_signal.gamma_multiply(0.8), t.fg_text, lit).gamma_multiply(fade);
+            let color = if on_path(*i, *j) { t.accent } else { Theme::mix(t.cat_signal.gamma_multiply(0.8), t.fg_text, lit) }.gamma_multiply(fade);
             let stroke = Stroke::new((1.5 + 1.0 * v + f32::from(u8::from(hot || chosen))) * cam.zoom.sqrt(), color);
             painter.extend(Shape::dashed_line(curve, stroke, 6.0 * cam.zoom, 4.0 * cam.zoom));
             for at in bends(&velo_core::Tie::line(&n.id, source), curve) {
@@ -3093,6 +3115,7 @@ impl App {
                 maps: n.mappings.len(),
                 glow,
                 cost,
+                rate: self.live.as_ref().and_then(|l| l.node_rate(&n.id, signal)).filter(|_| !n.off),
                 asleep,
                 shell,
             };
@@ -3183,10 +3206,31 @@ impl App {
                     paint_port(&painter, &t, port(i, j, output), cam.zoom, fed, hot);
                 }
             }
+            if cam.zoom < 0.3 && r.width() >= 22.0 {
+                let at = viewer_rect(r, cam.zoom).center();
+                painter.circle_filled(at, 8.0, t.bg_base.gamma_multiply(0.85));
+                let icon = node_presentation(&n.kind).map_or(icons::FUNCTION, |p| p.0);
+                kit::icon_at(&painter, at, icon, 12.0, t.fg_text);
+            }
             if dim > 0.0 && st.dim.contains(&n.id) {
                 let radius = (f32::from(t.radius_md) * cam.zoom).clamp(2.0, 255.0) as u8;
                 painter.rect_filled(shell.expand(6.0 * cam.zoom.max(0.5)), CornerRadius::same(radius.saturating_add(6)), t.bg_base.gamma_multiply(0.6 * dim));
             }
+        }
+        if cam.zoom < TEXT_ZOOM
+            && let Some(Hit::Node(i) | Hit::Port(i, ..)) = hover
+        {
+            let n = &nodes[i];
+            let mut label = n.name.clone();
+            if !n.off
+                && let Some((fps, limited)) = self.live.as_ref().and_then(|l| l.node_rate(&n.id, signal(i)))
+            {
+                label.push_str(&format!("  {}{fps:.0} fps", if limited { "½ " } else { "" }));
+            }
+            let galley = painter.layout_no_wrap(label, t.body(), t.fg_text);
+            let pos = pos2((rects[i].center().x - galley.size().x * 0.5).clamp(view.left() + 6.0, (view.right() - galley.size().x - 6.0).max(view.left() + 6.0)), (rects[i].top() - galley.size().y - 8.0).max(view.top() + 4.0));
+            painter.rect_filled(Rect::from_min_size(pos, galley.size()).expand(4.0), t.radius_sm, t.bg_panel);
+            painter.galley(pos, galley, t.fg_text);
         }
         // ---- a dragged wire's snap: a bubble grows round the port it'd go into, its end melts into
         // it through a neck that stretches and snaps as it's pulled away; let go, it goes in ----
@@ -3747,10 +3791,26 @@ impl App {
                 st.find = Some(find);
             }
         }
+        if self.settings.minimap && !rects.is_empty() && view.width() > 320.0 {
+            let area = Rect::from_min_size(view.left_bottom() + vec2(t.pad, -152.0), vec2(160.0, 88.0));
+            let bounds = rects.iter().fold(view, |b, r| b.union(*r));
+            let scale = ((area.width() - 12.0) / bounds.width()).min((area.height() - 12.0) / bounds.height());
+            let project = |r: Rect| Rect::from_center_size(area.center() + (r.center() - bounds.center()) * scale, (r.size() * scale).max(vec2(2.0, 2.0)));
+            painter.rect_filled(area, t.radius_md, t.bg_panel);
+            for (i, r) in rects.iter().enumerate() {
+                let color = if st.selected.contains(&nodes[i].id) { t.accent } else { kinds[i].map_or(t.fg_muted, |k| t.category(k.category)) };
+                painter.rect_filled(project(*r), 1, color);
+            }
+            painter.rect_stroke(project(view), 1, Stroke::new(1.0, t.fg_text), StrokeKind::Inside);
+        }
         let corner = view.right_bottom() - vec2(t.pad, t.pad);
         kit::pill(ui.ctx(), &t, "zoom", corner, Align2::RIGHT_BOTTOM, |ui| {
             let r = kit::action(ui, &t, kit::Variant::Ghost, None, &format!("{:.0}%  {}", cam.zoom * 100.0, icons::CARET_DOWN)).on_hover_text(tr!("Zoom"));
             kit::menu(&t, &r).show(|ui| {
+                if kit::menu_tick(ui, &t, self.settings.minimap, tr!("Minimap")).clicked() {
+                    self.settings.minimap ^= true;
+                }
+                ui.separator();
                 let items = [
                     (tr!("Zoom in"), "canvas.zoom_in", ZoomTo::In),
                     (tr!("Zoom out"), "canvas.zoom_out", ZoomTo::Out),
@@ -4573,6 +4633,26 @@ pub fn demo_macros(session: &mut Session) -> Option<String> {
     Some(kaleido)
 }
 
+/// Walk each direction separately so selecting a branch never lights unrelated siblings.
+fn trace_paths(count: usize, roots: &[usize], links: &[(usize, usize)]) -> (Vec<bool>, Vec<bool>) {
+    let walk = |reverse: bool| {
+        let mut next = vec![Vec::new(); count];
+        for &(from, to) in links {
+            let (a, b) = if reverse { (to, from) } else { (from, to) };
+            next[a].push(b);
+        }
+        let mut seen = vec![false; count];
+        let mut stack = roots.to_vec();
+        while let Some(i) = stack.pop() {
+            if !std::mem::replace(&mut seen[i], true) {
+                stack.extend_from_slice(&next[i]);
+            }
+        }
+        seen
+    };
+    (walk(true), walk(false))
+}
+
 /// A node menu tab's icon: its group's (None is All).
 fn group_icon(group: Option<&str>) -> &'static str {
     match group {
@@ -4832,6 +4912,13 @@ mod tests {
             session.run("tie.add", json!({ "pos": [at.x, at.y], "cables": cables })).unwrap();
         }
         assert!(bundles(session.active().unwrap(), &|n| n.pos).is_empty(), "tied once");
+    }
+
+    #[test]
+    fn overview_traces_both_directions_without_sibling_branches() {
+        let (up, down) = trace_paths(6, &[1], &[(0, 1), (1, 2), (2, 3), (3, 2), (4, 2), (0, 5)]);
+        assert_eq!(up, [true, true, false, false, false, false]);
+        assert_eq!(down, [false, true, true, true, false, false]);
     }
 
     #[test]
