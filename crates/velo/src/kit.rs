@@ -144,7 +144,7 @@ pub fn caps(ui: &mut Ui, t: &Theme, text: &str) -> Response {
 /// A label written in capitals (as the strings and their translations are) set in sentence
 /// case, read faster than tracked capitals: its first letter up, the rest down, acronyms kept.
 pub fn sentence(text: &str) -> String {
-    const KEPT: [&str; 16] = ["AI", "MCP", "MIDI", "OSC", "NDI", "BPM", "GPU", "CPU", "UI", "ISF", "WGSL", "FPS", "LFO", "HAP", "API", "URL"];
+    const KEPT: [&str; 19] = ["IA", "Velo", "macOS", "AI", "MCP", "MIDI", "OSC", "NDI", "BPM", "GPU", "CPU", "UI", "ISF", "WGSL", "FPS", "LFO", "HAP", "API", "URL"];
     let mut out = String::with_capacity(text.len());
     for (i, word) in text.split(' ').enumerate() {
         if i > 0 {
@@ -190,7 +190,7 @@ pub fn section<R: Default>(ui: &mut Ui, t: &Theme, icon: &str, title: &str, firs
 }
 
 /// A section's title the width of its panel, its caret on the right turned as open as it is.
-fn section_title(ui: &mut Ui, t: &Theme, icon: &str, title: &str, open: f32) -> Response {
+pub(crate) fn section_title(ui: &mut Ui, t: &Theme, icon: &str, title: &str, open: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), t.text_md + 8.0), Sense::click());
     let h = hover(ui, t, &resp);
     let color = Theme::mix(t.fg_muted, t.fg_text, h);
@@ -247,36 +247,41 @@ pub fn note(ui: &mut Ui, t: &Theme, icon: Option<&str>, text: &str, color: Color
     resp
 }
 
-/// A Preferences page's head: its icon on a tile of the accent, its name large, and a line on
-/// what the page is for.
+/// Preferences have their own reading scale and full-width groups.
 pub fn page_title(ui: &mut Ui, t: &Theme, icon: &str, title: &str, blurb: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = t.pad;
-        let (tile, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-        ui.painter().rect_filled(tile, CornerRadius::same(t.radius_md), t.accent.gamma_multiply(0.16));
-        icon_at(ui.painter(), tile.center(), icon, 18.0, t.accent);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.;
+        let (tile, _) = ui.allocate_exact_size(vec2(46., 46.), Sense::hover());
+        ui.painter().rect_filled(tile, 12, Theme::mix(t.bg_panel, t.accent, 0.12));
+        icon_at(ui.painter(), tile.center(), icon, 24., t.accent);
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(t.text_lg + 3.0).strong().color(t.fg_text));
-            ui.label(RichText::new(blurb).font(t.small()).color(t.fg_muted));
+            ui.spacing_mut().item_spacing.y = 3.;
+            ui.label(RichText::new(title).size(t.text_lg + 5.).strong().color(t.fg_text));
+            hint(ui, t, blurb);
         });
     });
-    ui.add_space(t.pad * 1.5);
+    ui.add_space(t.pad);
 }
 
-/// A group of preferences, set apart by its heading and the room round it, not by a frame: the
-/// name in the text's own color over its rows, straight on the page. Rows end with room of
-/// their own ([`setting`] does); after anything else, add `t.pad`.
+/// Group related controls on a single surface. Rows provide their own bottom space.
 pub fn card<R>(ui: &mut Ui, t: &Theme, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    if !title.is_empty() {
-        ui.label(RichText::new(sentence(title)).size(t.text_md).strong().color(t.fg_text));
-        ui.add_space(t.gap);
-        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, t.line));
-        ui.add_space(t.pad);
-    }
-    let out = add(ui);
-    ui.add_space(t.pad * 1.25);
+    let margin = egui::Margin { left: 18, right: 18, top: 15, bottom: 5 };
+    let out = Frame::new()
+        .fill(t.bg_card)
+        .stroke(Stroke::new(1., t.line))
+        .corner_radius(12)
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.;
+            if !title.is_empty() {
+                ui.label(RichText::new(sentence(title)).size(t.text_md + 1.).strong().color(t.fg_text));
+                ui.add_space(8.);
+            }
+            add(ui)
+        })
+        .inner;
+    ui.add_space(t.pad);
     out
 }
 
@@ -378,7 +383,9 @@ pub fn setting<R>(ui: &mut Ui, t: &Theme, title: &str, detail: &str, add: impl F
 
 /// An on/off switch: a pill whose knob springs to the lit side. A click flips `on`.
 pub fn switch(ui: &mut Ui, t: &Theme, on: &mut bool, label: &str) -> Response {
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
+    let diameter = (t.control_h - 8.).clamp(20., 26.);
+    let radius = diameter * 0.5;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(diameter * 1.8, diameter), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
@@ -392,11 +399,11 @@ pub fn switch(ui: &mut Ui, t: &Theme, on: &mut bool, label: &str) -> Response {
     // switched off by another switch: it keeps its place, but nothing about it looks on
     let lit = if enabled { k } else { 0.2 * k };
     let track = Theme::mix(Theme::mix(t.bg_control, t.fg_text, 0.08 * h), t.accent, lit);
-    painter.rect_filled(rect, CornerRadius::same(10), track);
-    let knob = pos2(rect.left() + 10.0 + x * (rect.width() - 20.0), rect.center().y);
+    painter.rect_filled(rect, CornerRadius::same(radius as u8), track);
+    let knob = pos2(rect.left() + radius + x * (rect.width() - diameter), rect.center().y);
     let knob_color = if enabled { Theme::mix(t.fg_muted, t.fg_text, 0.4 + 0.6 * k.max(h)) } else { Theme::mix(t.bg_control, t.fg_muted, 0.5) };
-    painter.circle_filled(knob, 7.0, knob_color);
-    focus_ring(ui, t, &resp, 10);
+    painter.circle_filled(knob, radius - 3., Theme::mix(knob_color, crate::theme::on_color(t.accent), lit));
+    focus_ring(ui, t, &resp, radius as u8);
     resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, *on, label));
     resp
 }
@@ -683,7 +690,7 @@ fn select_with(ui: &mut Ui, t: &Theme, icon: Option<&str>, name: Option<&str>, t
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_h + 4.0), Sense::click());
     let h = if ui.is_enabled() { hover(ui, t, &resp) } else { 0.0 };
     // the caret turns over while its list is open
-    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) || ui.data(|d| d.get_temp::<Id>(ui.layer_id().id.with("inline choice")) == Some(resp.id));
     let turn = ui.ctx().animate_bool_with_time(resp.id.with("open"), open, t.motion);
     let painter = ui.painter();
     let round = CornerRadius::same(t.radius_sm);
@@ -1102,7 +1109,38 @@ pub fn menu_footer(ui: &mut Ui, t: &Theme, text: &str) {
     });
 }
 
-pub fn choice_menu<I: IntoIterator<Item: AsRef<str>>>(t: &Theme, button: &Response, current: Option<usize>, labels: impl FnOnce() -> I) -> Option<usize> {
+pub fn choice_menu<I: IntoIterator<Item: AsRef<str>>>(ui: &mut Ui, t: &Theme, button: &Response, current: Option<usize>, labels: impl FnOnce() -> I) -> Option<usize> {
+    // A second memory-backed popup would replace its parent. Expand in the parent instead.
+    if ui.stack().contained_in(egui::UiKind::Popup) || ui.stack().contained_in(egui::UiKind::Menu) {
+        let id = ui.layer_id().id.with("inline choice");
+        let open = ui.data(|d| d.get_temp::<Id>(id) == Some(button.id));
+        if button.clicked() {
+            ui.data_mut(|d| {
+                if open {
+                    d.remove::<Id>(id)
+                } else {
+                    d.insert_temp(id, button.id);
+                }
+            });
+        }
+        if open != button.clicked() {
+            return egui::ScrollArea::vertical()
+                .id_salt(button.id)
+                .max_height(160.)
+                .show(ui, |ui| {
+                    let mut picked = None;
+                    for (i, label) in labels().into_iter().enumerate() {
+                        if ui.selectable_label(current == Some(i), label.as_ref()).clicked() {
+                            picked = Some(i);
+                            ui.data_mut(|d| d.remove::<Id>(id));
+                        }
+                    }
+                    picked
+                })
+                .inner;
+        }
+        return None;
+    }
     menu(t, button).show(|ui| choose_labels(ui, t, labels(), current))?.inner
 }
 
@@ -1191,7 +1229,10 @@ pub fn choose(ui: &mut Ui, t: &Theme, items: &[(&str, impl AsRef<str>)], current
 
 /// React Bits' Spotlight Card: a soft light that follows the pointer across a card and
 /// reaches cards nearby; the border catches it.
-pub fn spotlight(ui: &Ui, t: &Theme, rect: Rect, radius: u8) {
+pub fn spotlight(ui: &Ui, t: &Theme, rect: Rect, corner: CornerRadius) {
+    if t.disable_effects {
+        return;
+    }
     let Some(p) = ui.ctx().pointer_hover_pos() else { return };
     const REACH: f32 = 160.0;
     let distance = rect.distance_to_pos(p);
@@ -1204,8 +1245,8 @@ pub fn spotlight(ui: &Ui, t: &Theme, rect: Rect, radius: u8) {
     let glow = Rect::from_center_size(p, Vec2::splat(REACH * 2.0));
     let uv = Rect::from_min_max(((rect.min - glow.min) / glow.size()).to_pos2(), ((rect.max - glow.min) / glow.size()).to_pos2());
     let fill = t.fg_text.gamma_multiply(0.07 * strength);
-    ui.painter().add(egui::epaint::RectShape::filled(rect, CornerRadius::same(radius), fill).with_texture(glow_texture(ui.ctx()), uv));
-    ui.painter().rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0, Theme::mix(t.line, t.fg_muted, 0.7 * strength)), StrokeKind::Inside);
+    ui.painter().add(egui::epaint::RectShape::filled(rect, corner, fill).with_texture(glow_texture(ui.ctx()), uv));
+    ui.painter().rect_stroke(rect, corner, Stroke::new(1.0, Theme::mix(t.line, t.fg_muted, 0.7 * strength)), StrokeKind::Inside);
 }
 
 /// A white disc fading to nothing at its edge (premultiplied), made once: the spotlight's glow.
@@ -1279,7 +1320,7 @@ pub fn modal_flush<R>(ctx: &egui::Context, t: &Theme, id: &str, title: &str, wid
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate); // never grow past the title bar
         region(ui);
         let close = bar_with(ui, t, t.bg_card, |ui| {
-            ui.label(RichText::new(title).strong().color(t.fg_text));
+            ui.label(RichText::new(title).font(t.body()).strong().color(t.fg_text));
             right(ui, |ui| icon_button(ui, t, crate::icons::X, tr!("Close (Esc)"), false).clicked())
         });
         (add(ui), close)
@@ -1322,7 +1363,7 @@ pub fn action_sized(ui: &mut Ui, t: &Theme, variant: Variant, icon: Option<&str>
     let enabled = ui.is_enabled();
     let h = if enabled { hover(ui, t, &resp) } else { 0.0 };
     let (fill, stroke, color) = match variant {
-        Variant::Primary => (Theme::mix(t.fg_text, t.bg_base, 0.1 * h), None, t.bg_base),
+        Variant::Primary => (Theme::mix(t.accent, t.fg_text, 0.1 * h), None, crate::theme::on_color(t.accent)),
         Variant::Secondary => (Theme::mix(t.bg_control, t.fg_text, 0.08 * h), None, t.fg_text),
         Variant::Outline => (t.bg_control.gamma_multiply(h), Some(t.line), t.fg_text),
         Variant::Ghost => (t.bg_control.gamma_multiply(h), None, t.fg_text),

@@ -528,33 +528,33 @@ impl App {
 
     /// Preferences → OSC.
     pub fn prefs_osc(&mut self, ui: &mut Ui, t: &Theme) {
-        kit::page_title(ui, t, icons::BROADCAST, tr!("Control"), tr!("Drive Velo over OSC from a phone, a lighting desk or another app."));
+        kit::page_title(ui, t, icons::BROADCAST, tr!("Control"), tr!("Connect controllers and exchange OSC messages with other apps."));
         kit::card(ui, t, tr!("OSC"), |ui| {
             let o = &mut self.settings.osc;
-            kit::setting(ui, t, tr!("Listen for OSC"), tr!("From TouchOSC, a lighting desk or any tool that sends OSC."), |ui| kit::switch(ui, t, &mut o.enabled, tr!("Listen for OSC")));
-            ui.add_enabled_ui(o.enabled, |ui| {
+            kit::setting(ui, t, tr!("Listen for OSC"), tr!("Receive commands from TouchOSC, a lighting console or another OSC app."), |ui| kit::switch(ui, t, &mut o.enabled, tr!("Listen for OSC")));
+            if o.enabled {
                 kit::divider(ui, t);
                 kit::setting(ui, t, tr!("Port"), "", |ui| ui.add(egui::DragValue::new(&mut o.port).range(1024..=65535)));
+            }
+            if o.enabled || o.ops {
                 kit::divider(ui, t);
-                kit::setting(ui, t, tr!("Run any command"), tr!("/velo/op can change or delete anything in the project, from anyone on this network."), |ui| kit::switch(ui, t, &mut o.ops, tr!("Run any command")))
-            });
-            let status = match (&self.osc, local_ip()) {
-                (Some(osc), ip) => {
-                    let to = ip.map_or_else(|| format!("port {}", osc.port), |ip| format!("{ip}:{}", osc.port));
-                    match &osc.last {
-                        Some((address, at, known)) => tr!("Send to {} · last: {} {} s ago{}", to, address, at.elapsed().as_secs(), if *known { "" } else { " (unknown)" }),
-                        None => tr!("Send to {} · nothing yet", to),
-                    }
-                }
-                (None, _) => tr!("Off").to_string(),
-            };
-            kit::callout(ui, t, icons::BROADCAST, &status, if self.osc.is_some() { t.accent } else { t.fg_muted });
-            ui.add_space(t.pad);
+                kit::setting(ui, t, tr!("Run any command"), tr!("/velo/op can change or delete anything in the project, from anyone on this network."), |ui| kit::switch(ui, t, &mut o.ops, tr!("Run any command")));
+            }
+            if let Some(osc) = &self.osc {
+                let ip = local_ip();
+                let to = ip.map_or_else(|| format!("port {}", osc.port), |ip| format!("{ip}:{}", osc.port));
+                let status = match &osc.last {
+                    Some((address, at, known)) => tr!("Send to {} · last: {} {} s ago{}", to, address, at.elapsed().as_secs(), if *known { "" } else { " (unknown)" }),
+                    None => tr!("Send to {} · nothing yet", to),
+                };
+                kit::callout(ui, t, icons::BROADCAST, &status, t.accent);
+                ui.add_space(t.pad);
+            }
         });
         kit::card(ui, t, tr!("SEND OSC"), |ui| {
             let o = &mut self.settings.osc;
-            kit::setting(ui, t, tr!("Send OSC"), tr!("The values below, to another app or a phone: a TouchOSC fader on /velo/scene/macro/1 follows the macro."), |ui| kit::switch(ui, t, &mut o.send, tr!("Send OSC")));
-            ui.add_enabled_ui(o.send, |ui| {
+            kit::setting(ui, t, tr!("Send OSC"), tr!("Send selected values to another device or app, such as a TouchOSC fader."), |ui| kit::switch(ui, t, &mut o.send, tr!("Send OSC")));
+            if o.send {
                 kit::divider(ui, t);
                 kit::setting(ui, t, tr!("To"), tr!("A computer's name or address, and its port."), |ui| {
                     ui.add(egui::DragValue::new(&mut o.send_port).range(1..=65535));
@@ -565,11 +565,11 @@ impl App {
                 kit::divider(ui, t);
                 kit::setting(ui, t, tr!("Values"), tr!("An address a line: /velo/scene/live, /velo/tempo/bpm, /velo/tempo/beat, /velo/scene/macro/1, /velo/param/<node>/<param>, /velo/signal/<node>"), |_| ());
                 ui.add(egui::TextEdit::multiline(&mut o.send_values).desired_rows(4).desired_width(f32::INFINITY).font(Theme::mono(t.text_sm)));
-            });
+            }
             ui.add_space(t.pad);
         });
         kit::card(ui, t, "MIDI", |ui| {
-            let detail = tr!("Each controller's lights follow Velo, through its output of the same name: a toggled pad, the playing scene's pad, a knob's value. Set its pads to momentary: Velo keeps the toggle.");
+            let detail = tr!("Send scene and control states to the matching MIDI output. Set pads to momentary mode so Velo handles toggles.");
             kit::setting(ui, t, tr!("Light the controllers"), detail, |ui| kit::switch(ui, t, &mut self.settings.midi_feedback, tr!("Light the controllers")));
             ui.add_space(t.pad);
         });

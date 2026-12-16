@@ -57,9 +57,10 @@ pub fn params(kind: &str) -> Option<Vec<Param>> {
             .chain(hit("kick", 1.8, 140.0, 300.0, 60.0, 0.3))
             .chain(hit("snare", 8.0, 1000.0, 8000.0, 80.0, 0.5))
             .chain(hit("hat", 4.0, 8000.0, 20_000.0, 50.0, 0.4))
+            .chain(["kick", "snare", "hat"].into_iter().flat_map(|name| [p(&format!("{name}_ceiling"), float, 30., 1., 30.), p(&format!("{name}_prob_max"), float, 1., 0.05, 1.)]))
             .collect(),
         // no kick while the bass is under a third; a quarter second to fall
-        BEAT_KICK => vec![p("threshold", float, 0.3, 0.0, 1.0), p("release_ms", float, 250.0, 20.0, 2000.0)],
+        BEAT_KICK => vec![p("threshold", float, 0.3, 0.0, 1.0), p("release_ms", float, 250.0, 20.0, 2000.0), p("trigger_level", float, 0.5, 0.01, 1.), p("attack_ms", float, 5., 1., 500.)],
         // the acid line's range to start with, stretched to the range it moves in
         BAND => vec![p("low_hz", float, 300.0, 20.0, 16_000.0), p("high_hz", float, 1500.0, 20.0, 16_000.0), p("auto", ParamType::Bool, 1.0, 0.0, 1.0), p("release_ms", float, 150.0, 1.0, 2000.0)],
         LFO => vec![named("shape", &SHAPES), p("beats", float, 4.0, 0.25, 64.0), p("phase", float, 0.0, 0.0, 1.0)],
@@ -639,7 +640,18 @@ impl Kind {
             CLOCK => Kind::Clock,
             SECTION => Kind::Section,
             // a sharp rise and a fall that drops fast, then tails off
-            BEAT_KICK => Kind::BeatKick(Envelope { threshold: 0.5, attack: 0.005, decay: 0.0, sustain: 1.0, release: v("release_ms", 250.0).clamp(20.0, 2000.0) / 1000.0, curve: 1, gate: false }, v("threshold", 0.3)),
+            BEAT_KICK => Kind::BeatKick(
+                Envelope {
+                    threshold: v("trigger_level", 0.5).clamp(0.01, 1.),
+                    attack: v("attack_ms", 5.).clamp(1., 500.) / 1000.,
+                    decay: 0.0,
+                    sustain: 1.0,
+                    release: v("release_ms", 250.0).clamp(20.0, 2000.0) / 1000.0,
+                    curve: 1,
+                    gate: false,
+                },
+                v("threshold", 0.3),
+            ),
             // the spectrum's level there through a Remap: its own range (or as it is), up at once
             BAND => Kind::Band(
                 [v("low_hz", 300.0), v("high_hz", 1500.0)],
@@ -1444,6 +1456,13 @@ mod tests {
         assert!(v[3] < v[1], "falling: {v:?}");
         let quiet = outputs(&mut s, &[(0.8, 0.0, 0.0), (0.2, 1.0, 0.0), (0.2, 0.5, 0.0)]);
         assert_eq!(quiet[1..], [0.0, 0.0], "the bass under the threshold: no kick");
+        let mut tuned = defaults.clone();
+        tuned.params.insert("trigger_level".into(), [0.8; 4]);
+        tuned.params.insert("attack_ms".into(), [100.; 4]);
+        let mut custom = node(kick(&tuned), [true, true]);
+        let result = outputs(&mut custom, &[(1., 0.6, 0.), (1., 0.9, 0.)]);
+        assert_eq!(result[0], 0.);
+        assert!(result[1] > 0. && result[1] < 1.);
         // nothing wired: the shared bass and beat
         let mut s = Signal { slot: SOURCES.len(), ..node(kick(&defaults), [false, false]) };
         let mut sources = [0.0; SOURCES.len() + 1];

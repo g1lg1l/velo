@@ -39,6 +39,7 @@ pub struct Toast {
     from: f32,
     /// A button on the message ("Undo") and what it's for; what was asked, once clicked.
     action: Option<(String, &'static str)>,
+    reveal: Option<std::path::PathBuf>,
     pub acted: Option<&'static str>,
     /// Seconds on screen.
     life: f32,
@@ -47,7 +48,13 @@ pub struct Toast {
 impl Toast {
     pub fn new(tone: Tone, text: String) -> Self {
         let now = Instant::now();
-        Self { tone, text, born: now, open: false, turned: now, from: 0.0, action: None, acted: None, life: LIFE }
+        Self { tone, text, born: now, open: false, turned: now, from: 0.0, action: None, reveal: None, acted: None, life: LIFE }
+    }
+
+    pub fn file(text: String, path: &std::path::Path) -> Self {
+        let mut toast = Self::new(Tone::Done, text).with_action(tr!("Show in folder"), "reveal");
+        toast.reveal = Some(path.to_owned());
+        toast
     }
 
     /// On screen for `secs` instead of the usual six (a message to read, not a notice).
@@ -160,13 +167,13 @@ fn ago(seconds: u64) -> String {
 }
 
 fn theme_row(ui: &mut Ui, t: &Theme, theme: &Theme, current: bool) -> egui::Response {
-    let r = kit::row(ui, t, Id::unique(("theme-row", &theme.name)), current);
+    let r = kit::row_sized(ui, t, Id::unique(("theme-row", &theme.name)), current, 40.);
     let mut painter = ui.painter_at(r.rect);
     painter.multiply_opacity(kit::row_alpha(ui, &r));
-    painter.text(r.rect.left_center() + vec2(t.pad, 0.0), Align2::LEFT_CENTER, &theme.name, FontId::proportional(13.0), t.fg_text);
-    let size = r.rect.height() - 12.0;
+    kit::fit_text(&painter, r.rect.left_center() + vec2(t.pad, 0.), Align2::LEFT_CENTER, &theme.name, t.body(), t.fg_text, (r.rect.width() - 140.).max(40.));
+    let size = 20.;
     for (i, color) in theme.swatches().into_iter().rev().enumerate() {
-        let min = pos2(r.rect.right() - t.pad - (i + 1) as f32 * (size + 2.0), r.rect.top() + 6.0);
+        let min = pos2(r.rect.right() - t.pad - (i + 1) as f32 * (size + 2.0), r.rect.center().y - size * 0.5);
         let swatch = egui::Rect::from_min_size(min, vec2(size, size));
         painter.rect_filled(swatch, CornerRadius::same(t.radius_sm / 2), color);
         painter.rect_stroke(swatch, CornerRadius::same(t.radius_sm / 2), Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
@@ -199,13 +206,18 @@ impl App {
         let top = ui.max_rect();
         // narrower windows fold the less used controls away: first the panel toggles, the
         // frame rate and the search's label, then the chips' words
-        let compact = top.width() < 1380.0;
-        let tight = top.width() < 1120.0;
+        let compact = top.width() < 1520.0;
+        let tight = top.width() < 1240.0;
         kit::bar(ui, &t, |ui| {
             // the project: its name, plainly, and its menu
             let name = format!("{}{}  {}", self.file_name(), if self.dirty() { " •" } else { "" }, icons::CARET_DOWN);
-            let r = kit::ghost(ui, &t, None, &name).on_hover_text(tr!("The project: new, open, save, export"));
+            let r = if top.width() < 950. { kit::icon_button(ui, &t, icons::FOLDER_OPEN, &name, false) } else { kit::ghost(ui, &t, None, &name) }.on_hover_text(tr!("The project: new, open, save, export"));
             kit::menu(&t, &r).show(|ui| self.file_menu(ui));
+            kit::vsep(ui, &t);
+            if let Some(view) = kit::segmented(ui, &t, usize::from(self.performance), &["Studio", "Live"]) {
+                self.performance = view == 1;
+                ui.ctx().request_repaint();
+            }
             ui.add_space(t.pad);
             // the sound: what's heard, and its tempo
             kit::group(ui, &t, |ui| {
@@ -243,6 +255,9 @@ impl App {
                     self.command("app.preferences");
                 }
                 kit::vsep(ui, &t);
+                if self.performance {
+                    return;
+                }
                 self.chat_toggle(ui, &t);
                 // the panels around the canvas, each glyph turned to its edge; focus mode lights up
                 let open = self.settings.panels;
@@ -293,6 +308,9 @@ impl App {
                     });
                 }
                 kit::vsep(ui, &t);
+                if top.width() < 920. {
+                    return;
+                }
                 // undo and redo, with the other actions
                 for (id, icon, label) in [("edit.redo", icons::ARROW_U_UP_RIGHT, self.session.redo_label()), ("edit.undo", icons::ARROW_U_UP_LEFT, self.session.undo_label())] {
                     let what = if id == "edit.undo" { tr!("Undo") } else { tr!("Redo") };
@@ -343,7 +361,13 @@ impl App {
         let (current, level) = (live.audio.input.clone(), live.engine.features.load()[0]);
         let (text, tip) = audio_words(&state, current.as_ref());
         // a narrow bar shortens the name
-        let text = if tight && text.chars().count() > 16 { format!("{}…", text.chars().take(15).collect::<String>()) } else { text };
+        let text = if ui.ctx().content_rect().width() < 810. {
+            String::new()
+        } else if tight && text.chars().count() > 16 {
+            format!("{}…", text.chars().take(15).collect::<String>())
+        } else {
+            text
+        };
         // room on the right for the level: a ring whose middle fills with the sound
         let caret = format!("         {}", icons::CARET_DOWN);
         let r = kit::button(ui, t, Some(icons::SPEAKER_HIGH), &format!("{text}{caret}"), false);
@@ -695,7 +719,7 @@ impl App {
                                 let choices = midi::behaviors(b);
                                 if choices.len() > 1 {
                                     let r = kit::button(ui, t, None, &format!("{}  {}", midi::behavior_name(b.behavior), icons::CARET_DOWN), false);
-                                    if let Some(k) = kit::choice_menu(t, &r, choices.iter().position(|c| *c == b.behavior), || choices.iter().map(|c| midi::behavior_name(*c))) {
+                                    if let Some(k) = kit::choice_menu(ui, t, &r, choices.iter().position(|c| *c == b.behavior), || choices.iter().map(|c| midi::behavior_name(*c))) {
                                         behave = Some((i, choices[k]));
                                     }
                                 }
@@ -1366,8 +1390,12 @@ impl App {
         // which are still there, and when each was saved (the list they're of, to see it change)
         type Looked = (Vec<std::path::PathBuf>, std::sync::Arc<Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>>);
         let looked = Id::unique("start recent");
+        let search = looked.with("filter");
         if !self.start {
-            ctx.data_mut(|d| d.remove_temp::<Looked>(looked));
+            ctx.data_mut(|d| {
+                d.remove_temp::<Looked>(looked);
+                d.remove_temp::<String>(search);
+            });
             return;
         }
         let t = self.theme.clone();
@@ -1384,11 +1412,16 @@ impl App {
         let mut forget: Option<std::path::PathBuf> = None;
         let (has_recovery, mut restore, mut discard) = (self.recovery.is_some(), false, false);
         let mut open = false;
-        let mut leave = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut query = ctx.data(|d| d.get_temp::<String>(search)).unwrap_or_default();
+        let mut leave = !self.show_settings && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if leave && !query.is_empty() {
+            query.clear();
+            leave = false;
+        }
         egui::Area::new(Id::unique("start")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(true).show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter().rect_filled(rect, 0.0, t.bg_base);
-            let width = (rect.width() - 64.0).min(680.0);
+            let width = (rect.width() - 48.0).min(784.0);
             let column = egui::Rect::from_min_size(pos2(rect.center().x - width / 2.0, rect.top() + (rect.height() * 0.12).max(24.0)), vec2(width, rect.height() * 0.88 - 24.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(column).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1405,6 +1438,7 @@ impl App {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         leave |= kit::icon_button(ui, &t, icons::X, tr!("Start with an empty project (Esc)"), false).clicked();
+                        self.start_updates(ui, &t);
                         ui.label(RichText::new(env!("CARGO_PKG_VERSION")).font(Theme::mono(t.text_xs)).color(t.fg_muted));
                     });
                 });
@@ -1413,20 +1447,22 @@ impl App {
                 let starts =
                     [(icons::FILE_PLUS, tr!("New project"), tr!("Start from an empty canvas")), (icons::FOLDER_OPEN, tr!("Open…"), tr!("A project on this computer")), (icons::PLAY, tr!("Open the demo"), tr!("See what Velo does, live"))];
                 let gap = t.pad;
-                let tile = vec2((width - 2.0 * gap) / 3.0, 84.0);
+                let tile = vec2((width - 2.0 * gap) / 3.0, 104.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for (i, (icon, title, what)) in starts.into_iter().enumerate() {
                         let (r, resp) = ui.allocate_exact_size(tile, Sense::click());
                         let h = kit::hover(ui, &t, &resp);
                         let painter = ui.painter();
-                        painter.rect(r, CornerRadius::same(t.radius_md), Theme::mix(t.bg_panel, t.fg_text, 0.03 + 0.05 * h), Stroke::new(1.0, Theme::mix(t.line, t.accent, h * 0.7)), egui::StrokeKind::Inside);
-                        let center = r.left_top() + vec2(27.0, 23.0);
-                        painter.rect_filled(egui::Rect::from_center_size(center, vec2(28., 28.)), 8, Theme::mix(t.bg_panel, t.accent, 0.12 + 0.12 * h));
-                        kit::icon_at(painter, center, icon, 17.0, Theme::mix(t.accent, t.fg_text, 0.35));
-                        kit::icon_at(painter, r.right_top() + vec2(-20., 23.), icons::ARROW_RIGHT, 14., Theme::mix(t.fg_muted, t.fg_text, h));
-                        kit::fit_text(painter, r.left_top() + vec2(14., 50.), Align2::LEFT_CENTER, title, t.body(), t.fg_text, r.width() - 28.);
-                        kit::fit_text(painter, r.left_top() + vec2(14., 68.), Align2::LEFT_CENTER, what, t.small(), t.fg_muted, r.width() - 28.);
+                        let ink = if i == 0 { t.accent } else { t.fg_muted };
+                        let fill = Theme::mix(t.bg_panel, t.accent, if i == 0 { 0.15 + 0.12 * h } else { 0.06 * h });
+                        painter.rect(r, t.radius_md, fill, Stroke::new(1., Theme::mix(t.line, t.accent, if i == 0 { 0.55 + 0.45 * h } else { 0.65 * h })), egui::StrokeKind::Inside);
+                        let center = r.left_top() + vec2(31., 28.);
+                        painter.rect_filled(egui::Rect::from_center_size(center, vec2(32., 32.)), 9, if i == 0 { t.accent } else { t.bg_control });
+                        kit::icon_at(painter, center, icon, 18., if i == 0 { crate::theme::on_color(t.accent) } else { t.fg_text });
+                        kit::icon_at(painter, r.right_top() + vec2(-24. + 3. * h, 27.), icons::ARROW_RIGHT, 16., Theme::mix(ink, t.fg_text, 0.3 + 0.7 * h));
+                        kit::fit_text(painter, r.left_top() + vec2(16., 62.), Align2::LEFT_CENTER, title, egui::FontId::proportional(t.text_md + 2.), t.fg_text, r.width() - 32.);
+                        kit::fit_text(painter, r.left_top() + vec2(16., 83.), Align2::LEFT_CENTER, what, t.small(), t.fg_muted, r.width() - 32.);
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             match i {
                                 0 => pick = Some(crate::files::Pending::New),
@@ -1461,33 +1497,41 @@ impl App {
                     });
                     ui.add_space(t.pad * 2.0);
                 }
-                kit::caps(ui, &t, tr!("RECENT PROJECTS"));
-                ui.add_space(t.gap + 2.0);
-                if recent.is_empty() {
-                    kit::hint(ui, &t, tr!("Projects you open or save show up here."));
-                }
+                ui.horizontal(|ui| {
+                    kit::heading(ui, &t, icons::CLOCK_COUNTER_CLOCKWISE, tr!("RECENT PROJECTS"));
+                    if !recent.is_empty() {
+                        kit::right(ui, |ui| {
+                            if !query.is_empty() && kit::icon_button(ui, &t, icons::X, tr!("Clear"), false).clicked() {
+                                query.clear();
+                            }
+                            ui.add(kit::field(&mut query).hint_text(tr!("Search…")).desired_width(ui.available_width().clamp(60., 212.)));
+                        });
+                    }
+                });
+                ui.add_space(t.pad);
+                let filter = query.trim().to_lowercase();
+                let mut found = false;
                 kit::scroll(ui, &t, "start recent", false, t.bg_base, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     for (path, saved) in recent.iter() {
                         let name = path.file_stem().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+                        let folder = path.parent().map(tilde).unwrap_or_default();
+                        if !filter.is_empty() && !name.to_lowercase().contains(&filter) && !folder.to_lowercase().contains(&filter) {
+                            continue;
+                        }
+                        found = true;
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::click());
                         let h = kit::hover(ui, &t, &resp);
                         let painter = ui.painter();
-                        painter.rect_filled(r, CornerRadius::same(t.radius_md), t.fg_text.gamma_multiply(0.06 * h));
-                        // a wash of its own, from its name: the same every time
-                        let hue = name.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b))) % 360;
-                        let (a, _) = widgets::wash(&t, hue as f32 / 360.0);
-                        let swatch = egui::Rect::from_center_size(r.left_center() + vec2(26.0, 0.0), vec2(36.0, 36.0));
-                        painter.rect_filled(swatch, CornerRadius::same(t.radius_sm), a.gamma_multiply(0.55));
-                        kit::icon_at(painter, swatch.center(), icons::STACK, 16.0, t.fg_text.gamma_multiply(0.85));
-                        painter.text(r.left_center() + vec2(56.0, -8.0), Align2::LEFT_CENTER, &name, t.body(), t.fg_text);
-                        let folder = path.parent().map(tilde).unwrap_or_default();
+                        painter.rect(r, t.radius_md, Theme::mix(t.bg_panel, t.fg_text, 0.055 * h), Stroke::new(1., Theme::mix(t.line, t.accent, h * 0.7)), egui::StrokeKind::Inside);
+                        let swatch = egui::Rect::from_center_size(r.left_center() + vec2(49., 0.), vec2(78., 46.));
+                        widgets::project_art(painter, &t, swatch, widgets::hue_of(&name));
                         let when = saved.and_then(|at| at.elapsed().ok()).map(|age| ago(age.as_secs())).unwrap_or_default();
-                        let when = painter.text(r.right_center() - vec2(14.0, 0.0), Align2::RIGHT_CENTER, when, t.small(), t.fg_muted);
-                        // the folder, cut short before the date
-                        let room = when.left() - (r.left() + 56.0) - t.pad;
-                        let galley = painter.layout(folder, t.small(), t.fg_muted, f32::INFINITY);
-                        painter.with_clip_rect(egui::Rect::from_min_size(r.left_center() + vec2(56.0, 0.0), vec2(room.max(0.0), 20.0))).galley(r.left_center() + vec2(56.0, 2.0), galley, t.fg_muted);
+                        let when = painter.text(r.right_center() - vec2(42., 0.), Align2::RIGHT_CENTER, when, t.small(), t.fg_muted);
+                        kit::icon_at(painter, r.right_center() - vec2(21. - h * 3., 0.), icons::ARROW_RIGHT, 14., Theme::mix(t.fg_muted, t.fg_text, h));
+                        let room = (when.left() - r.left() - 116.).max(0.);
+                        kit::fit_text(painter, r.left_center() + vec2(102., -10.), Align2::LEFT_CENTER, &name, t.body(), t.fg_text, room);
+                        kit::fit_text(painter, r.left_center() + vec2(102., 10.), Align2::LEFT_CENTER, folder, t.small(), t.fg_muted, room);
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(path.display().to_string());
                         if resp.clicked() {
                             pick = Some(crate::files::Pending::Open(path.clone()));
@@ -1500,9 +1544,13 @@ impl App {
                             }
                         });
                     }
+                    if !found {
+                        kit::hint(ui, &t, if recent.is_empty() { tr!("Projects you open or save show up here.") } else { tr!("No matching projects") });
+                    }
                 });
             });
         });
+        ctx.data_mut(|d| d.insert_temp(search, query));
         if open {
             self.open_dialog();
         }
@@ -1577,15 +1625,15 @@ impl App {
 
             // its button, under the message on the right
             let button = action.as_ref().filter(|_| b > body_h * 0.8).map(|g| egui::Rect::from_min_size(pos2(body.right() - PAD - g.size().x - 12.0, body.bottom() - PAD - g.size().y - 8.0), g.size() + vec2(12.0, 8.0)));
+            let hit = ui.interact(pill, Id::unique("toast-pill"), Sense::click());
+            let hit_body = ui.interact(if b > 1.0 { body } else { egui::Rect::NOTHING }, Id::unique("toast-body"), Sense::click());
             let pressed = button.is_some_and(|r| ui.interact(r, Id::unique("toast-action"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked());
             if pressed {
                 toast.acted = toast.action.as_ref().map(|a| a.1);
                 toast.born = now - Duration::from_secs_f32(life.max(age));
             }
-            let hit = ui.interact(pill, Id::unique("toast-pill"), Sense::click());
-            let hit_body = ui.interact(if b > 1.0 { body } else { egui::Rect::NOTHING }, Id::unique("toast-body"), Sense::click());
-            let hovered = hit.hovered() || hit_body.hovered();
-            if hit.clicked() || hit_body.clicked() {
+            let hovered = hit.hovered() || hit_body.hovered() || button.is_some_and(|r| ui.rect_contains_pointer(r));
+            if pressed || hit.clicked() || hit_body.clicked() {
                 toast.born = now - Duration::from_secs_f32(life.max(age));
             } else if hovered && age > collapse_at - 1.0 && age < life {
                 // held open: the clock waits a second short of folding back
@@ -1656,6 +1704,11 @@ impl App {
                 painter.galley(pos2(badge.x + 9.0 + 7.0, badge.y - name.size().y / 2.0), name, color);
             });
         });
+        if let Some(path) = self.toast.as_mut().filter(|t| t.acted == Some("reveal")).and_then(|t| t.reveal.take())
+            && let Err(e) = crate::files::reveal(&path)
+        {
+            self.say(Tone::Error, e.to_string());
+        }
         // frames while something moves; in between, wake for the next step
         let toast = self.toast.as_ref().expect("still there");
         let settled = age > EXPAND_AT + SPRING && (now - toast.turned).as_secs_f32() > SPRING && age < life;
@@ -1672,59 +1725,76 @@ impl App {
             return;
         }
         let t = self.theme.clone();
-        let pages = [(icons::GEAR_SIX, tr!("General")), (icons::SPEAKER_HIGH, tr!("Audio")), (icons::ROBOT, tr!("AI and agents")), (icons::BROADCAST, tr!("Control")), (icons::INFO, tr!("About"))];
+        let mut window = t.clone();
+        window.bg_card = t.bg_panel;
+        let pages = [
+            (icons::GEAR_SIX, tr!("General")),
+            (icons::SPEAKER_HIGH, tr!("Audio")),
+            (icons::ROBOT, tr!("AI and agents")),
+            (icons::BROADCAST, tr!("Control")),
+            (icons::PALETTE, tr!("Appearance")),
+            (icons::INFO, tr!("About")),
+            (icons::KEYBOARD, tr!("Shortcuts")),
+        ];
         let key = Id::unique("preferences page");
         // (VELO_DEMO_PREFS=n: opened on page n, for screenshots)
         let first = std::env::var("VELO_DEMO_PREFS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut page = ctx.data(|d| d.get_temp::<usize>(key)).unwrap_or(first).min(pages.len() - 1);
-        let width = (ctx.content_rect().width() - 64.0).min(860.0);
-        let height = (ctx.content_rect().height() - 160.0).clamp(300.0, 600.0);
+        let width = (ctx.content_rect().width() - 40.).clamp(320., 884.);
+        let height = (ctx.content_rect().height() - t.bar_h - 48.).clamp(280., 672.);
+        let rail = (width * 0.23).clamp(136., 180.);
+        let row_height = ((height - 54.) / pages.len() as f32).min(40.);
         // the page turned to fades in and settles up a few pixels
         let (turned_key, now) = (Id::unique("preferences turned"), ctx.input(|i| i.time));
         let turned = ctx.data(|d| d.get_temp::<f64>(turned_key)).unwrap_or(now - 1.0);
         let k = if t.motion > 0.0 { kit::ease(((now - turned) / 0.22) as f32) } else { 1.0 };
         let was = page;
-        let ((), close) = kit::modal_flush(ctx, &t, "preferences", tr!("Preferences"), width, |ui| {
+        let ((), close) = kit::modal_flush(ctx, &window, "preferences", tr!("Preferences"), width, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 // the sections, down the left
-                ui.allocate_ui_with_layout(vec2(190.0, height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_min_size(vec2(190.0, height));
+                ui.allocate_ui_with_layout(vec2(rail, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_size(vec2(rail, height));
                     // darker than the page beside it: the two are told apart by that, not by a line
-                    let side = egui::Rect::from_min_size(ui.max_rect().min, vec2(190.0, height));
+                    let side = egui::Rect::from_min_size(ui.max_rect().min, vec2(rail, height));
                     ui.painter().rect_filled(side, CornerRadius { sw: t.radius_md, ..CornerRadius::ZERO }, t.bg_base);
                     ui.add_space(t.gap * 2.0);
-                    for (i, (icon, label)) in pages.iter().enumerate() {
-                        let r = kit::row_sized(ui, &t, Id::unique(("preferences row", i)), i == page, 36.0);
+                    for i in [0, 4, 1, 2, 3, 6, 5] {
+                        let (icon, label) = pages[i];
+                        let r = kit::row_sized(ui, &t, Id::unique(("preferences row", i)), i == page, row_height);
                         let painter = ui.painter();
-                        kit::icon_at(painter, pos2(r.rect.left() + 20.0, r.rect.center().y), icon, 15.0, if i == page { t.accent } else { t.fg_muted });
-                        painter.text(pos2(r.rect.left() + 38.0, r.rect.center().y), Align2::LEFT_CENTER, *label, t.body(), if i == page { t.fg_text } else { t.fg_muted });
+                        kit::icon_at(painter, pos2(r.rect.left() + 24.0, r.rect.center().y), icon, 19.0, if i == page { t.accent } else { t.fg_muted });
+                        kit::fit_text(painter, pos2(r.rect.left() + 44., r.rect.center().y), Align2::LEFT_CENTER, label, t.body(), if i == page { t.fg_text } else { t.fg_muted }, rail - 50.);
                         if r.clicked() {
                             page = i;
                         }
                     }
                     // which Velo this is, at the foot
                     let foot = pos2(ui.max_rect().left() + 20.0, ui.max_rect().top() + height - 18.0);
-                    ui.painter().text(foot, Align2::LEFT_CENTER, concat!("Velo ", env!("CARGO_PKG_VERSION")), Theme::mono(t.text_xs), t.fg_muted.gamma_multiply(0.7));
+                    ui.painter().text(foot, Align2::LEFT_CENTER, concat!("Velo ", env!("CARGO_PKG_VERSION")), Theme::mono(t.text_xs), t.fg_muted);
                 });
                 // the picked one
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), height), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_min_size(vec2(ui.available_width(), height));
                     // the pages' text wraps (the modal truncates by default)
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    kit::scroll(ui, &t, ("prefs", page), true, t.bg_card, |ui| {
+                    let mut layout = t.clone();
+                    layout.pad = if width > 760. { 18. } else { 12. };
+                    layout.gap = 2.;
+                    kit::scroll(ui, &layout, ("prefs", page), true, t.bg_panel, |ui| {
                         ui.multiply_opacity(k);
-                        ui.add_space(t.gap + 8.0 * (1.0 - k));
+                        ui.add_space(8.0 * (1.0 - k));
                         match page {
                             // General: the language, the theme, motion, the shader editor
                             0 => {
                                 self.prefs_general(ui, &t);
-                                self.prefs_theme(ui, &t);
                                 self.prefs_code(ui, &t);
                             }
                             1 => self.prefs_audio(ui, &t),
                             2 => self.prefs_agents(ui, &t),
                             3 => self.prefs_osc(ui, &t),
+                            4 => self.prefs_theme(ui, &t),
+                            6 => self.prefs_keys(ui, &t),
                             // About: which Velo this is, its updates, who makes it
                             _ => self.prefs_about(ui, &t),
                         }
@@ -1739,6 +1809,9 @@ impl App {
         if k < 1.0 || page != was {
             ctx.request_repaint();
         }
+        if close || page != 6 {
+            ctx.data_mut(|d| d.remove::<String>(Id::unique("capture shortcut")));
+        }
         if close {
             self.show_settings = false;
         }
@@ -1752,9 +1825,9 @@ impl App {
 
     /// Audio: following the music, and on macOS the permission to hear the computer, step by step.
     fn prefs_audio(&mut self, ui: &mut Ui, t: &Theme) {
-        kit::page_title(ui, t, icons::SPEAKER_HIGH, tr!("Audio"), tr!("How Velo follows the music, and what it's allowed to hear."));
+        kit::page_title(ui, t, icons::SPEAKER_HIGH, tr!("Audio"), tr!("Sync the show to music and set up audio capture."));
         kit::card(ui, t, tr!("TEMPO"), |ui| {
-            let detail = tr!("On by default when Velo hears the computer or an app. Setting the tempo by hand turns it off.");
+            let detail = tr!("Detect BPM automatically from the input. Setting a tempo manually disables detection.");
             kit::setting(ui, t, tr!("Follow the music's tempo"), detail, |ui| kit::switch(ui, t, &mut self.settings.auto_bpm, tr!("Follow the music's tempo")));
         });
         // only macOS asks for a permission to hear the computer
@@ -1763,7 +1836,7 @@ impl App {
         }
         kit::card(ui, t, tr!("HEARING THE COMPUTER (MACOS)"), |ui| {
             let text = tr!(
-                "Velo hears what the computer plays only with your permission.\n1. Open System Settings (the button below takes you there).\n2. Privacy & Security, then Screen & System Audio Recording.\n3. Under System Audio Recording Only, switch Velo on. If it isn't listed, click +, pick Velo in your Applications folder and switch it on.\n4. Quit Velo and open it again.\nFor a microphone or an audio interface: Privacy & Security, then Microphone, Velo on.\nEvery new build of Velo may ask again: macOS ties the permission to the build. If it stops hearing after an update, switch Velo off and on there, or remove it with - and add it again."
+                "To capture audio from apps, allow Velo to record system audio.\n1. Open System Settings and go to Privacy & Security.\n2. Select Screen & System Audio Recording.\n3. Enable Velo under System Audio Recording Only. If missing, use + to add it from Applications.\n4. Quit and reopen Velo.\nFor microphones and audio interfaces, enable Velo under Privacy & Security → Microphone.\nIf audio stops after an update, turn the permission off and on again or remove and re-add Velo."
             );
             // its first line says why, the numbered ones are the steps, the rest is what else to know
             let mut lines = text.lines();
@@ -1790,12 +1863,12 @@ impl App {
 
     fn prefs_general(&mut self, ui: &mut Ui, t: &Theme) {
         // each language under its own name, so it's found whatever the current one is
-        kit::page_title(ui, t, icons::GEAR_SIX, tr!("General"), tr!("Velo's language, its looks, and the editor your shaders open in."));
+        kit::page_title(ui, t, icons::GEAR_SIX, tr!("General"), tr!("Choose your language, reduce motion and set up your shader editor."));
         kit::card(ui, t, tr!("LANGUAGE"), |ui| {
             let current = Lang::ALL.iter().position(|l| *l == self.settings.language).unwrap_or(0);
             // a list to pick from: it stays one row however many languages there are
             let r = kit::select(ui, t, Some(icons::TRANSLATE), Lang::ALL[current].name());
-            let picked = kit::choice_menu(t, &r, Some(current), || Lang::ALL.iter().map(|l| l.name()));
+            let picked = kit::choice_menu(ui, t, &r, Some(current), || Lang::ALL.iter().map(|l| l.name()));
             if let Some(i) = picked {
                 self.settings.language = Lang::ALL[i];
                 i18n::set(Lang::ALL[i]);
@@ -1804,7 +1877,7 @@ impl App {
         });
         kit::card(ui, t, tr!("MOTION"), |ui| {
             let mut reduce = self.settings.reduce_motion;
-            let detail = tr!("Panels, menus and lists appear without animating.");
+            let detail = tr!("Open panels and menus without transitions. Canvas effects have separate controls in Appearance.");
             if kit::setting(ui, t, tr!("Reduce motion"), detail, |ui| kit::switch(ui, t, &mut reduce, tr!("Reduce motion"))).changed() {
                 self.settings.reduce_motion = reduce;
                 self.use_theme(ui.ctx(), self.settings.theme.clone());
@@ -1859,10 +1932,161 @@ impl App {
         });
     }
 
+    fn prefs_keys(&mut self, ui: &mut Ui, t: &Theme) {
+        kit::page_title(ui, t, icons::KEYBOARD, tr!("Keyboard shortcuts"), tr!("Click a shortcut and press the new keys. Escape cancels."));
+        let capture = Id::unique("capture shortcut");
+        let mut active = ui.data(|d| d.get_temp::<String>(capture)).unwrap_or_default();
+        let map = &mut self.settings.keymap;
+        let mut error = ui.data(|d| d.get_temp::<String>(capture.with("error"))).unwrap_or_default();
+        if !active.is_empty() {
+            let event = ui.input_mut(|input| {
+                let mut chord = None;
+                input.events.retain(|e| {
+                    match e {
+                        egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers, .. } => chord = Some((keymap::chord_key(*key, *physical_key, *modifiers), *modifiers)),
+                        egui::Event::Copy => chord = Some((Key::C, Modifiers::COMMAND)),
+                        egui::Event::Cut => chord = Some((Key::X, Modifiers::COMMAND)),
+                        egui::Event::Paste(_) => chord = Some((Key::V, Modifiers::COMMAND)),
+                        _ => return true,
+                    }
+                    false
+                });
+                chord
+            });
+            if let Some((key, mods)) = event {
+                if key == Key::Escape {
+                    active.clear();
+                    error.clear();
+                } else if let Some((other, _)) = map.bindings().iter().find(|(id, k)| *id != active && keymap::fires(key, mods, k)) {
+                    let name = COMMANDS.iter().find(|c| c.id == *other).unwrap().label;
+                    error = tr!("Already used by {}", i18n::t(name));
+                } else {
+                    let mods = Modifiers { mac_cmd: false, ctrl: mods.ctrl && !mods.command, ..mods };
+                    map.changed.insert(std::mem::take(&mut active), vec![egui::KeyboardShortcut::new(mods, key)]);
+                    error.clear();
+                }
+            }
+        }
+        if kit::button(ui, t, None, tr!("Reset all shortcuts"), false).clicked() {
+            map.changed.clear();
+            active.clear();
+        }
+        let mut group = "";
+        for cmd in &COMMANDS {
+            if group != cmd.group {
+                group = cmd.group;
+                ui.add_space(t.pad);
+                kit::divider(ui, t);
+                ui.label(RichText::new(i18n::t(group)).strong().color(t.accent));
+            }
+            let listening = active == cmd.id;
+            let label = map.label(cmd.id);
+            ui.horizontal(|ui| {
+                ui.label(i18n::t(cmd.label));
+                kit::right(ui, |ui| {
+                    if kit::icon_button(ui, t, icons::X, tr!("Clear shortcut"), false).clicked() {
+                        map.changed.insert(cmd.id.into(), vec![]);
+                        active.clear();
+                    }
+                    let text = if listening {
+                        tr!("Press keys…")
+                    } else if label.is_empty() {
+                        "—"
+                    } else {
+                        &label
+                    };
+                    if kit::button(ui, t, None, text, listening).clicked() {
+                        active = if listening { String::new() } else { cmd.id.into() };
+                        error.clear();
+                    }
+                });
+            });
+            if listening && !error.is_empty() {
+                kit::hint(ui, t, &error);
+            }
+        }
+        ui.data_mut(|d| {
+            d.insert_temp(capture, active);
+            d.insert_temp(capture.with("error"), error);
+        });
+    }
+
     fn prefs_theme(&mut self, ui: &mut Ui, t: &Theme) {
+        kit::page_title(ui, t, icons::PALETTE, tr!("Appearance"), tr!("Customize the interface. These changes do not affect video output."));
+        kit::card(ui, t, tr!("Interface scale"), |ui| {
+            let current = self.settings.ui_percent.unwrap_or(100);
+            ui.horizontal_wrapped(|ui| {
+                for p in [80, 90, 100, 110, 125, 150] {
+                    if kit::button(ui, t, None, &format!("{p}%"), current == p).clicked() {
+                        self.settings.ui_percent = Some(p);
+                        ui.ctx().set_zoom_factor(p as f32 / 100.);
+                    }
+                }
+            });
+            kit::hint(ui, t, tr!("Canvas zoom and video resolution stay unchanged."));
+        });
+        kit::card(ui, t, tr!("Accent color"), |ui| {
+            // Audio In first, followed by Tailwind 500 swatches.
+            const COLORS: [u32; 12] = [0xa3e635, 0x00c950, 0x00bc7d, 0x00bba7, 0x00b8db, 0x2b7fff, 0x615fff, 0xad46ff, 0xf6339a, 0xff2056, 0xff6900, 0xf0b100];
+            let mut choice = self.settings.accent;
+            let mut rgb = choice.unwrap_or([t.accent.r(), t.accent.g(), t.accent.b()]);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6., 6.);
+                for value in COLORS {
+                    let [_, r, g, b] = value.to_be_bytes();
+                    let color = egui::Color32::from_rgb(r, g, b);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(30., 30.), Sense::click());
+                    let label = format!("#{value:06X}");
+                    let selected = rgb == [r, g, b];
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
+                    ui.painter().rect_filled(rect.shrink(if resp.hovered() { 0. } else { 2. }), 8, t.lit(color));
+                    if selected {
+                        kit::icon_at(ui.painter(), rect.center(), icons::CHECK, 16., crate::theme::on_color(t.lit(color)));
+                    }
+                    kit::focus_ring(ui, t, &resp, 8);
+                    if resp.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        choice = Some([r, g, b]);
+                    }
+                }
+            });
+            ui.add_space(t.gap);
+            ui.horizontal(|ui| {
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    choice = Some(rgb);
+                }
+                ui.label(RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])).font(t.readout()).color(t.fg_text));
+                kit::right(ui, |ui| {
+                    if kit::action(ui, t, kit::Variant::Ghost, None, tr!("Reset")).clicked() {
+                        choice = None;
+                    }
+                });
+            });
+            ui.add_space(t.pad);
+            if choice != self.settings.accent {
+                self.settings.accent = choice;
+                self.use_theme(ui.ctx(), self.settings.theme.clone());
+            }
+        });
+        kit::card(ui, t, tr!("Visual effects"), |ui| {
+            let mut full = !self.settings.framed_cards;
+            if kit::setting(ui, t, tr!("Full node previews"), tr!("Extend the image behind the node title and frame rate."), |ui| kit::switch(ui, t, &mut full, tr!("Full node previews"))).changed() {
+                self.settings.framed_cards = !full;
+            }
+            kit::divider(ui, t);
+            let mut reactive = !self.settings.static_grid;
+            if kit::setting(ui, t, tr!("Reactive grid"), tr!("Dots light up around nodes and follow cables as you drag."), |ui| kit::switch(ui, t, &mut reactive, tr!("Reactive grid"))).changed() {
+                self.settings.static_grid = !reactive;
+            }
+            kit::divider(ui, t);
+            let mut effects = !self.settings.disable_effects;
+            if kit::setting(ui, t, tr!("Decorative effects"), tr!("Animate cable pulses, audio reels and hover highlights."), |ui| kit::switch(ui, t, &mut effects, tr!("Decorative effects"))).changed() {
+                self.settings.disable_effects = !effects;
+                self.use_theme(ui.ctx(), self.settings.theme.clone());
+            }
+        });
         kit::card(ui, t, tr!("THEME"), |ui| {
             let mut stage = self.settings.stage;
-            let detail = tr!("Near black, dim text and dimmed previews, so the screen doesn't light up your face in a dark club. The output stays as it is. {} flips it.", self.settings.keymap.label("app.stage_theme"));
+            let detail = tr!("Dim the interface and previews in dark venues. Toggle with {}.", self.settings.keymap.label("app.stage_theme"));
             if kit::setting(ui, t, tr!("Stage theme"), &detail, |ui| kit::switch(ui, t, &mut stage, tr!("Stage theme"))).changed() {
                 self.settings.stage = stage;
                 self.use_theme(ui.ctx(), self.settings.theme.clone());
@@ -1882,6 +2106,43 @@ impl App {
                 }
             });
             ui.add_space(t.gap);
+            if !self.settings.stage {
+                let mut theme = Theme::builtins().into_iter().find(|b| b.name == self.settings.theme.name).unwrap_or_else(|| self.settings.theme.clone());
+                let custom = theme.name == "Custom";
+                let mut changed = !self.settings.themes.iter().any(|b| b.name == "Custom") && kit::button(ui, t, Some(icons::PALETTE), tr!("Customize theme"), false).clicked();
+                if custom {
+                    ui.columns(2, |cols| {
+                        for (i, (label, color)) in [
+                            (tr!("Background"), &mut theme.bg_base),
+                            (tr!("Panels"), &mut theme.bg_panel),
+                            (tr!("Cards"), &mut theme.bg_card),
+                            (tr!("Controls"), &mut theme.bg_control),
+                            (tr!("Fields"), &mut theme.bg_field),
+                            (tr!("Borders"), &mut theme.line),
+                            (tr!("Text"), &mut theme.fg_text),
+                            (tr!("Secondary text"), &mut theme.fg_muted),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            cols[i % 2].horizontal(|ui| {
+                                let mut rgb = [color.r(), color.g(), color.b()];
+                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                    *color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    changed = true;
+                                }
+                                ui.label(label);
+                            });
+                        }
+                    });
+                }
+                if changed {
+                    theme.name = "Custom".into();
+                    self.settings.themes.retain(|b| b.name != theme.name);
+                    self.settings.themes.push(theme.clone());
+                    self.use_theme(ui.ctx(), theme);
+                }
+            }
             if kit::button(ui, t, Some(icons::FOLDER_OPEN), tr!("Import…"), false).clicked() {
                 self.import_theme(ui.ctx());
             }

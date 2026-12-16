@@ -734,7 +734,7 @@ impl App {
                 self.remember(&path);
                 self.file = Some(path);
                 self.watch.seen.clear();
-                self.say(Tone::Done, tr!("Saved {}", self.file_name()));
+                self.toast = Some(crate::shell::Toast::file(tr!("Saved {}", self.file_name()), self.file.as_deref().unwrap()));
                 true
             }
             Err(e) => {
@@ -782,7 +782,7 @@ impl App {
         let Some(path) = self.project_dialog().add_filter(tr!("Velo project"), &[EXTENSION]).set_file_name(format!("{name}.{EXTENSION}")).save_file() else { return };
         let path = path.with_extension(EXTENSION);
         match write_package(&path, &project, true) {
-            Ok(()) => self.say(Tone::Done, tr!("Exported {}: one file with its media, ready to share", path.file_name().unwrap_or_default().to_string_lossy())),
+            Ok(()) => self.toast = Some(crate::shell::Toast::file(tr!("Exported {}: one file with its media, ready to share", path.file_name().unwrap_or_default().to_string_lossy()), &path)),
             Err(e) => self.say(Tone::Error, e),
         }
     }
@@ -970,6 +970,19 @@ impl App {
             }
         }
     }
+}
+
+pub fn reveal(path: &std::path::Path) -> std::io::Result<()> {
+    use std::process::Command;
+    let path = std::path::absolute(path)?;
+    #[cfg(target_os = "macos")]
+    let mut child = Command::new("open").arg("-R").arg(path).spawn()?;
+    #[cfg(target_os = "windows")]
+    let mut child = Command::new("explorer.exe").arg("/select,").arg(path).spawn()?;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut child = Command::new("xdg-open").arg(path.parent().unwrap_or(&path)).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 #[cfg(test)]

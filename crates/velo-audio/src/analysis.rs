@@ -85,6 +85,8 @@ pub struct Settings {
     pub detect: [Detect; 3],
     /// Model mode's thresholds: how sure the model must be of each hit (0..1), in [`HITS`] order.
     pub model: [f32; 3],
+    /// Maximum accepted rise or probability in the active mode, in HITS order.
+    pub upper: [f32; 3],
 }
 
 impl Default for Settings {
@@ -94,7 +96,7 @@ impl Default for Settings {
         // the kick from 140 to 300 Hz, where its body sweeps down, over the rumble and sub bass
         // under it, a small rise enough (tuned against DJ beat grids); snare and clap 1 to 8 kHz,
         // rising 8 dB (a kick's click rises less); hats over 8 kHz
-        Self { mode: Mode::Model, gate_db: -60.0, detect: [detect(1.8, 140.0, 300.0, 0.06), detect(8.0, 1000.0, 8000.0, 0.08), detect(4.0, 8000.0, 20_000.0, 0.05)], model: MODEL_THRESHOLDS }
+        Self { mode: Mode::Model, gate_db: -60.0, detect: [detect(1.8, 140.0, 300.0, 0.06), detect(8.0, 1000.0, 8000.0, 0.08), detect(4.0, 8000.0, 20_000.0, 0.05)], model: MODEL_THRESHOLDS, upper: [f32::INFINITY; 3] }
     }
 }
 
@@ -208,7 +210,7 @@ impl Detector {
     }
 
     /// The hop's end: the rise it fired at, when it's a hit. `open`: the input is over the gate.
-    fn step(&mut self, open: bool, peak_decay: f32) -> Option<f32> {
+    fn step(&mut self, open: bool, peak_decay: f32, upper: f32) -> Option<f32> {
         let ring = 3 * MAX_WINDOW;
         self.energies[self.hops % ring] = self.sum / HOP as f32;
         self.hops += 1;
@@ -230,7 +232,7 @@ impl Detector {
         (self.sum, self.quarters) = (0.0, [0.0; 4]);
         let could = open && kept && level > self.peak_db - self.near_db && level > SILENCE_DB;
         self.signal = if could { self.rise } else { 0.0 };
-        let hit = could && self.rise >= self.threshold && self.since > self.gap;
+        let hit = could && self.rise >= self.threshold && self.rise <= upper && self.since > self.gap;
         if hit {
             self.since = 0;
         }
@@ -457,15 +459,15 @@ impl Analyzer {
                     let hits = [p[0], p[1], p[2]];
                     (self.model_hits(p, &db, open), hits, p[0] + p[1], heard, Some(p[3]))
                 } else {
-                    let kick = self.detectors[0].step(open, self.peak_decay);
-                    let snare = self.detectors[1].step(open, self.peak_decay);
+                    let kick = self.detectors[0].step(open, self.peak_decay, self.settings.upper[0]);
+                    let snare = self.detectors[1].step(open, self.peak_decay, self.settings.upper[1]);
                     // a hat in the same hop as a snare, or just after, is the snare's noise; in a hop
                     // where a drum's body rises, a kick's click (the price of not waiting a hop to
                     // see it gone: a hat right on a kick is lost)
                     self.since_snare = if snare.is_some() { 0 } else { self.since_snare.saturating_add(1) };
-                    self.body.step(true, self.peak_decay);
+                    self.body.step(true, self.peak_decay, f32::INFINITY);
                     let noise = self.since_snare <= self.snare_tail || self.body.rise >= BODY.threshold_db;
-                    let hat = self.detectors[2].step(open && !noise, self.peak_decay);
+                    let hat = self.detectors[2].step(open && !noise, self.peak_decay, self.settings.upper[2]);
                     let (onsets, signals) = ([kick, snare, hat], self.detectors.each_ref().map(|d| d.signal));
                     let rise = self.detectors.each_ref().map(|d| d.rise);
                     // the beat is where the kicks are, not the off-beat hats
@@ -490,6 +492,9 @@ impl Analyzer {
             }
             if open && p[c] >= self.settings.model[c] && self.armed[c] && self.since[c] > self.refractory[c] && db[c + 1] > SILENCE_DB {
                 self.armed[c] = false;
+                if p[c] > self.settings.upper[c] {
+                    continue;
+                }
                 onsets[c] = Some(p[c]);
                 self.since[c] = 0;
             }
@@ -638,6 +643,9 @@ mod tests {
         let kicks = |settings: Settings| found(settings).iter().filter(|&&t| t > 0.5).count();
         let mut s = Settings { mode: Mode::Simple, ..Default::default() };
         let normal = kicks(s);
+        for mode in [Mode::Simple, Mode::Model] {
+            assert_eq!(kicks(Settings { mode, upper: [0.; 3], ..Default::default() }), 0);
+        }
         // a threshold no kick reaches, a gate over the loop's level
         s.detect[0].threshold_db = 60.0;
         assert_eq!(kicks(s), 0);

@@ -1345,7 +1345,7 @@ impl App {
             let edit = egui::TextEdit::multiline(&mut self.chat.draft)
                 .id(id)
                 .frame(Frame::NONE)
-                .margin(egui::Margin::symmetric(9, 2))
+                .margin(egui::Margin::symmetric(14, 2))
                 .hint_text(RichText::new(tr!("Describe a visual…")).color(t.fg_muted))
                 .desired_rows(2)
                 .desired_width(f32::INFINITY)
@@ -1384,7 +1384,7 @@ impl App {
                     let ready = running || !self.chat.draft.trim().is_empty();
                     let active = ui.ctx().animate_bool_with_time(id.with("ready"), ready, t.motion);
                     let fill = Theme::mix(t.bg_control, t.accent, active);
-                    let ink = if ready { t.bg_base } else { t.fg_muted };
+                    let ink = if ready { crate::theme::on_color(t.accent) } else { t.fg_muted };
                     let k = kit::hover(ui, t, &b);
                     let c = rect.center();
                     ui.painter().circle_filled(c, 14.0 + active * k, fill.gamma_multiply(1.0 - 0.12 * k));
@@ -1909,7 +1909,7 @@ fn bar_button(ui: &mut Ui, t: &Theme, icon: Option<&str>, dot: Option<Color32>, 
     let shape = if r.is_pointer_button_down_on() { rect.shrink(1.0) } else { rect };
     let painter = ui.painter();
     painter.rect_filled(shape, t.radius_sm, t.bg_control.gamma_multiply(k));
-    if icon.is_some() && text == effort_name("max") {
+    if !t.disable_effects && icon.is_some() && text == effort_name("max") {
         let phase = if t.motion > 0.0 { (seconds() * 0.38).fract() as f32 } else { 0.5 };
         painter.rect_filled(shape, t.radius_sm, t.accent.gamma_multiply(0.10));
         if t.motion > 0.0 {

@@ -298,6 +298,19 @@ impl App {
         let _ = setup;
     }
 
+    pub fn start_updates(&mut self, ui: &mut Ui, t: &Theme) {
+        let ready = self.updates.release.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|v| newer(&v.tag, env!("CARGO_PKG_VERSION"))));
+        let label = if ready { tr!("Update available") } else { tr!("Check for updates") };
+        let r = if ui.available_width() > 280. { kit::button(ui, t, Some(icons::ARROW_CLOCKWISE), label, ready) } else { kit::icon_button(ui, t, icons::ARROW_CLOCKWISE, label, ready) };
+        if r.clicked() {
+            if !ready && !self.updates.checking {
+                self.check_updates(ui.ctx());
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("preferences page"), 5usize));
+            self.show_settings = true;
+        }
+    }
+
     /// Preferences → Updates.
     pub fn prefs_updates(&mut self, ui: &mut Ui, t: &Theme) {
         let version = env!("CARGO_PKG_VERSION");

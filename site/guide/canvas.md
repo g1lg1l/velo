@@ -22,13 +22,19 @@ The zoom eases about the pointer, up to 8 times, and never further out than the 
 
 Drag the floating preview to move it. Drag its lower left corner to resize it, or double-click that corner to return to automatic sizing. The small light beside **LIVE** follows the beat. Press <kbd>P</kbd> to hide or show the preview.
 
+## Studio and Live
+
+Choose a workspace in the top bar. **Studio** keeps your canvas, editor selection and panels. **Live** shows the program monitor and the scene grid. Switching workspaces keeps the current scene on air.
+
+In Live, click a scene to launch it with its own transition and timing. A countdown marks a queued launch. Click a layer to toggle it independently. **Next scene** follows project order and skips layers and the silence scene. Use the airplane button to configure Autopilot and its switch to start or stop it. The knobs and variation buttons below the monitor control the scene on air.
+
 ## Nodes
 
-Choose **Studio** or **Live** on the canvas toolbar. On narrow canvases use **Live node previews** in the zoom menu. This preference stays on your computer. The picture sent to the audience is unchanged.
+In Studio, **Full node previews** is on by default. Change it in **Preferences → Appearance**, the zoom menu or the context menu of a picture node. It applies to all picture nodes on this computer and leaves the video output unchanged.
 
-**Studio** shows the node's name, ON/OFF button, full-width picture, GPU time and measured fps. When GPU timing is available, a dot beside the fps compares this node's time to one output frame. Green means under half a frame, amber means at least half or an adaptively limited node, and red means a whole frame or more. At 60 fps one frame is 16.7 ms. The ½ mark means the node is updating every other frame.
+With full previews off, each card shows the node's name, ON/OFF button, full-width picture, GPU time and measured fps. When GPU timing is available, a dot beside the fps compares this node's time to one output frame. Green means under half a frame, amber means at least half or an adaptively limited node, and red means a whole frame or more. At 60 fps one frame is 16.7 ms. The ½ mark means the node is updating every other frame.
 
-**Live** fills the card with a center crop of the picture. The edges soften behind the title and fps. Use the same ON/OFF button as in Studio. Select a node to see its GPU time. Signal nodes keep their meters in both views. The chevron opens parameters right on the canvas.
+With full previews on, a center crop of the picture fills the card. The edges soften behind the title and fps. The ON/OFF button stays in the same position. Select a node to see its GPU time. Signal nodes keep their meters in both views. The chevron opens parameters right on the canvas.
 
 Round ports sit in curved openings along the card's edge. A pulse travels toward the picture input, and signal cables flash on a rising signal. Nearby grid dots light up around nodes and cables and move as you drag. If all nodes leave the view, click the arrow preview to fit the graph. Click or drag in the minimap above the zoom control to navigate. Zoom out for a simpler view. **BYPASS** passes an effect's first input through, **OFF** turns a node off without a picture to pass through and **NO SIGNAL** marks a missing picture input.
 

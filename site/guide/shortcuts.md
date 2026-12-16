@@ -1,6 +1,8 @@
 # Shortcuts
 
-Every command has a key. On a Mac, read <kbd>Cmd</kbd> for <kbd>Ctrl</kbd> and <kbd>Option</kbd> for <kbd>Alt</kbd>. Press <kbd>F1</kbd> in Velo for this list, and <kbd>Ctrl</kbd> <kbd>K</kbd> to find any command by name. A key your project binds to a pad plays that instead: the list shows those keys first, under This project.
+These are the default shortcuts. On a Mac, read <kbd>Cmd</kbd> for <kbd>Ctrl</kbd> and <kbd>Option</kbd> for <kbd>Alt</kbd>. Press <kbd>F1</kbd> in Velo for this list, and <kbd>Ctrl</kbd> <kbd>K</kbd> to find any command by name. A key your project binds to a pad plays that instead: the list shows those keys first, under This project.
+
+Open **Preferences → Shortcuts** to change a binding. Click the current keys and press a new combination, or press Escape to cancel. If another command already uses that combination, clear it with × first. **Reset all shortcuts** restores the defaults.
 
 The canvas's bare keys (<kbd>Tab</kbd>, <kbd>H</kbd>, <kbd>E</kbd>, <kbd>Delete</kbd>) act where the canvas has the keyboard or the pointer, so they don't get in the way of typing. Chords work whenever the window shows.
 
@@ -75,7 +77,7 @@ A project can give a letter, a digit or a function key another job, such as flip
 
 | Key | Does |
 |---|---|
-| <kbd>Ctrl</kbd> <kbd>N</kbd> | New project |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> | New project |
 | <kbd>Ctrl</kbd> <kbd>O</kbd> | Open |
 | <kbd>Ctrl</kbd> <kbd>S</kbd> | Save |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>S</kbd> | Save as |
@@ -87,7 +89,7 @@ A project can give a letter, a digit or a function key another job, such as flip
 |---|---|
 | <kbd>Ctrl</kbd> <kbd>Z</kbd> | Undo |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Z</kbd> or <kbd>Ctrl</kbd> <kbd>Y</kbd> | Redo |
-| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>N</kbd> | New scene |
+| <kbd>Ctrl</kbd> <kbd>N</kbd> | New scene |
 | <kbd>F2</kbd> | Rename the scene |
 | <kbd>Ctrl</kbd> <kbd>Backspace</kbd> | Delete the scene |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>M</kbd> | Measure every scene: what each costs this computer |

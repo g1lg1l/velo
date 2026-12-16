@@ -50,6 +50,8 @@ static SIGNAL_SHADERS: LazyLock<HashMap<&'static str, Shader>> = LazyLock::new(|
             let mut s = Shader::of(velo_engine::signal::params(k.id)?.leak());
             for (p, infos) in &mut s.controls {
                 let (unit, name) = match p.id.as_str() {
+                    "threshold" if k.id == velo_core::BEAT_KICK => ("%", Some("Minimum strength")),
+                    "trigger_level" => ("%", Some("Trigger threshold")),
                     "beats" => ("beats", None),
                     "seconds" => ("s", None),
                     id if id.ends_with("_ms") => ("ms", Some(&*label(id.trim_end_matches("_ms")).leak())),
@@ -57,6 +59,8 @@ static SIGNAL_SHADERS: LazyLock<HashMap<&'static str, Shader>> = LazyLock::new(|
                     // a Band's edges
                     "low_hz" => ("Hz", Some("From")),
                     "high_hz" => ("Hz", Some("To")),
+                    id if id.ends_with("_prob_max") => ("%", Some("Upper limit")),
+                    id if id.ends_with("_ceiling") => ("dB", Some("Upper limit")),
                     id if id.ends_with("_threshold") || id == "gate" => ("dB", None),
                     // the model's threshold is named as Simple mode's: one shows where the other hides
                     id if id.ends_with("_confidence") => ("%", Some(&*label(&id.replace("_confidence", "_threshold")).leak())),
@@ -197,6 +201,7 @@ pub struct Live {
     showing: bool,
     /// A variation recalled with a morph, for the next sync: (scene, beats).
     morph: Option<(String, f32)>,
+    pub program_monitor: bool,
     pub preview: Option<egui::TextureHandle>,
     /// The edited scene's nodes, small, in a grid (the engine's [`velo_engine::runtime::THUMBS`]).
     thumbs: Option<egui::TextureHandle>,
@@ -274,6 +279,7 @@ impl Live {
             rates: Default::default(),
             showing: false,
             morph: None,
+            program_monitor: false,
             preview: None,
             thumbs: None,
             shots: HashMap::new(),
@@ -342,7 +348,7 @@ impl Live {
             self.launch_with(scene, Launch { transition: Transition::Cut, duration: 0.0, quantize: Quantize::Off });
         }
         // the edited scene is held too: the preview shows it
-        let edit = selected.map_or(0, |s| self.slot(&s.id).key);
+        let edit = selected.filter(|_| !self.program_monitor).map_or(0, |s| self.slot(&s.id).key);
         if edit != self.edit {
             self.edit = edit;
             self.engine.send(Command::Edit(edit));
@@ -1163,21 +1169,26 @@ pub fn detection(node: Option<&velo_core::Node>) -> Settings {
         }
     });
     let model = std::array::from_fn(|c| get(&format!("{}_confidence", velo_audio::HITS[c]), d.model[c]));
-    Settings { mode, gate_db: get("gate", d.gate_db), detect, model }
+    let upper = std::array::from_fn(|c| {
+        let (suffix, top, lower) = if mode == Mode::Model { ("prob_max", 1., model[c]) } else { ("ceiling", 30., detect[c].threshold_db) };
+        let limit = get(&format!("{}_{suffix}", velo_audio::HITS[c]), top);
+        if limit >= top { f32::INFINITY } else { limit.max(lower) }
+    });
+    Settings { mode, gate_db: get("gate", d.gate_db), detect, model, upper }
 }
 
 /// The detection settings on their way to the audio thread, without a lock: each value's bits,
 /// and whether they changed since it last took them.
 #[derive(Default)]
 struct Tuning {
-    values: [AtomicU32; 17],
+    values: [AtomicU32; 20],
     changed: AtomicBool,
 }
 
 impl Tuning {
     fn store(&self, s: &Settings) {
         let mode = if s.mode == Mode::Model { 1.0 } else { 0.0 };
-        let values = [mode, s.gate_db].into_iter().chain(s.detect.iter().flat_map(|d| [d.threshold_db, d.low_hz, d.high_hz, d.gap_s])).chain(s.model);
+        let values = [mode, s.gate_db].into_iter().chain(s.detect.iter().flat_map(|d| [d.threshold_db, d.low_hz, d.high_hz, d.gap_s])).chain(s.model).chain(s.upper);
         for (slot, v) in self.values.iter().zip(values) {
             slot.store(v.to_bits(), Relaxed);
         }
@@ -1188,9 +1199,9 @@ impl Tuning {
         if !self.changed.swap(false, Acquire) {
             return None;
         }
-        let v: [f32; 17] = std::array::from_fn(|i| f32::from_bits(self.values[i].load(Relaxed)));
+        let v: [f32; 20] = std::array::from_fn(|i| f32::from_bits(self.values[i].load(Relaxed)));
         let detect = std::array::from_fn(|c| velo_audio::Detect { threshold_db: v[2 + 4 * c], low_hz: v[3 + 4 * c], high_hz: v[4 + 4 * c], gap_s: v[5 + 4 * c] });
-        Some(Settings { mode: if v[0] >= 0.5 { Mode::Model } else { Mode::Simple }, gate_db: v[1], detect, model: [v[14], v[15], v[16]] })
+        Some(Settings { mode: if v[0] >= 0.5 { Mode::Model } else { Mode::Simple }, gate_db: v[1], detect, model: [v[14], v[15], v[16]], upper: [v[17], v[18], v[19]] })
     }
 }
 
@@ -1789,7 +1800,9 @@ mod tests {
         node.params.insert("mode".into(), [0.0, 0.0, 0.0, 0.0]);
         node.params.insert("hat_gap_ms".into(), [120.0, 0.0, 0.0, 0.0]);
         node.params.insert("snare_confidence".into(), [0.7, 0.0, 0.0, 0.0]);
+        node.params.insert("kick_ceiling".into(), [10.; 4]);
         let s = detection(Some(&node));
+        assert_eq!(s.upper[0], 10.);
         assert_eq!((s.mode, s.detect[2].gap_s, s.model[1]), (Mode::Simple, 0.12, 0.7));
         // through the atomics as they were
         let tuning = Tuning::default();

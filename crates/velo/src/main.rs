@@ -30,6 +30,7 @@ mod markdown;
 mod midi;
 mod orb;
 mod osc;
+mod performance;
 mod reel;
 mod shell;
 mod specimen;
@@ -250,12 +251,17 @@ const RESOLUTIONS: [(&str, u32, u32); 9] =
 #[serde(default)]
 struct Settings {
     reduce_motion: bool,
+    static_grid: bool,
+    disable_effects: bool,
     /// The theme in use.
     theme: Theme,
+    /// Optional interface accent, independent of node categories and project colors.
+    accent: Option<[u8; 3]>,
     /// Themes the user imported.
     themes: Vec<Theme>,
     /// Velo Stage drawn instead of `theme`, for a dark club.
     stage: bool,
+    ui_percent: Option<u16>,
     keymap: keymap::Keymap,
     language: i18n::Lang,
     panels: Panels,
@@ -322,8 +328,8 @@ struct Settings {
     adaptive_nodes: bool,
     half_blur: bool,
     minimap: bool,
-    /// Full-bleed picture cards. This only changes the editor.
-    live_cards: bool,
+    /// Full-width previews are the default, independent of the workspace.
+    framed_cards: bool,
     deck_modulations: bool,
     /// The scenes as a list of slim rows (many fit) instead of cards with their pictures large.
     scenes_compact: bool,
@@ -500,6 +506,8 @@ impl Settings {
     fn effective_theme(&self) -> Theme {
         // a built-in is taken by name, so its updates reach people who picked it before
         let mut theme = if self.stage { Theme::stage() } else { Theme::builtins().into_iter().find(|b| b.name == self.theme.name).unwrap_or_else(|| self.theme.clone()) };
+        theme.set_accent(self.accent);
+        theme.disable_effects = self.disable_effects;
         if self.reduce_motion {
             theme.motion = 0.0;
         }
@@ -537,6 +545,7 @@ struct App {
     /// The center between the panels, as it was last frame (the split canvas' parts come from it).
     center_rect: Option<egui::Rect>,
     palette: Option<Palette>,
+    performance: bool,
     show_settings: bool,
     show_help: bool,
     rename: Option<shell::Renaming>,
@@ -633,6 +642,7 @@ impl App {
             canvas: canvas::State::default(),
             center_rect: None,
             palette: None,
+            performance: false,
             show_settings: false,
             show_help: false,
             rename: None,
@@ -705,7 +715,9 @@ impl App {
         theme.apply(&cc.egui_ctx);
         // Cmd/Ctrl+= and - zoom the canvas, as in Figma: not egui's whole-UI scale
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        cc.egui_ctx.set_zoom_factor(settings.ui_percent.unwrap_or(100).clamp(80, 150) as f32 / 100.);
         let mut app = Self::base(settings, theme, || midi::Midi::start(&cc.egui_ctx), live);
+        app.performance = std::env::var_os("VELO_DEMO_LIVE").is_some();
         app.specimen = specimen::Specimen::from_env();
         app.splash = (std::env::var_os("VELO_CAPTURE_TO").is_none() || std::env::var_os("VELO_DEMO_SPLASH").is_some()).then_some(None);
         app.recovery = files::take_recovery();
@@ -1286,7 +1298,7 @@ impl App {
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let typing = ctx.text_edit_focused(); // a focused button or knob still lets shortcuts through
-        if typing || self.modal() {
+        if typing || self.modal() || self.show_settings {
             self.space = None;
             return; // typing in a field or a dialog is open
         }
@@ -1312,7 +1324,7 @@ impl App {
         const TAP: f64 = 0.35;
         let (now, pressing) = ctx.input(|i| (i.time, i.pointer.any_down()));
         let mut space = self.space.map(|(at, used)| (at, used || pressing));
-        let ours = |id: &str, k: &egui::KeyboardShortcut| !id.starts_with("canvas.") || canvas || (shown && !k.modifiers.is_none());
+        let ours = |id: &str, k: &egui::KeyboardShortcut| !id.starts_with("canvas.") || (!self.performance && (canvas || (shown && !k.modifiers.is_none())));
         ctx.input_mut(|i| {
             i.events.retain(|e| match e {
                 Event::Key { key, physical_key, pressed, repeat: false, modifiers } => {
@@ -1469,12 +1481,35 @@ impl App {
         let hz = self.output_hz();
         let cost = self.settings.scene_costs.get(&scene.id).copied().filter(|&ms| heavy(ms, hz));
         let state = match &self.live {
-            Some(l) => widgets::CardState { selected: active, live: (l.live_scene() == Some(scene.id.as_str())).then(|| l.clock()[1]), armed: l.armed(&scene.id), shot: l.shot(&scene.id), layer, heavy: cost.is_some() },
+            Some(l) => widgets::CardState {
+                selected: active,
+                live: (l.live_scene() == Some(scene.id.as_str())).then(|| if t.disable_effects { 0. } else { l.clock()[1] }),
+                armed: l.armed(&scene.id),
+                shot: l.shot(&scene.id),
+                layer,
+                heavy: cost.is_some(),
+            },
             None => widgets::CardState { selected: active, layer, heavy: cost.is_some(), ..Default::default() },
         };
         // the card itself drags (a drag-only widget over it would eat its clicks)
         let draw = if self.settings.scenes_compact { widgets::scene_row } else { widgets::scene_card };
         let resp = draw(ui, t, i, &scene.name, &scene.icon, widgets::hue_of(&scene.id), state).interact(egui::Sense::drag());
+        // Toggle a layer without selecting it or interrupting the live scene.
+        if let Some((_, on)) = layer {
+            let at = resp.rect.right_center() - egui::vec2(17., if self.settings.scenes_compact { 0. } else { resp.rect.height() * 0.5 - 18. });
+            let eye = egui::Rect::from_center_size(at, egui::Vec2::splat(25.));
+            let toggle = ui.interact(eye, resp.id.with("layer visibility"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if on { tr!("Turn off") } else { tr!("Turn on") });
+            let ink = if on || toggle.hovered() { t.fg_text } else { t.fg_muted };
+            ui.painter().rect_filled(eye, 7, if toggle.hovered() { t.bg_control } else { t.bg_base.gamma_multiply(0.8) });
+            kit::icon_at(ui.painter(), at, icons::EYE, 15., ink);
+            if !on {
+                ui.painter().line_segment([at - egui::vec2(6., 6.), at + egui::vec2(6., 6.)], egui::Stroke::new(1.5, ink));
+            }
+            if toggle.clicked() {
+                self.launch(&scene.id);
+                return resp.rect;
+            }
+        }
         if resp.drag_started() {
             egui::DragAndDrop::set_payload(ui.ctx(), widgets::SceneDrag(scene.id.clone()));
         }
@@ -1615,11 +1650,11 @@ impl App {
         }
         let name = self.session.active().map(|s| s.name.clone()).unwrap_or_default();
         let on_air = self.live.as_ref().is_none_or(|l| l.live_scene() == self.session.active().map(|s| s.id.as_str()));
-        let bar = egui::Rect::from_min_size(pane.min, egui::vec2(pane.width(), t.row_h));
+        let bar = egui::Rect::from_min_size(pane.min, egui::vec2(pane.width(), t.control_h + 2. * t.pad));
         let (what, color) = if on_air { (tr!("LIVE"), t.accent) } else { (tr!("PREVIEW"), t.fg_muted) };
         let label = painter.text(bar.left_center() + egui::vec2(t.pad, 0.0), egui::Align2::LEFT_CENTER, what, Theme::mono(t.text_xs), color);
-        kit::fit_text(&painter, label.right_center() + egui::vec2(t.gap, 0.0), egui::Align2::LEFT_CENTER, format!("· {name}"), t.small(), t.fg_text, bar.right() - label.right() - t.pad - t.control_h);
-        let close = egui::Rect::from_center_size(bar.right_center() - egui::vec2(t.control_h / 2.0, 0.0), egui::Vec2::splat(t.control_h));
+        kit::fit_text(&painter, label.right_center() + egui::vec2(t.gap, 0.0), egui::Align2::LEFT_CENTER, format!("· {name}"), t.small(), t.fg_text, bar.right() - label.right() - 2. * t.pad - t.control_h);
+        let close = egui::Rect::from_center_size(bar.right_center() - egui::vec2(t.pad + t.control_h / 2.0, 0.0), egui::Vec2::splat(t.control_h));
         if ui.put(close, |ui: &mut egui::Ui| kit::icon_button(ui, t, icons::X, tr!("Hide the preview"), false)).clicked() {
             self.settings.split = Split::Off;
             self.settings.hide_preview = true;
@@ -1673,7 +1708,7 @@ impl App {
         let (at, align) = if view.width() < 820.0 { (view.left_bottom() + egui::vec2(t.pad, -t.pad), egui::Align2::LEFT_BOTTOM) } else { (view.center_bottom() - egui::vec2(0.0, t.pad), egui::Align2::CENTER_BOTTOM) };
         kit::pill(ui.ctx(), &t, "toolbar", at, align, |ui| {
             ui.add_space(t.pad - t.gap);
-            let max_name = (view.width() - 795.0).clamp(0.0, 130.0);
+            let max_name = (view.width() - 645.0).clamp(0.0, 130.0);
             if max_name > 26.0 {
                 let w = ui.painter().layout_no_wrap(name.clone(), t.body(), t.fg_text).size().x.min(max_name);
                 let (r, _) = ui.allocate_exact_size(egui::vec2(w, t.control_h), egui::Sense::hover());
@@ -1700,12 +1735,6 @@ impl App {
             let circuit = self.settings.circuit_cables;
             if kit::icon_button(ui, &t, icons::PATH, if circuit { tr!("Cables as soft curves") } else { tr!("Cables as traces: straight runs and 45° turns, to lay out by their bends") }, circuit).clicked() {
                 self.settings.circuit_cables = !circuit;
-            }
-            if view.width() >= 560.0 {
-                kit::vsep(ui, &t);
-                if let Some(style) = kit::segmented(ui, &t, usize::from(self.settings.live_cards), &["Studio", "Live"]) {
-                    self.settings.live_cards = style == 1;
-                }
             }
             let hidden = self.canvas.hidden;
             if kit::icon_button(ui, &t, icons::EYE, if hidden { tr!("Show the nodes") } else { tr!("Hide the nodes: the picture alone") }, hidden).clicked() {
@@ -1759,7 +1788,7 @@ impl App {
             // a scene to hold while the music stops (a changeover, before the set), and how long first
             kit::label(ui, t, tr!("When silent"));
             let r = kit::select(ui, t, None, silence.map_or(tr!("None"), |i| scenes[i].1.as_str()));
-            pick = kit::choice_menu(t, &r, Some(silence.map_or(0, |i| i + 1)), || std::iter::once(tr!("None")).chain(scenes.iter().map(|(_, name)| name.as_str())));
+            pick = kit::choice_menu(ui, t, &r, Some(silence.map_or(0, |i| i + 1)), || std::iter::once(tr!("None")).chain(scenes.iter().map(|(_, name)| name.as_str())));
             if silence.is_some() {
                 kit::scrub(ui, t, tr!("AFTER SECONDS"), &mut a.silence_s, 1..=120, ui.available_width());
                 kit::hint(ui, t, tr!("Under the Audio In's gate that long, this scene goes out; when the music returns, the one before comes back."));
@@ -1846,7 +1875,7 @@ impl App {
                 let preset = RESOLUTIONS.iter().find(|r| (r.1, r.2) == (c.width, c.height));
                 let text = preset.map_or_else(|| tr!("Custom · {}×{}", c.width, c.height), |r| format!("{} · {}×{}", i18n::t(r.0), r.1, r.2));
                 let r = kit::select(ui, &t, None, &text);
-                let pick = kit::choice_menu(&t, &r, RESOLUTIONS.iter().position(|r| preset.is_some_and(|p| p.0 == r.0)), || RESOLUTIONS.iter().map(|(name, w, h)| format!("{} · {w}×{h}", i18n::t(name))));
+                let pick = kit::choice_menu(ui, &t, &r, RESOLUTIONS.iter().position(|r| preset.is_some_and(|p| p.0 == r.0)), || RESOLUTIONS.iter().map(|(name, w, h)| format!("{} · {w}×{h}", i18n::t(name))));
                 if let Some(i) = pick {
                     let (_, w, h) = RESOLUTIONS[i];
                     self.run("project.set_canvas", json!({ "width": w, "height": h }));
@@ -1899,7 +1928,7 @@ impl App {
             let names: Vec<&str> = Transition::ALL.iter().map(|x| i18n::t(x.label())).collect();
             let at = Transition::ALL.iter().position(|x| *x == launch.transition).unwrap_or(0);
             let r = kit::select_named(ui, t, tr!("Transition"), names[at]);
-            if let Some(i) = kit::choice_menu(t, &r, Some(at), || names) {
+            if let Some(i) = kit::choice_menu(ui, t, &r, Some(at), || names) {
                 set = Some(json!({ "transition": Transition::ALL[i] }));
             }
             kit::label(ui, t, tr!("Starts on"));
@@ -1943,6 +1972,7 @@ impl App {
         let on_air = self.live.as_ref().is_some_and(|l| l.live_scene() == Some(id.as_str()));
         // the shared signals: never launched or renamed
         let shared = id == velo_core::SHARED;
+        let layer_on = (scene.layer != Layer::Scene).then(|| self.live.as_ref().is_none_or(|l| !l.off.contains(&id)));
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.bar_h + 20.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, 0.0, t.bg_panel);
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
@@ -1951,6 +1981,8 @@ impl App {
         let (mut launch, mut rename) = (false, false);
         if on_air {
             row.label(RichText::new(tr!("LIVE")).font(Theme::mono(t.text_xs)).extra_letter_spacing(1.0).color(t.accent));
+        } else if let Some(on) = layer_on {
+            launch = kit::icon_button(&mut row, t, icons::POWER, if on { tr!("Turn off") } else { tr!("Turn on") }, on).clicked();
         } else if !shared {
             let tip = self.tip(tr!("Launch"), "stage.launch");
             launch = kit::button(&mut row, t, Some(icons::PLAY), tr!("Launch"), false).on_hover_text(tip).clicked();
@@ -1964,8 +1996,9 @@ impl App {
             let room = ui.available_rect_before_wrap();
             let (left, mid, width) = (room.left(), room.center().y, room.width());
             let name = if shared { tr!("Shared signals").to_string() } else { name.clone() };
-            let (named, _) = kit::fit_text(ui.painter(), egui::pos2(left, mid - 8.0), egui::Align2::LEFT_CENTER, &name, t.body(), t.fg_text, width);
+            let (named, _) = kit::fit_text(ui.painter(), egui::pos2(left, mid - 9.0), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(t.text_md + 2.), t.fg_text, width);
             let what = match (shared, count) {
+                _ if layer_on.is_some() => format!("{} · {}", tr!("Layer"), if scene.layer == Layer::Top { tr!("ON TOP") } else { tr!("UNDER") }),
                 (true, 1) => tr!("Every scene's · 1 node").to_string(),
                 (true, _) => tr!("Every scene's · {} nodes", count),
                 (false, 1) => tr!("Scene · 1 node").to_string(),
@@ -2017,22 +2050,7 @@ impl App {
             })
             .collect();
         let (node_id, kind_id) = (node.id.clone(), node.kind.clone());
-        // what comes in and goes out, one section drawn as a patch bay: the node's edge down the
-        // left, a jack a port, a cable off to what it's wired to. Past four ports a side, the
-        // wired ones and a count of the rest
-        kit::section(ui, t, icons::PLUGS_CONNECTED, tr!("WIRES"), true, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let sides = [(&inputs, true), (&outputs, false)];
-            let shown: Vec<(&String, &Vec<String>, bool)> = sides.iter().flat_map(|(ports, incoming)| ports.iter().filter(|(_, to)| ports.len() <= 4 || !to.is_empty()).map(|(port, to)| (port, to, *incoming))).collect();
-            for (i, (port, to, incoming)) in shown.iter().enumerate() {
-                widgets::wire_row(ui, t, port, *incoming, to, (i > 0, i + 1 < shown.len()));
-            }
-            let free: usize = sides.iter().filter(|(ports, _)| ports.len() > 4).map(|(ports, _)| ports.iter().filter(|(_, to)| to.is_empty()).count()).sum();
-            if free > 0 {
-                ui.add_space(t.gap);
-                kit::hint(ui, t, &tr!("{} more, not wired", free));
-            }
-        });
+        let start = ui.cursor().top();
         if velo_core::is_shader(&kind_id) {
             self.preset_section(ui, t, &node_id);
             self.code_section(ui, t, &node_id);
@@ -2063,8 +2081,24 @@ impl App {
         } else if kind_id == velo_core::SHARED_IN {
             self.shared_link(ui, t, &node_id);
         } else {
-            self.node_params(ui, t, &node_id, false);
+            self.node_params(ui, t, &node_id, ui.cursor().top() == start);
         }
+        // what comes in and goes out, one section drawn as a patch bay: the node's edge down the
+        // left, a jack a port, a cable off to what it's wired to. Past four ports a side, the
+        // wired ones and a count of the rest
+        kit::section(ui, t, icons::PLUGS_CONNECTED, tr!("WIRES"), false, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let sides = [(&inputs, true), (&outputs, false)];
+            let shown: Vec<(&String, &Vec<String>, bool)> = sides.iter().flat_map(|(ports, incoming)| ports.iter().filter(|(_, to)| ports.len() <= 4 || !to.is_empty()).map(|(port, to)| (port, to, *incoming))).collect();
+            for (i, (port, to, incoming)) in shown.iter().enumerate() {
+                widgets::wire_row(ui, t, port, *incoming, to, (i > 0, i + 1 < shown.len()));
+            }
+            let free: usize = sides.iter().filter(|(ports, _)| ports.len() > 4).map(|(ports, _)| ports.iter().filter(|(_, to)| to.is_empty()).count()).sum();
+            if free > 0 {
+                ui.add_space(t.gap);
+                kit::hint(ui, t, &tr!("{} more, not wired", free));
+            }
+        });
     }
 
     /// A Shared node: the shared signal it's linked to and what feeds that one, each with its
@@ -2196,11 +2230,17 @@ impl App {
         );
         let dot = kind.map_or(t.fg_muted, |k| t.category(k.category));
         let output = kind.is_some_and(|k| k.category == Category::Output);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.bar_h + 20.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, t.bg_panel);
-        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
+        let signal = kind.is_some_and(|k| k.category == Category::Signal);
+        let live = self.live.as_ref().filter(|_| !off);
+        let thumb = live.and_then(|l| l.thumb(id));
+        let rate = live.and_then(|l| l.node_rate(id, signal));
+        let cost = live.and_then(|l| l.cost(id));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 62.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0, Theme::mix(t.bg_panel, dot, if off { 0.0 } else { 0.065 }));
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, t.line));
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(t.pad, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        row.spacing_mut().item_spacing = egui::vec2(t.gap, 0.0);
+        row.spacing_mut().item_spacing = egui::vec2(1.0, 0.0);
         let (mut act, mut new_icon) = (None, None);
         if kit::icon_button(&mut row, t, icons::TRASH, &self.tip(tr!("Delete node"), "canvas.delete"), false).clicked() {
             act = Some("delete");
@@ -2217,12 +2257,31 @@ impl App {
             // the name over the kind, centered on the icon; a click on the name renames it
             let room = ui.available_rect_before_wrap();
             let (left, mid, width) = (room.left(), room.center().y, room.width());
-            let (named, _) = kit::fit_text(ui.painter(), egui::pos2(left, mid - 8.0), egui::Align2::LEFT_CENTER, &name, t.body(), t.fg_text, width);
+            let (named, _) = kit::fit_text(ui.painter(), egui::pos2(left, mid - 9.0), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(t.text_md + 2.), t.fg_text, width);
             kit::fit_text(ui.painter(), egui::pos2(left, mid + 9.0), egui::Align2::LEFT_CENTER, what, t.small(), t.fg_muted, width);
             if ui.interact(named, egui::Id::unique(("node name", id)), egui::Sense::click()).on_hover_text(tr!("Rename… (or double-click the node)")).clicked() {
                 act = Some("rename");
             }
         });
+        // Reuse the canvas atlas so the monitor needs no extra render pass.
+        if thumb.is_some() || rate.is_some() || cost.is_some() {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), if thumb.is_some() { 64. } else { 34. }), egui::Sense::hover());
+            let p = ui.painter_at(r);
+            p.rect_filled(r, 0, t.bg_base);
+            let mut left = r.left() + t.pad;
+            if let Some((tex, uv)) = thumb {
+                let preview = egui::Rect::from_center_size(egui::pos2(left + 42., r.center().y), egui::vec2(84., 47.25));
+                egui::Image::new((tex, preview.size())).uv(uv).corner_radius(t.radius_sm).tint(t.picture_tint()).paint_at(ui, preview);
+                left = preview.right() + t.pad;
+            }
+            if let Some((fps, limited)) = rate {
+                p.circle_filled(egui::pos2(left + 3., r.center().y), 3., if limited { t.warn } else { dot });
+                left = p.text(egui::pos2(left + 12., r.center().y), egui::Align2::LEFT_CENTER, format!("{fps:.0} fps"), Theme::mono(t.text_sm), t.fg_text).right() + t.gap;
+            }
+            if let Some(ms) = cost {
+                kit::fit_text(&p, r.right_center() - egui::vec2(t.pad, 0.), egui::Align2::RIGHT_CENTER, format!("{ms:.1} ms"), Theme::mono(t.text_sm), t.fg_muted, (r.right() - left - t.pad).max(0.));
+            }
+        }
         if let Some(icon) = new_icon {
             self.run("node.set_icon", json!({ "node": id, "icon": icon }));
         }
@@ -2802,8 +2861,9 @@ impl App {
         self.autopilot(ctx.input(|i| i.stable_dt).min(0.1), ctx.input(|i| i.time));
         self.measure_step(ctx);
         self.usage.sample(self.live.as_ref().map(|l| l.fps));
-        let wanted = self.preview_wanted();
+        let wanted = self.performance || self.preview_wanted();
         let Some(live) = &mut self.live else { return };
+        live.program_monitor = self.performance;
         live.budget = self.usage.vram_budget;
         #[cfg(target_os = "macos")]
         {
@@ -2862,7 +2922,7 @@ impl App {
             self.say(Tone::Error, tr!("Sharing stopped: {}", e));
         }
         match recorded {
-            Some(Ok(path)) => self.say(Tone::Done, tr!("Recorded {}", path.display())),
+            Some(Ok(path)) => self.toast = Some(shell::Toast::file(tr!("Recorded {}", path.display()), &path)),
             // the replay runs where a recording would: when it's on, it's what stopped
             Some(Err(e)) if self.replay.take().is_some() => self.say(Tone::Error, tr!("The replay stopped: {}", e)),
             Some(Err(e)) => {
@@ -2872,7 +2932,7 @@ impl App {
             None => {}
         }
         match saved {
-            Some(Ok(path)) => self.say(Tone::Done, tr!("Saved {}", path.display())),
+            Some(Ok(path)) => self.toast = Some(shell::Toast::file(tr!("Saved {}", path.display()), &path)),
             Some(Err(e)) => self.say(Tone::Error, tr!("Couldn't save it: {}", e)),
             None => {}
         }
@@ -3253,7 +3313,7 @@ impl App {
                 i => feeds[i - 1].as_ref().map_or_else(|| tr!("{} · not wired", i), |f| format!("{i} · {}", f.1)),
             };
             let r = kit::select_named(ui, t, tr!("Input"), &name(input));
-            if let Some(i) = kit::choice_menu(t, &r, Some(input), || (0..=8).map(name)) {
+            if let Some(i) = kit::choice_menu(ui, t, &r, Some(input), || (0..=8).map(name)) {
                 sets.push((id.clone(), [i as f32, s[1], s[2], 0.0], false));
             }
             let fit = (s[1].round().max(0.0) as usize).min(2);
@@ -3906,7 +3966,7 @@ impl App {
                 }
             };
             let shapes = shapes.on_hover_text(tr!("A cube, a sphere, a torus… made in Velo: no file needed"));
-            shape = kit::choice_menu(t, &shapes, path.as_deref().and_then(shape_of), shape_names);
+            shape = kit::choice_menu(ui, t, &shapes, path.as_deref().and_then(shape_of), shape_names);
         });
         if let Some(picked) = pick.then(|| rfd::FileDialog::new().add_filter(tr!("3D models"), &velo_engine::model::EXTENSIONS).pick_file()).flatten() {
             self.run("node.set_media", json!({ "node": node, "media": picked.to_string_lossy() }));
@@ -3946,7 +4006,7 @@ impl App {
             // one list to choose from: none, what plays under the layer, then what's there
             let r = kit::select(ui, t, Some(icons::BROADCAST), &current.as_deref().map_or(tr!("None").to_string(), named));
             let chosen = current.as_ref().and_then(|c| sources.iter().position(|s| s == c)).map_or(0, |i| i + 1);
-            if let Some(i) = kit::choice_menu(t, &r, Some(chosen), || std::iter::once(tr!("None").to_string()).chain(sources.iter().map(|s| named(s)))) {
+            if let Some(i) = kit::choice_menu(ui, t, &r, Some(chosen), || std::iter::once(tr!("None").to_string()).chain(sources.iter().map(|s| named(s)))) {
                 pick = Some(if i == 0 { String::new() } else { sources[i - 1].clone() });
             }
         });
@@ -4284,6 +4344,34 @@ impl App {
                 reset = r.on_hover_text(tr!("Every setting back to how the node came: Ctrl+Z goes back")).clicked();
             });
             ui.add_space(t.gap);
+            if kind == velo_core::BEAT_KICK {
+                kit::hint(ui, t, tr!("Each rising trigger starts a pulse. Strength sets its volume. Attack and release shape the pulse."));
+                for (port, title, default) in [(0, tr!("Strength"), "bass"), (1, tr!("Trigger"), "beat")] {
+                    let wire = scene.wire_into(node, port);
+                    let source = wire.map_or_else(|| source_label(default).to_owned(), |e| output_name(&scene, &e.from.0, e.from.1));
+                    let value = self.live.as_ref().map_or(0., |l| wire.map_or_else(|| l.level(default), |e| l.signal(&e.from.0, e.from.1).unwrap_or_default()));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).font(t.small()).color(t.fg_muted));
+                        kit::right(ui, |ui| {
+                            ui.label(RichText::new(format!("{:.0}%", value * 100.)).font(t.readout()).color(t.cat_signal));
+                            ui.add(egui::Label::new(source).truncate());
+                        });
+                    });
+                    let limit = if port == 0 { set.get("threshold").map_or(0.3, |v| v[0]) } else { set.get("trigger_level").map_or(0.5, |v| v[0]) };
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 3, t.bg_field);
+                    let mut bar = r;
+                    bar.set_width(r.width() * value.clamp(0., 1.));
+                    ui.painter().rect_filled(bar, 3, if value >= limit { t.cat_signal } else { t.fg_muted });
+                    ui.painter().vline(r.left() + limit * r.width(), r.expand(1.).y_range(), egui::Stroke::new(1.5, t.fg_text));
+                }
+                ui.add_space(t.gap);
+            } else if node_kind(kind).is_some_and(|k| k.category == Category::Signal && k.id != velo_core::AUDIO)
+                && let Some((_, description)) = canvas::node_presentation(kind)
+            {
+                kit::hint(ui, t, i18n::t(description));
+                ui.add_space(t.gap);
+            }
             let mut switches = Vec::new();
             // Automagic first: what the node does with the music on its own
             let magic = shader.controls.iter().position(|(p, _)| live::automagic(&p.id));
@@ -4306,18 +4394,45 @@ impl App {
                 }
                 if let Some((graphs, detection, gated)) = &audio {
                     let model = detection.mode == velo_audio::Mode::Model;
-                    if let Some(hit) = param.id.strip_suffix("_threshold").and_then(|h| velo_audio::HITS.iter().position(|x| *x == h)) {
-                        // its line dragged: the threshold the mode reads, as its slider would
-                        if let Some(v) = hit_graph(ui, t, hit, &graphs[hit], detection, *gated, now) {
-                            let key = format!("{}_{}", velo_audio::HITS[hit], if model { "confidence" } else { "threshold" });
-                            if let Some((_, infos)) = shader.controls.iter().find(|(p, _)| p.id == key) {
-                                slides.push((key, infos[0].clamp(v)));
+                    if let Some(hit) = velo_audio::HITS.iter().position(|name| param.id.split_once('_').is_some_and(|(prefix, _)| prefix == *name)) {
+                        let name = velo_audio::HITS[hit];
+                        let fold = ui.make_persistent_id((node, name, "detector fold"));
+                        let mut folded = ui.data(|d| d.get_temp::<bool>(fold)).unwrap_or_default();
+                        if param.id.ends_with("_threshold") {
+                            let low = detection.thresholds()[hit];
+                            let high = detection.upper[hit];
+                            let range = if model {
+                                format!("{:.0}–{:.0}%", low * 100., high.min(1.) * 100.)
+                            } else if high.is_finite() {
+                                format!("{low:.1}–{high:.1} dB")
+                            } else {
+                                format!("{low:.1}+ dB")
+                            };
+                            let title = format!("{}  ·  {range}", source_label(name));
+                            if kit::section_title(ui, t, icons::WAVEFORM, &title, if folded { 0. } else { 1. }).clicked() {
+                                folded = !folded;
+                                ui.data_mut(|d| d.insert_temp(fold, folded));
+                            }
+                            if !folded {
+                                let (ended, moved) = hit_graph(ui, t, hit, &graphs[hit], detection, *gated, now);
+                                close |= ended;
+                                if let Some((upper, v)) = moved {
+                                    let suffix = match (model, upper) {
+                                        (true, true) => "prob_max",
+                                        (true, false) => "confidence",
+                                        (false, true) => "ceiling",
+                                        (false, false) => "threshold",
+                                    };
+                                    let key = format!("{name}_{suffix}");
+                                    if let Some((_, infos)) = shader.controls.iter().find(|(p, _)| p.id == key) {
+                                        slides.push((key, infos[0].clamp(v)));
+                                    }
+                                }
                             }
                         }
-                    }
-                    // Model mode shows each hit's threshold alone; Simple mode everything else
-                    if velo_audio::HITS.iter().any(|h| param.id.starts_with(&format!("{h}_"))) && model != param.id.ends_with("_confidence") {
-                        continue;
+                        if folded || param.id.ends_with("_prob_max") || param.id.ends_with("_ceiling") || model != param.id.ends_with("_confidence") {
+                            continue;
+                        }
                     }
                 }
                 let value = set.get(&param.id).copied().unwrap_or(param.default);
@@ -4344,7 +4459,7 @@ impl App {
                             kit::segmented_with(ui, t, at, &choices)
                         } else {
                             let r = kit::select_named(ui, t, i18n::t(infos[0].name), choices[at]);
-                            let picked = if learn_on { None } else { kit::choice_menu(t, &r, Some(at), || choices) };
+                            let picked = if learn_on { None } else { kit::choice_menu(ui, t, &r, Some(at), || choices) };
                             (picked, r)
                         };
                         if param.id == "length" && velo_core::shows_media(kind) {
@@ -4445,6 +4560,14 @@ impl App {
                                 assigned = Some((i, i18n::t(info.name).to_string()));
                                 ui.data_mut(|d| d.insert_temp(out.response.id.with("given"), true));
                             } else if let Some(v) = out.value.filter(|_| !ui.data(|d| d.get_temp::<bool>(out.response.id.with("given"))).unwrap_or(false)) {
+                                let v = if let Some((_, d, _)) = &audio
+                                    && let Some((name, "threshold" | "confidence")) = key.split_once('_')
+                                    && let Some(hit) = velo_audio::HITS.iter().position(|h| *h == name)
+                                {
+                                    v.min(d.upper[hit])
+                                } else {
+                                    v
+                                };
                                 slides.push((key.clone(), v));
                             }
                             if out.response.drag_stopped() {
@@ -4682,25 +4805,19 @@ fn variation_key(t: &Theme) -> egui::Vec2 {
 /// An Audio In's threshold sliders' top (dB): the top of its graphs in Simple mode.
 const RISE_TOP_DB: f32 = 30.0;
 
-/// An Audio In's hit as its detector hears it: its name (with the model's badge when the model
-/// decides), then its signal, threshold and hits over the last seconds, and whether the gate holds
-/// them back; the threshold its line was dragged to.
-fn hit_graph(ui: &mut egui::Ui, t: &Theme, hit: usize, graph: &std::collections::VecDeque<(f64, f32, bool)>, detection: &velo_audio::Settings, gated: bool, now: f64) -> Option<f32> {
+/// The two limits share a graph. Keep a drag in one undo step.
+fn hit_graph(ui: &mut egui::Ui, t: &Theme, hit: usize, graph: &std::collections::VecDeque<(f64, f32, bool)>, detection: &velo_audio::Settings, gated: bool, now: f64) -> (bool, Option<(bool, f32)>) {
     let model = detection.mode == velo_audio::Mode::Model;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(source_label(velo_audio::HITS[hit])).font(t.body()).color(t.fg_text));
-        if model {
-            widgets::model_badge(ui, t);
-        }
-    });
-    let tip = if model { tr!("The drum model's probability, and the one it fires at: drag the line to move it") } else { tr!("How much the band rose (dB), and the threshold: a hit where it crosses the line, drag it to move it") };
-    let (r, moved) = widgets::detector_graph(ui, t, graph, detection.thresholds()[hit], if model { 1.0 } else { RISE_TOP_DB }, now, live::GRAPH_S);
+    let top = if model { 1. } else { RISE_TOP_DB };
+    let limits = [detection.thresholds()[hit], detection.upper[hit].min(top)];
+    let (r, moved) = widgets::detector_graph(ui, t, graph, limits, top, now, live::GRAPH_S);
     if gated {
         ui.painter().text(r.rect.left_top() + egui::vec2(8.0, 6.0), egui::Align2::LEFT_TOP, tr!("Under the gate: no hits"), egui::FontId::proportional(t.text_xs), t.fg_muted);
     }
-    r.on_hover_text(tip);
+    let ended = r.drag_stopped();
+    r.on_hover_text(tr!("Drag either line to set the hit range. Move the top line all the way up to remove the upper limit."));
     ui.add_space(t.gap);
-    moved
+    (ended, moved)
 }
 
 /// A source's name as the interface says it ("kick" → "Kick").
@@ -4857,49 +4974,10 @@ fn output_name(graph: &velo_core::Scene, id: &str, port: u8) -> String {
 }
 
 impl App {
-    /// The whole window, one frame: everything `ui()` does but the measuring (also what the
-    /// headless interaction tests run).
-    fn draw(&mut self, ui: &mut egui::Ui) {
+    /// The editing workspace keeps its own panels and canvas camera.
+    fn studio_ui(&mut self, ui: &mut egui::Ui, t: &Theme) {
         let ctx = ui.ctx().clone();
-        self.info = std::mem::take(&mut self.info_next);
-        self.handle_keys(&ctx);
-        if let Some(names) = self.canvas.copied.take() {
-            ctx.copy_text(names);
-        }
-        // the toast's Find on a project opened with files missing
-        if self.toast.as_mut().is_some_and(|t| t.acted.take_if(|a| *a == "missing").is_some()) {
-            self.find_missing_dialog();
-        }
-        self.midi_frame(ctx.input(|i| i.time));
-        self.follow_music();
-        // pictures dropped on the AI panel go with its next message; ISF shaders dropped on the
-        // window come in as Shader nodes
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        let dropped = self.chat_take_drop(&ctx, dropped);
-        for path in dropped.iter().filter(|p| p.extension().is_some_and(|e| ["fs", "frag", "glsl"].iter().any(|x| e.eq_ignore_ascii_case(x)))) {
-            self.import_isf(path);
-        }
-        // pictures, GIFs and folders of frames as Image nodes; several files at once, an array
-        let media: Vec<PathBuf> = dropped.iter().filter(|p| p.is_dir() || p.extension().is_some_and(|e| velo_engine::media::EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))).cloned().collect();
-        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = media.into_iter().partition(|p| p.is_dir());
-        if files.len() > 1 {
-            self.import_media_set(&files);
-        }
-        for path in folders.iter().chain(files.iter().filter(|_| files.len() == 1)) {
-            self.import_media(path);
-        }
-        // words: a Text List of each file's lines or rows
-        for path in dropped.iter().filter(|p| p.extension().is_some_and(|e| velo_core::TEXT_FILES.iter().any(|x| e.eq_ignore_ascii_case(x)))) {
-            self.import_text_list(path);
-        }
-        self.sync_live(&ctx);
-
-        // The bars touch the window's edges with 1-px dividers. Between them, Figma UI3's
-        // layout: the canvas fills the window and the panels float on it as rounded cards.
-        let t = self.theme.clone();
         let fill = |c| Frame::new().fill(c);
-        egui::Panel::top("top").frame(fill(t.bg_panel)).exact_size(t.bar_h).show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("status").frame(fill(t.bg_panel)).exact_size(24.0).show(ui, |ui| self.status_bar(ui));
         let full = ui.available_rect_before_wrap();
         ui.painter().rect_filled(full, 0, t.bg_base);
         // the picture as the canvas' backdrop, whole (letterboxed), under the grid and the nodes
@@ -4955,14 +5033,64 @@ impl App {
         // the inspector in a window of its own: drag it by its bar, size it by its edges; the
         // margin keeps its square bar inside the window's rounded corners
         if self.settings.inspector_floating && self.settings.panels.inspector {
-            let frame = kit::window_frame(&ctx, &t).fill(t.bg_panel).inner_margin(3);
+            let frame = kit::window_frame(&ctx, t).fill(t.bg_panel).inner_margin(3);
             // first under the preview card, at the right
             let at = self.center_rect.map_or(egui::pos2(900.0, 80.0), |r| r.right_top() + egui::vec2(-300.0 - t.pad, 240.0));
             egui::Window::new("inspector").title_bar(false).frame(frame).default_pos(at).default_size([300.0, 520.0]).min_size([240.0, 200.0]).resizable(true).constrain(true).show(&ctx, |ui| self.inspector(ui));
         }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.info = std::mem::take(&mut self.info_next);
+        self.handle_keys(&ctx);
+        if let Some(names) = self.canvas.copied.take() {
+            ctx.copy_text(names);
+        }
+        // the toast's Find on a project opened with files missing
+        if self.toast.as_mut().is_some_and(|t| t.acted.take_if(|a| *a == "missing").is_some()) {
+            self.find_missing_dialog();
+        }
+        self.midi_frame(ctx.input(|i| i.time));
+        self.follow_music();
+        // pictures dropped on the AI panel go with its next message; ISF shaders dropped on the
+        // window come in as Shader nodes
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        let dropped = self.chat_take_drop(&ctx, dropped);
+        for path in dropped.iter().filter(|p| p.extension().is_some_and(|e| ["fs", "frag", "glsl"].iter().any(|x| e.eq_ignore_ascii_case(x)))) {
+            self.import_isf(path);
+        }
+        // pictures, GIFs and folders of frames as Image nodes; several files at once, an array
+        let media: Vec<PathBuf> = dropped.iter().filter(|p| p.is_dir() || p.extension().is_some_and(|e| velo_engine::media::EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))).cloned().collect();
+        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = media.into_iter().partition(|p| p.is_dir());
+        if files.len() > 1 {
+            self.import_media_set(&files);
+        }
+        for path in folders.iter().chain(files.iter().filter(|_| files.len() == 1)) {
+            self.import_media(path);
+        }
+        // words: a Text List of each file's lines or rows
+        for path in dropped.iter().filter(|p| p.extension().is_some_and(|e| velo_core::TEXT_FILES.iter().any(|x| e.eq_ignore_ascii_case(x)))) {
+            self.import_text_list(path);
+        }
+        self.sync_live(&ctx);
+
+        // The bars touch the window's edges with 1-px dividers. Between them, Figma UI3's
+        // layout: the canvas fills the window and the panels float on it as rounded cards.
+        let t = self.theme.clone();
+        let fill = |c| Frame::new().fill(c);
+        egui::Panel::top("top").frame(fill(t.bg_panel)).exact_size(t.bar_h).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status").frame(fill(t.bg_panel)).exact_size(24.0).show(ui, |ui| self.status_bar(ui));
+        if self.performance {
+            egui::CentralPanel::default().frame(fill(t.bg_base).inner_margin(t.pad)).show(ui, |ui| self.performance_ui(ui, &t));
+        } else {
+            self.studio_ui(ui, &t);
+        }
         self.output_setup(&ctx);
         self.start_ui(&ctx);
-        self.node_menu(&ctx);
+        if !self.performance {
+            self.node_menu(&ctx);
+        }
         self.preferences(&ctx);
         self.code_editor(&ctx);
         self.mapping_editor(&ctx);

@@ -122,7 +122,7 @@ impl Preset {
         const N: Modifiers = Modifiers::NONE;
         let k = |m: Modifiers, key: Key| KeyboardShortcut::new(m, key);
         match (self, id) {
-            (Preset::Velo, "app.new") => vec![k(C, Key::N)],
+            (Preset::Velo, "app.new") => vec![k(CS, Key::N)],
             (Preset::Velo, "app.open") => vec![k(C, Key::O)],
             (Preset::Velo, "app.save") => vec![k(C, Key::S)],
             (Preset::Velo, "app.save_as") => vec![k(CS, Key::S)],
@@ -136,7 +136,7 @@ impl Preset {
             (Preset::Velo, "app.stage_theme") => vec![k(CS, Key::L)],
             (Preset::Velo, "edit.undo") => vec![k(C, Key::Z)],
             (Preset::Velo, "edit.redo") => vec![k(CS, Key::Z), k(C, Key::Y)],
-            (Preset::Velo, "scene.add") => vec![k(CS, Key::N)],
+            (Preset::Velo, "scene.add") => vec![k(C, Key::N)],
             (Preset::Velo, "app.rename") => vec![k(N, Key::F2)],
             (Preset::Velo, "scene.remove") => vec![k(C, Key::Backspace)],
             // M for measure
@@ -263,6 +263,8 @@ mod tests {
         // Tab went to the node menu (S4); the preview toggle is P now
         let stage = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Space, T, B, F, L, P];
         let map = Keymap::default();
+        assert!(fires(N, Modifiers::COMMAND, &map.keys("scene.add")[0]));
+        assert!(fires(N, Modifiers::COMMAND | Modifiers::SHIFT, &map.keys("app.new")[0]));
         let all = map.bindings();
         for (i, (id, k)) in all.iter().enumerate() {
             assert!(id.starts_with("stage.") || !(k.modifiers.is_none() && stage.contains(&k.logical_key)), "{id} takes the stage key {}", text(k));

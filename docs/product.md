@@ -147,11 +147,11 @@ The stage keys: `1` to `9` launch scene n · `Space` (a tap) launches the select
 
 A project can give a key another job: in MIDI learn a letter, a digit or `F1` to `F12` pressed alone binds to the control that waits, like a pad (control.md §2 and §3), so `4` can flip a macro and `7` a parameter. A key bound in the open project does that instead of its command here; the others keep theirs. Bound keys follow the stage keys' rule: nothing fires while a text field, the code editor or a dialog has the keyboard.
 
-Everywhere: `Cmd+K` command palette · `Cmd+S` save · `Cmd+Shift+S` save as · `Cmd+O` open · `Cmd+N` new · `Cmd+Z` undo · `Cmd+Shift+Z` or `Cmd+Y` redo · `Cmd+I` the AI · `Cmd+Shift+H` frame-time HUD · `Cmd+Shift+T` test pattern · `Cmd+,` preferences · `F1` the shortcut sheet.
+Everywhere: `Cmd+K` command palette · `Cmd+S` save · `Cmd+Shift+S` save as · `Cmd+O` open · `Cmd+Shift+N` new · `Cmd+Z` undo · `Cmd+Shift+Z` or `Cmd+Y` redo · `Cmd+I` the AI · `Cmd+Shift+H` frame-time HUD · `Cmd+Shift+T` test pattern · `Cmd+,` preferences · `F1` the shortcut sheet.
 
 On the node canvas: `Tab` node menu · `H` or `Shift+1` zoom to fit · `Shift+2` zoom to selection · `Shift+0` 100 % · `Cmd+=` / `Cmd+-` zoom · `E` turn the selection off or on · `Cmd+D` duplicate · `Cmd+C` / `Cmd+X` / `Cmd+V` copy, cut, paste at the pointer (into any scene) · `Delete` delete · `Cmd+A` select all · `Cmd+Shift+I` import an ISF shader · `Esc` deselect · `Space`+drag pan. Bare keys work where the canvas has the keyboard or the pointer; chords whenever it shows.
 
-Scenes: `Cmd+Shift+N` new · `F2` rename · `Cmd+Backspace` delete. Panels: `Cmd+B` scenes · `Cmd+Alt+B` inspector · `Cmd+J` the deck · `\` all of them · `Cmd+Shift+P` split the canvas · `Cmd+Shift+B` inspector in its own window.
+Scenes: `Cmd+N` new · `F2` rename · `Cmd+Backspace` delete. Panels: `Cmd+B` scenes · `Cmd+Alt+B` inspector · `Cmd+J` the deck · `\` all of them · `Cmd+Shift+P` split the canvas · `Cmd+Shift+B` inspector in its own window.
 
 `Cmd` is `Ctrl` on Windows and Linux. Every command can be rebound (`crates/velo/src/keymap.rs`).
 

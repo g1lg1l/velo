@@ -948,7 +948,7 @@ fn badge(ui: &mut Ui, t: &Theme, id: egui::Id, (rect, last): (Rect, bool), level
         }
         ui.data_mut(|d| d.insert_temp(id.with("hit"), (v, hit)));
         let ring = ((now - hit) as f32 / 0.4).clamp(0.0, 1.0);
-        if ring < 1.0 && t.motion > 0.0 {
+        if ring < 1.0 && t.motion > 0.0 && !t.disable_effects {
             painter.circle_stroke(c, 3.0 + 7.0 * kit::ease(ring), Stroke::new(1.5, tint.gamma_multiply(0.8 * (1.0 - ring))));
             ui.ctx().request_repaint();
         }
@@ -1172,9 +1172,16 @@ fn meter(ui: &mut Ui, t: &Theme, name: &str, level: f32, meter: Meter, height: f
     let painter = ui.painter();
     painter.rect_filled(rect, t.radius_sm, Theme::mix(t.bg_field, t.bg_control, 0.35 + 0.55 * h));
     let label_h = t.text_xs + 8.0;
-    let well = Rect::from_min_max(rect.min + vec2(0.0, 10.0), pos2(rect.right(), rect.bottom() - label_h - 6.0));
+    let well = Rect::from_min_max(rect.min + vec2(0.0, 21.0), pos2(rect.right(), rect.bottom() - label_h - 6.0));
     let (c, v) = (well.center(), level.clamp(0.0, 1.0));
     let (now, dt) = ui.input(|i| (i.time, i.stable_dt.min(0.1)));
+    let tint = match meter {
+        Meter::Hit(color) => t.lit(color),
+        Meter::Level => t.cat_signal,
+        _ => t.accent,
+    };
+    painter.text(rect.center_top() + vec2(0., 11.), Align2::CENTER_CENTER, format!("{:.0}%", v * 100.), Theme::mono(t.text_xs), Theme::mix(t.fg_muted, tint, v.sqrt()));
+    painter.rect_stroke(rect, t.radius_sm, Stroke::new(1., Theme::mix(t.line, tint, h * 0.8)), StrokeKind::Inside);
     match meter {
         Meter::Level => {
             // the peak: held half a second, then falling half the meter a second
@@ -1200,7 +1207,7 @@ fn meter(ui: &mut Ui, t: &Theme, name: &str, level: f32, meter: Meter, height: f
             ui.data_mut(|d| d.insert_temp(key, (v, flash, at)));
             let pad = Rect::from_center_size(c, Vec2::splat(30.0));
             let ring = ((now - at) as f32 / 0.4).clamp(0.0, 1.0);
-            if ring < 1.0 && t.motion > 0.0 {
+            if ring < 1.0 && t.motion > 0.0 && !t.disable_effects {
                 let r = pad.expand(2.0 + 8.0 * kit::ease(ring));
                 painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.5, color.gamma_multiply(0.8 * (1.0 - ring))), StrokeKind::Outside);
                 ui.ctx().request_repaint();
@@ -1248,7 +1255,7 @@ fn segments(painter: &Painter, t: &Theme, bar: Rect, v: f32, peak: f32, hot: f32
     let off = Theme::mix(t.line, t.fg_muted, 0.25 * hot);
     for s in 0..N {
         let seg = Rect::from_min_size(pos2(bar.left(), bar.bottom() - (s + 1) as f32 * h - s as f32 * gap), vec2(bar.width(), h));
-        let color = if s >= N - 2 { t.lit(TE_ORANGE) } else { t.fg_text };
+        let color = if s >= N - 2 { t.lit(TE_ORANGE) } else { t.cat_signal };
         let lit = if s == peak_at && peak > 0.02 { 1.0 } else { (v * N as f32 - s as f32).clamp(0.0, 1.0) };
         painter.rect_filled(seg, CornerRadius::same(1), Theme::mix(off, color, lit));
     }
@@ -1353,18 +1360,36 @@ pub fn countdown(ui: &mut Ui, t: &Theme, progress: f32) -> Response {
     resp
 }
 
+/// A stable graphic for a project, without opening it or rendering its graph.
+pub fn project_art(painter: &Painter, t: &Theme, rect: Rect, hue: f32) {
+    let (a, b) = wash(t, hue);
+    paint_gradient(painter, rect, CornerRadius::same(t.radius_sm), |p| Theme::mix(a, b, ((p.x - rect.left()) / rect.width() + (p.y - rect.top()) / rect.height()) * 0.5));
+    let p = painter.with_clip_rect(rect.shrink(2.));
+    for n in 0..7 {
+        let k = n as f32 / 6.;
+        let points = (0..=32)
+            .map(|i| {
+                let x = i as f32 / 32.;
+                let wave = (x * (5. + 4. * hue) + hue * 12. + k * 1.6).sin();
+                pos2(rect.left() + rect.width() * x, rect.center().y + rect.height() * (wave * 0.21 + (k - 0.5) * 0.32))
+            })
+            .collect();
+        p.add(Shape::line(points, Stroke::new(1.0, egui::Color32::WHITE.gamma_multiply(0.25 + 0.55 * k))));
+    }
+}
+
 /// A scene card: its picture as it last went out (a wash in `hue` until it has one) filling the
 /// card, its name over a shade at the bottom, its launch key in a chip (HEAVY HERE beside it), and
 /// LIVE or the countdown to its launch in the other corner.
 pub fn scene_card(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, hue: f32, state: CardState) -> Response {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, (width / 2.2).clamp(72.0, 112.0)), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, (width / 2.0).clamp(84.0, 128.0)), Sense::click());
     let k = ui.ctx().animate_bool_with_time(resp.id.with("selected"), state.selected, t.motion);
     let h = kit::hover(ui, t, &resp);
     let radius = CornerRadius::same(t.radius_md);
     // live: a glow beating with the music
     if let Some(pulse) = state.live {
-        ui.painter().rect_stroke(rect.expand(1.0), CornerRadius::same(t.radius_md.saturating_add(1)), Stroke::new(2.0 + 6.0 * pulse, t.accent.gamma_multiply(0.15 + 0.25 * pulse)), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(1.0), CornerRadius::same(t.radius_md.saturating_add(1)), Stroke::new(1.0 + 3.0 * pulse, t.accent.gamma_multiply(0.15 + 0.25 * pulse)), egui::StrokeKind::Outside);
     }
     // the picture, cropped to the card from the middle (shots are the canvas' 16:9), a little
     // nearer while hovered
@@ -1378,15 +1403,18 @@ pub fn scene_card(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, 
         paint_gradient(&painter, rect, radius, |p| Theme::mix(a, b, (p.x - rect.left()) / rect.width()));
     }
     // a shade under the name, darker to the bottom
-    let shade = t.bg_base;
+    let shade = egui::Color32::BLACK;
     paint_gradient(&painter, rect, radius, |p| shade.gamma_multiply(((p.y - rect.center().y) / (rect.height() / 2.0)).clamp(0.0, 1.0) * 0.9));
     if h > 0.0 {
         painter.rect_filled(rect, radius, egui::Color32::WHITE.gamma_multiply(0.04 * h));
     }
+    if matches!(state.layer, Some((_, false))) {
+        painter.rect_filled(rect, radius, t.bg_base.gamma_multiply(0.56));
+    }
     // its edge: lit when live, brighter when selected
-    let edge = if state.live.is_some() { t.accent } else { Theme::mix(t.line, t.fg_text, 0.25 + 0.55 * k) };
+    let edge = if state.live.is_some() { t.accent } else { Theme::mix(t.line, t.accent, k) };
     painter.rect_stroke(rect, radius, Stroke::new(if state.live.is_some() || k > 0.5 { 1.5 } else { 1.0 }, edge), egui::StrokeKind::Inside);
-    kit::spotlight(ui, t, rect, t.radius_md);
+    kit::spotlight(ui, t, rect, radius);
     let inner = rect.shrink(t.gap + 2.0);
     // the launch key, in a chip
     let chip = |at: Pos2, text: String, color: egui::Color32| {
@@ -1415,9 +1443,9 @@ pub fn scene_card(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, 
     } else if let Some((over, on)) = state.layer {
         // a layer: where it shows, lit while it's on
         let text = if over { tr!("ON TOP") } else { tr!("UNDER") }.to_string();
-        let color = if on { t.accent } else { t.fg_muted };
+        let color = if on { Theme::mix(t.accent, t.fg_text, 0.65) } else { t.fg_muted };
         let w = painter.layout_no_wrap(text.clone(), Theme::mono(t.text_xs), color).size().x + 10.0;
-        chip(pos2(inner.right() - w, inner.top()), text, color);
+        chip(pos2(inner.right() - w - 28., inner.top() + 3.), text, color);
     }
     // its emoji and its name, over the shade
     let mut x = inner.left();
@@ -1436,20 +1464,20 @@ pub fn scene_card(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, 
 /// `hue` until it has one), its name, and at the end LIVE's dot beating with the music, the
 /// countdown to its launch, or where a layer shows, and HEAVY HERE.
 pub fn scene_row(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, hue: f32, state: CardState) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let k = ui.ctx().animate_bool_with_time(resp.id.with("selected"), state.selected, t.motion);
     let h = kit::hover(ui, t, &resp);
     let radius = CornerRadius::same(t.radius_sm);
     let painter = ui.painter_at(rect);
     let live = state.live.is_some();
-    painter.rect_filled(rect, radius, Theme::mix(t.fg_text.gamma_multiply(0.05 * h), t.accent.gamma_multiply(0.16), k));
+    painter.rect_filled(rect, radius, Theme::mix(Theme::mix(t.bg_card, t.fg_text, 0.05 * h), t.accent.gamma_multiply(0.16), k));
     if live || k > 0.0 {
         painter.rect_stroke(rect, radius, Stroke::new(1.0, if live { t.accent } else { t.accent.gamma_multiply(0.5 * k) }), StrokeKind::Inside);
     }
     let y = rect.center().y;
     painter.text(pos2(rect.left() + 14.0, y), Align2::CENTER_CENTER, (index + 1).to_string(), Theme::mono(t.text_xs), Theme::mix(t.fg_muted, t.fg_text, 0.3 + 0.7 * k));
     // its picture, at the canvas' 16:9
-    let thumb = Rect::from_min_size(pos2(rect.left() + 28.0, y - 11.0), vec2(40.0, 22.0));
+    let thumb = Rect::from_min_size(pos2(rect.left() + 28.0, y - 13.5), vec2(48.0, 27.0));
     match state.shot {
         Some(shot) => egui::Image::new((shot, thumb.size())).corner_radius(CornerRadius::same(3)).tint(t.picture_tint()).paint_at(ui, thumb),
         None => {
@@ -1458,7 +1486,7 @@ pub fn scene_row(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, h
         }
     }
     // what it's doing, at the end
-    let mut right = rect.right() - 10.0;
+    let mut right = rect.right() - if state.layer.is_some() { 34. } else { 10. };
     if let Some(pulse) = state.live {
         let dot = pos2(right - 3.0, y);
         painter.circle_filled(dot, 3.0 + 3.0 * pulse, t.accent.gamma_multiply(0.3 * pulse));
@@ -1469,7 +1497,7 @@ pub fn scene_row(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, h
         right -= 22.0;
     } else if let Some((over, on)) = state.layer {
         let text = if over { tr!("ON TOP") } else { tr!("UNDER") };
-        right = painter.text(pos2(right, y), Align2::RIGHT_CENTER, text, Theme::mono(t.text_xs), if on { t.accent } else { t.fg_muted }).left() - t.gap;
+        right = painter.text(pos2(right, y), Align2::RIGHT_CENTER, text, Theme::mono(t.text_xs), if on { Theme::mix(t.accent, t.fg_text, 0.55) } else { t.fg_muted }).left() - t.gap;
     }
     if state.heavy {
         right = painter.text(pos2(right, y), Align2::RIGHT_CENTER, tr!("HEAVY HERE"), Theme::mono(t.text_xs), t.warn).left() - t.gap;
@@ -1497,12 +1525,10 @@ pub fn shared_row(ui: &mut Ui, t: &Theme, selected: bool, nodes: usize) -> Respo
     painter.rect_stroke(rect, radius, Stroke::new(1.0, t.cat_signal.gamma_multiply(0.25 + 0.5 * k)), StrokeKind::Inside);
     let y = rect.center().y;
     kit::icon_at(&painter, pos2(rect.left() + 14.0, y), crate::icons::BROADCAST, 15.0, t.cat_signal);
-    let count = match nodes {
-        0 => tr!("none yet").to_string(),
-        1 => tr!("1 signal").to_string(),
-        n => tr!("{} signals", n),
-    };
-    let right = painter.text(pos2(rect.right() - 10.0, y), Align2::RIGHT_CENTER, count, Theme::mono(t.text_xs), t.fg_muted).left() - t.gap;
+    let count = Rect::from_center_size(rect.right_center() - vec2(20., 0.), vec2(27., 20.));
+    painter.rect_filled(count, 6, t.bg_field);
+    painter.text(count.center(), Align2::CENTER_CENTER, nodes.to_string(), Theme::mono(t.text_sm), if nodes > 0 { t.cat_signal } else { t.fg_muted });
+    let right = count.left() - t.gap;
     let name = tr!("Shared signals");
     let x = rect.left() + 28.0;
     kit::fit_text(&painter, pos2(x, y), Align2::LEFT_CENTER, name, t.body(), Theme::mix(t.fg_muted, t.fg_text, (0.55 + 0.45 * h.max(k)).min(1.0)), right - x);
@@ -1747,31 +1773,37 @@ fn sparkline(painter: &Painter, t: &Theme, rect: Rect, trail: &[f32], last: f32,
     painter.circle_filled(end, 1.75, color);
 }
 
-/// A detector's signal over the last `span` seconds (`now` at the right edge, 0 to `top` up),
-/// its threshold as a line, its hits as dots along the top: what to tune it by while the music
-/// plays. Repaints while shown.
-pub fn detector_graph(ui: &mut Ui, t: &Theme, points: &VecDeque<(f64, f32, bool)>, threshold: f32, top: f32, now: f64, span: f64) -> (Response, Option<f32>) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::drag());
+/// The signal and its acceptance band. Opposite handles remain usable when the limits meet.
+pub fn detector_graph(ui: &mut Ui, t: &Theme, points: &VecDeque<(f64, f32, bool)>, mut limits: [f32; 2], top: f32, now: f64, span: f64) -> (Response, Option<(bool, f32)>) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 100.), Sense::drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(t.radius_sm), t.bg_field);
     let area = rect.shrink2(vec2(8.0, 9.0));
     let x = |at: f64| area.right() - ((now - at) / span) as f32 * area.width();
     let y = |v: f32| area.bottom() - (v / top).clamp(0.0, 1.0) * area.height();
-    // the threshold's line moves when a drag starts on it, to where the pointer is
-    let near = |p: Pos2| (p.y - y(threshold)).abs() <= 8.0;
+    let nearest = |p: Pos2| {
+        let [lo, hi] = limits.map(|v| (p.y - y(v)).abs());
+        if (lo - hi).abs() < 4. { p.x > area.center().x } else { hi < lo }
+    };
     let grab = response.id.with("grab");
-    if response.drag_started() {
-        let on_line = ui.input(|i| i.pointer.press_origin()).is_some_and(near);
-        ui.data_mut(|d| d.insert_temp(grab, on_line));
+    if response.drag_started()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin())
+    {
+        ui.data_mut(|d| d.insert_temp(grab, nearest(p)));
     }
-    let dragging = response.dragged() && ui.data(|d| d.get_temp::<bool>(grab)).unwrap_or(false);
-    let moved = response.interact_pointer_pos().filter(|_| dragging).map(|p| ((area.bottom() - p.y) / area.height()).clamp(0.0, 1.0) * top);
-    let lit = dragging || response.hover_pos().is_some_and(near);
+    let dragging = response.dragged();
+    let upper = if dragging { ui.data(|d| d.get_temp::<bool>(grab)).unwrap_or(false) } else { response.hover_pos().is_some_and(nearest) };
+    let moved = response.interact_pointer_pos().filter(|_| dragging).map(|p| {
+        let value = ((area.bottom() - p.y) / area.height()).clamp(0., 1.) * top;
+        let v = if upper { value.max(limits[0]) } else { value.min(limits[1]) };
+        limits[usize::from(upper)] = v;
+        (upper, v)
+    });
+    let lit = dragging || response.hovered();
     if lit {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    let cut = y(moved.unwrap_or(threshold));
-    let active = Rect::from_min_max(area.min, pos2(area.right(), cut));
+    let active = Rect::from_min_max(pos2(area.left(), y(limits[1])), pos2(area.right(), y(limits[0])));
     painter.rect_filled(active, 3, t.accent.gamma_multiply(if lit { 0.18 } else { 0.085 }));
     for i in 1..8 {
         painter.vline(area.left() + area.width() * i as f32 / 8.0, area.y_range(), Stroke::new(1.0, t.fg_muted.gamma_multiply(0.12)));
@@ -1781,10 +1813,12 @@ pub fn detector_graph(ui: &mut Ui, t: &Theme, points: &VecDeque<(f64, f32, bool)
         fill_under(&painter, &line, area.bottom(), t.cat_signal.gamma_multiply(0.3), t.cat_signal.gamma_multiply(0.04));
         painter.add(Shape::line(line, Stroke::new(1.2, t.cat_signal)));
     }
-    let ink = Theme::mix(t.accent, t.fg_text, if lit { 0.55 } else { 0.22 });
-    painter.hline(area.x_range(), cut, Stroke::new(if lit { 2.0 } else { 1.0 }, ink));
-    for x in [area.left(), area.right()] {
-        painter.circle(pos2(x, cut), if lit { 4.5 } else { 3.5 }, ink, Stroke::new(1.0, t.bg_field));
+    for (i, v) in limits.into_iter().enumerate() {
+        let hot = lit && upper == (i == 1);
+        let ink = Theme::mix(t.accent, t.fg_text, if hot { 0.5 } else { 0.15 });
+        painter.hline(area.x_range(), y(v), Stroke::new(if hot { 2. } else { 1. }, ink));
+        let handle = pos2(if i == 1 { area.right() - 3. } else { area.left() + 3. }, y(v));
+        painter.rect_filled(Rect::from_center_size(handle, vec2(16., if hot { 10. } else { 7. })), 4, ink);
     }
     for &(at, _, hit) in points {
         if hit {
@@ -2000,6 +2034,32 @@ fn parse_hex(text: &str) -> Option<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detector_handles_keep_the_selected_limit_when_dragging_past_the_other() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let frame = |events| {
+            let mut result = None;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260., 160.))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                let (r, value) = detector_graph(ui, &theme, &VecDeque::new(), [0.25, 0.75], 1., 0., 1.);
+                result = Some((r.rect, value));
+            })
+            .drop_without_applying_deltas();
+            result.unwrap()
+        };
+        let rect = frame(vec![]).0.shrink2(vec2(8., 9.));
+        for upper in [true, false] {
+            let p = pos2(rect.center().x, rect.lerp_inside(vec2(0., if upper { 0.25 } else { 0.75 })).y);
+            let end = if upper { rect.center_bottom() } else { rect.center_top() };
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(vec![egui::Event::PointerMoved(p), button(p, true)]);
+            let moved = frame(vec![egui::Event::PointerMoved(end)]).1;
+            assert_eq!(moved, Some((upper, if upper { 0.25 } else { 0.75 })));
+            frame(vec![button(end, false)]);
+        }
+    }
 
     #[test]
     fn every_icon_to_pick_is_in_the_fonts() {

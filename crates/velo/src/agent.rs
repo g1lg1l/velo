@@ -557,16 +557,16 @@ impl App {
 
     /// Preferences → AI and agents.
     pub fn prefs_agents(&mut self, ui: &mut Ui, t: &Theme) {
-        kit::page_title(ui, t, icons::ROBOT, tr!("AI and agents"), tr!("Let Claude Code, Codex or any MCP client drive Velo."));
+        kit::page_title(ui, t, icons::ROBOT, tr!("AI and agents"), tr!("Connect external assistants and choose what they can change."));
         kit::card(ui, t, tr!("AGENTS (MCP)"), |ui| {
             let a = &mut self.settings.agent;
-            let detail = tr!("Claude Code, Codex or any MCP client can run commands, read the project, write shaders and see the preview. Each change undoes in one step.");
+            let detail = tr!("Connected MCP clients can read the project and see its preview. Use the permissions below to allow changes.");
             kit::setting(ui, t, tr!("Let agents use Velo"), detail, |ui| kit::switch(ui, t, &mut a.enabled, tr!("Let agents use Velo")));
             ui.add_enabled_ui(a.enabled, |ui| {
                 kit::divider(ui, t);
                 kit::setting(ui, t, tr!("May change the project"), "", |ui| kit::switch(ui, t, &mut a.edit, tr!("May change the project")));
                 kit::divider(ui, t);
-                kit::setting(ui, t, tr!("May change the live scene"), tr!("Off, they leave the scene the audience sees alone."), |ui| kit::switch(ui, t, &mut a.live, tr!("May change the live scene")));
+                kit::setting(ui, t, tr!("May change the live scene"), tr!("Keep this off to protect the scene your audience sees."), |ui| kit::switch(ui, t, &mut a.live, tr!("May change the live scene")));
                 kit::divider(ui, t);
                 kit::setting(ui, t, tr!("May save the project"), "", |ui| kit::switch(ui, t, &mut a.files, tr!("May save the project")));
                 kit::divider(ui, t);
@@ -582,7 +582,7 @@ impl App {
         });
         self.prefs_images(ui, t);
         kit::card(ui, t, tr!("SET UP"), |ui| {
-            kit::para(ui, t, tr!("With the switch above on, other apps drive Velo through velo-mcp, the bridge that ships with it. Velo's own AI panel needs none of this."), t.fg_text);
+            kit::para(ui, t, tr!("Use the included velo-mcp bridge for external apps. The built-in chat works without it."), t.fg_text);
             ui.add_space(t.gap);
             let mut copied = None;
             for (text, json) in [(claude_command(), false), (mcp_json(), true)] {

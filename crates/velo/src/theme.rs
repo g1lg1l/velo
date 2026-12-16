@@ -104,6 +104,9 @@ pub struct Theme {
     pub text_mono: f32,
     /// Seconds for hover / selection / tab transitions; 0 turns motion off.
     pub motion: f32,
+    /// Runtime preference independent of exported theme files.
+    #[serde(skip)]
+    pub disable_effects: bool,
     /// How bright the pictures in the UI (previews, scene cards, node viewers) and the fixed
     /// colors that aren't tokens (the TE caps, the toast tones) are drawn, 1 as they are. The
     /// output itself is never dimmed.
@@ -117,6 +120,23 @@ impl Default for Theme {
 }
 
 /// `Color32::from_rgb` for a 0xrrggbb literal.
+/// WCAG's contrast ratio between two colors (1 to 21).
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let lin = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+pub fn on_color(c: Color32) -> Color32 {
+    if contrast(c, Color32::BLACK) >= 4.5 { Color32::BLACK } else { Color32::WHITE }
+}
+
 const fn rgb(c: u32) -> Color32 {
     Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
@@ -175,7 +195,7 @@ impl Theme {
     }
 
     /// Ravune's neutral dark greys (the user's pick over pure black, 2026-10-29), 1-px borders,
-    /// one vivid purple.
+    /// the Audio In lime.
     pub fn dark() -> Self {
         Self {
             name: "Velo Dark".into(),
@@ -189,12 +209,12 @@ impl Theme {
             fg_text: rgb(0xd6d6d6),
             // 4.7:1 on the cards (#2a2a2a), as small text needs
             fg_muted: rgb(0x969696),
-            accent: rgb(0xad46ff),
+            accent: rgb(0xa3e635),
             select: rgb(0xc8c8c8),
             warn: rgb(0xf59e0b),
             error: rgb(0xef4444),
             toast: rgb(0x0a0a0a),
-            // Tailwind 400s a quarter-turn apart on the wheel, clear of the cyan accent
+            // Tailwind 400s a quarter-turn apart on the wheel
             cat_generator: rgb(0xa78bfa),
             cat_effect: rgb(0x34d399),
             cat_composite: rgb(0xfbbf24),
@@ -214,6 +234,7 @@ impl Theme {
             text_lg: 15.0,
             text_mono: 12.0,
             motion: 0.16,
+            disable_effects: false,
             brightness: 1.0,
         }
     }
@@ -236,7 +257,7 @@ impl Theme {
         }
     }
 
-    /// The same greys inverted, the cyan darkened to read on white.
+    /// The same greys inverted, the lime darkened to read on white.
     pub fn light() -> Self {
         Self {
             name: "Velo Light".into(),
@@ -249,7 +270,7 @@ impl Theme {
             line: rgb(0xe4e4e7),
             fg_text: rgb(0x09090b),
             fg_muted: rgb(0x71717a),
-            accent: rgb(0x8e24ce),
+            accent: rgb(0x4d7c0f),
             select: rgb(0x18181b),
             warn: rgb(0xd97706),
             error: rgb(0xdc2626),
@@ -327,6 +348,15 @@ impl Theme {
         }
     }
 
+    /// Keep the stored sRGB choice intact when switching between light and dark surfaces.
+    pub fn set_accent(&mut self, choice: Option<[u8; 3]>) {
+        if let Some([r, g, b]) = choice {
+            let raw = self.lit(Color32::from_rgb(r, g, b));
+            self.accent = (0..=20).map(|i| Self::mix(raw, self.fg_text, i as f32 / 20.)).find(|c| contrast(*c, self.bg_card) >= 3.0).unwrap_or(self.fg_text);
+        }
+        self.select = self.accent;
+    }
+
     /// Mixes two token colors (`t` = 0 → a, 1 → b).
     pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
         a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
@@ -368,7 +398,7 @@ impl Theme {
         v.popup_shadow = Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(shade / 5 * 4) };
         // Active toggles: the accent with dark text, like a lit hardware button.
         v.selection.bg_fill = self.accent;
-        v.selection.stroke = Stroke::new(1.0, self.bg_base);
+        v.selection.stroke = Stroke::new(1.0, on_color(self.accent));
         let hover = Self::mix(self.bg_control, self.fg_text, 0.1);
         let w = &mut v.widgets;
         for (state, fill, stroke, text) in [
@@ -442,17 +472,24 @@ mod tests {
         assert!(ron::from_str::<Theme>(r#"(accent: "green")"#).is_err());
     }
 
-    /// WCAG's contrast ratio between two colors (1 to 21).
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let lum = |c: Color32| {
-            let lin = |v: u8| {
-                let v = v as f32 / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        };
-        let (x, y) = (lum(a), lum(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    #[test]
+    fn accent_is_saved_separately_and_keeps_signal_semantics() {
+        let mut settings = crate::Settings::default();
+        let base = settings.effective_theme();
+        assert_eq!(base.accent, base.cat_signal);
+        settings.accent = Some([0x2b, 0x7f, 0xff]);
+        let saved: crate::Settings = ron::from_str(&ron::to_string(&settings).unwrap()).unwrap();
+        let changed = saved.effective_theme();
+        assert_eq!(changed.accent, rgb(0x2b7fff));
+        assert_eq!(changed.select, changed.accent);
+        assert_eq!(changed.cat_signal, base.cat_signal);
+        for mut theme in Theme::builtins().into_iter().chain([Theme::stage()]) {
+            for color in [[0; 3], [255; 3], [255, 223, 32]] {
+                theme.set_accent(Some(color));
+                assert!(contrast(theme.accent, theme.bg_card) >= 3.);
+                assert!(contrast(theme.accent, on_color(theme.accent)) >= 4.5);
+            }
+        }
     }
 
     #[test]

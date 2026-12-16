@@ -194,9 +194,9 @@ impl App {
         kit::card(ui, t, tr!("CODE"), |ui| {
             ui.label(RichText::new(tr!("Editor for shader files")).font(t.body()).color(t.fg_text));
             ui.add_space(2.0);
-            kit::hint(ui, t, tr!("A Shader node's code opens in it. Empty, the system picks."));
+            kit::hint(ui, t, tr!("Leave this blank to open shader files in the system’s default editor."));
             ui.add_space(t.gap + 2.0);
-            let hint = if cfg!(target_os = "macos") { tr!("The system's choice, or an app: Visual Studio Code, Cursor, Zed…") } else { tr!("The system's choice, or a command: code, cursor, zed…") };
+            let hint = if cfg!(target_os = "macos") { tr!("App name, e.g. Visual Studio Code") } else { tr!("Command, e.g. code, cursor or zed") };
             ui.add(kit::field(&mut self.settings.editor).hint_text(hint).desired_width(f32::INFINITY));
             ui.add_space(t.pad);
         });
