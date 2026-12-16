@@ -3,7 +3,7 @@
 // jacks at the foot of the card they move, the picture wired through to the Output, and a cable
 // tie holding the signals' cables. The cards and the tie drag; the music runs on the page's clock.
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { withBase } from 'vitepress'
+import logo from '../../../../assets/branding/velo-symbol-transparent.svg?inline'
 import { hear, still } from '../clock'
 
 const HEADER = 28
@@ -38,9 +38,10 @@ const heights: Record<Id, number> = {
   out: HEADER + VIEW_SMALL + FOOT,
 }
 
+const viewHeight = (id: Id) => id === 'velo' ? VIEW : VIEW_SMALL
 const rowOut = (i: number) => ({ x: nodes.audio.x + nodes.audio.w, y: nodes.audio.y + HEADER + ROW * i + ROW / 2 })
 const jackIn = (j: number) => ({ x: nodes.velo.x, y: nodes.velo.y + HEADER + VIEW + FOOT + JACK * j + JACK / 2 })
-const outOf = (id: Id) => ({ x: nodes[id].x + nodes[id].w, y: nodes[id].y + HEADER + (id === 'velo' ? VIEW : VIEW_SMALL) / 2 })
+const outOf = (id: Id) => ({ x: nodes[id].x + nodes[id].w, y: nodes[id].y + HEADER + viewHeight(id) / 2 })
 const inOf = (id: Id) => ({ x: nodes[id].x, y: nodes[id].y + HEADER + VIEW_SMALL / 2 })
 
 // a cable leaves and arrives level, curving between
@@ -171,7 +172,6 @@ onBeforeUnmount(() => {
   seen?.disconnect()
 })
 
-const logo = withBase('/velo-256.png')
 const PULSE = 26
 const dash = (i: number) => {
   const len = lengths.value[i]
@@ -235,24 +235,24 @@ const dash = (i: number) => {
       <template v-else>
         <g :transform="`translate(1 ${HEADER})`">
           <g :clip-path="id === 'velo' ? 'url(#view-velo)' : 'url(#view-small)'">
-            <rect :width="n.w - 2" :height="id === 'velo' ? VIEW : VIEW_SMALL" fill="#000" />
+            <rect :width="n.w - 2" :height="viewHeight(id)" fill="#000" />
             <!-- the picture: the mark, its trails echoing behind it past Feedback -->
             <image
               v-for="echo in id === 'velo' ? [1] : [1.2, 1.1, 1]"
               :key="echo"
               :href="logo"
-              :x="((n.w - 2) * (1 - echo)) / 2"
-              :y="((id === 'velo' ? VIEW : VIEW_SMALL) - (n.w - 2) * echo) / 2 + 6"
-              :width="(n.w - 2) * echo"
-              :height="(n.w - 2) * echo"
+              :x="(n.w - 2 - viewHeight(id) * echo) / 2"
+              :y="viewHeight(id) * (1 - echo) / 2"
+              :width="viewHeight(id) * echo"
+              :height="viewHeight(id) * echo"
               :opacity="echo === 1 ? 0.8 + kick * 0.2 : 0.28"
             />
-            <rect :width="n.w - 2" :height="id === 'velo' ? VIEW : VIEW_SMALL" fill="#fff1df" :opacity="kick * 0.07" />
+            <rect :width="n.w - 2" :height="viewHeight(id)" fill="#fff1df" :opacity="kick * 0.07" />
           </g>
         </g>
-        <line x1="1" :x2="n.w - 1" :y1="HEADER + (id === 'velo' ? VIEW : VIEW_SMALL)" :y2="HEADER + (id === 'velo' ? VIEW : VIEW_SMALL)" class="rule" />
-        <text x="10" :y="HEADER + (id === 'velo' ? VIEW : VIEW_SMALL) + 15" class="kind">{{ n.kind }}</text>
-        <circle v-if="id !== 'out'" :cx="n.w" :cy="HEADER + (id === 'velo' ? VIEW : VIEW_SMALL) / 2" r="5" class="port" />
+        <line x1="1" :x2="n.w - 1" :y1="HEADER + viewHeight(id)" :y2="HEADER + viewHeight(id)" class="rule" />
+        <text x="10" :y="HEADER + viewHeight(id) + 15" class="kind">{{ n.kind }}</text>
+        <circle v-if="id !== 'out'" :cx="n.w" :cy="HEADER + viewHeight(id) / 2" r="5" class="port" />
         <circle v-if="id !== 'velo'" cx="0" :cy="HEADER + VIEW_SMALL / 2" r="5" class="port" />
         <template v-if="id === 'velo'">
           <g v-for="l in links" :key="l.value" :transform="`translate(0 ${HEADER + VIEW + FOOT + JACK * l.jack})`">

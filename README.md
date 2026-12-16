@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1><img src="assets/icons/png/velo-256.png" width="112" alt="The Velo logo: a V made of light beams"><br>Velo</h1>
+<h1><img src="assets/icons/png/velo-256.png" width="112" alt="A V cut into a silver flash"><br>Velo</h1>
 
 **Sound shapes light.**
 

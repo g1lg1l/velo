@@ -316,7 +316,7 @@ fn arc(painter: &Painter, c: Pos2, r: f32, a0: f32, a1: f32, stroke: Stroke) {
     painter.line(pts, stroke);
 }
 
-/// The brand pack's icon (assets/icons): the V of light in smoke. Not redrawn, not tinted.
+/// Flash, the Velo app icon shared by the window and in-app views.
 pub const ICON_256: &[u8] = include_bytes!("../../../assets/icons/png/velo-256.png");
 
 /// One of the icons above as a texture, decoded once and kept in egui's memory.

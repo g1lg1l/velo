@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 100 100" role="img" aria-label="Velo">
+  <defs>
+    <linearGradient id="vb" gradientUnits="userSpaceOnUse" x1="50" x2="50" y1="10" y2="90">
+      <stop offset="0" stop-color="#333539"/>
+      <stop offset="0.44" stop-color="#191b1e"/>
+      <stop offset="0.9" stop-color="#0d0e11"/>
+      <stop offset="1" stop-color="#131419"/>
+    </linearGradient>
+    <linearGradient id="vr" gradientUnits="userSpaceOnUse" x1="50" x2="50" y1="10" y2="90">
+      <stop offset="0" stop-color="#72757a"/>
+      <stop offset="0.46" stop-color="#2b2d32"/>
+      <stop offset="0.75" stop-color="#111216"/>
+      <stop offset="1" stop-color="#2b2d31"/>
+    </linearGradient>
+  </defs>
+  <path d="M38 10 H62 C73.2 10 78.8 10 84.4 15.6 C90 21.2 90 26.8 90 38 V62 C90 73.2 90 78.8 84.4 84.4 C78.8 90 73.2 90 62 90 H38 C26.8 90 21.2 90 15.6 84.4 C10 78.8 10 73.2 10 62 V38 C10 26.8 10 21.2 15.6 15.6 C21.2 10 26.8 10 38 10Z" fill="url(#vb)" stroke="url(#vr)" stroke-width=".58"/>
+  <g fill="#f5f7ff">
+    <path d="M50 19 C56.7 39 58.2 37.6 77.5 26.6 C66.3 46 66.5 47.4 82 53 C63 56.9 59.8 59.3 50 81 C40.2 59.3 37 56.9 18 53 C33.5 47.4 33.7 46 22.5 26.6 C41.8 37.6 43.3 39 50 19Z M29 38L50 49 71 38 50 68Z" fill-rule="evenodd"/>
+  </g>
+</svg>

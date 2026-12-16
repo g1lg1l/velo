@@ -4939,7 +4939,6 @@ fn append_source(session: &Session, selected: &[String], from: Option<&(String, 
 /// An empty scene says how to start: a key cap, painted (labels would take the canvas' clicks).
 fn empty_state(painter: &Painter, t: &Theme, rect: Rect, shared: bool) {
     let c = rect.center() - vec2(0.0, 24.0);
-    // the V of light: the brand pack's icon, not an icon-font glyph
     let mark = Rect::from_center_size(c - vec2(0.0, 72.0), vec2(72.0, 72.0));
     painter.image(widgets::brand(painter.ctx(), widgets::ICON_256), mark, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Theme::NO_TINT);
     let (title, how) = if shared { (tr!("No shared signals yet"), tr!("Press Tab to add a signal node: every scene can map its outputs.")) } else { (tr!("No nodes yet"), tr!("Press Tab to add one, or double-click anywhere.")) };

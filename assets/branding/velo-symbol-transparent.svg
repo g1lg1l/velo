@@ -1,63 +1,26 @@
-<svg width="1024" height="1024" viewBox="0 0 1024 1024"
-xmlns="http://www.w3.org/2000/svg">
-<defs>
-  <linearGradient id="beamL" x1="0" y1="0" x2="1" y2="1">
-    <stop offset="0" stop-color="#ffffff" stop-opacity="0"/>
-    <stop offset="0.20" stop-color="#fffdf5" stop-opacity=".68"/>
-    <stop offset="0.68" stop-color="#fffdf7" stop-opacity=".78"/>
-    <stop offset="1" stop-color="#ffffff" stop-opacity=".98"/>
-  </linearGradient>
-  <linearGradient id="beamR" x1="1" y1="0" x2="0" y2="1">
-    <stop offset="0" stop-color="#ffffff" stop-opacity="0"/>
-    <stop offset="0.20" stop-color="#fffdf5" stop-opacity=".68"/>
-    <stop offset="0.68" stop-color="#fffdf7" stop-opacity=".78"/>
-    <stop offset="1" stop-color="#ffffff" stop-opacity=".98"/>
-  </linearGradient>
-  <linearGradient id="floorGlow" x1="0" y1="0" x2="1" y2="0">
-    <stop offset="0" stop-color="#fff" stop-opacity="0"/>
-    <stop offset=".5" stop-color="#fffdf5" stop-opacity=".95"/>
-    <stop offset="1" stop-color="#fff" stop-opacity="0"/>
-  </linearGradient>
-  <filter id="softGlow" x="-50%" y="-50%" width="200%" height="200%">
-    <feGaussianBlur stdDeviation="34"/>
-  </filter>
-  <filter id="beamSoft" x="-30%" y="-30%" width="160%" height="160%">
-    <feGaussianBlur stdDeviation="9"/>
-  </filter>
-  <filter id="smoke" x="-40%" y="-40%" width="180%" height="180%">
-    <feTurbulence type="fractalNoise" baseFrequency=".012 .02" numOctaves="3" seed="8" result="noise"/>
-    <feGaussianBlur in="noise" stdDeviation="5" result="blurredNoise"/>
-    <feColorMatrix in="blurredNoise" type="matrix"
-      values="1 0 0 0 0
-              0 1 0 0 0
-              0 0 1 0 0
-              0 0 0 .45 0" result="smokeNoise"/>
-    <feBlend in="SourceGraphic" in2="smokeNoise" mode="screen"/>
-  </filter>
-  <mask id="topFade">
-    <rect width="1024" height="1024" fill="white"/>
-    <rect x="0" y="0" width="1024" height="290" fill="url(#fadeTop)"/>
-  </mask>
-  <linearGradient id="fadeTop" x1="0" y1="0" x2="0" y2="1">
-    <stop offset="0" stop-color="black"/>
-    <stop offset=".44" stop-color="black"/>
-    <stop offset="1" stop-color="white"/>
-  </linearGradient>
-</defs>
-
-<!-- diffuse haze behind the beams -->
-<g opacity=".65" filter="url(#softGlow)">
-  <path d="M238 220 L514 806" stroke="#fff9eb" stroke-opacity=".46" stroke-width="138" stroke-linecap="butt"/>
-  <path d="M786 220 L510 806" stroke="#fff9eb" stroke-opacity=".46" stroke-width="138" stroke-linecap="butt"/>
-</g>
-
-<!-- equal-width beams; square ends; top ends fade before reaching the outer edges -->
-<g mask="url(#topFade)" filter="url(#smoke)">
-  <path d="M238 220 L514 806" stroke="url(#beamL)" stroke-width="112" stroke-linecap="butt"/>
-  <path d="M786 220 L510 806" stroke="url(#beamR)" stroke-width="112" stroke-linecap="butt"/>
-</g>
-
-<!-- soft bloom at convergence -->
-<ellipse cx="512" cy="812" rx="110" ry="42" fill="#fff9e8" opacity=".55" filter="url(#softGlow)"/>
-<rect x="274" y="806" width="476" height="8" fill="url(#floorGlow)" opacity=".72" filter="url(#beamSoft)"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800" viewBox="10 10 80 80" role="img" aria-label="Velo">
+  <defs>
+    <linearGradient id="vs" gradientUnits="userSpaceOnUse" x1="50" x2="50" y1="20" y2="80">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.26" stop-color="#f8fbff"/>
+      <stop offset="0.52" stop-color="#e7ecfa"/>
+      <stop offset="0.66" stop-color="#f4f7ff"/>
+      <stop offset="1" stop-color="#9faed2"/>
+    </linearGradient>
+  </defs>
+  <g fill="url(#vs)">
+    <path d="M50 19 C56.7 39 58.2 37.6 77.5 26.6 C66.3 46 66.5 47.4 82 53 C63 56.9 59.8 59.3 50 81 C40.2 59.3 37 56.9 18 53 C33.5 47.4 33.7 46 22.5 26.6 C41.8 37.6 43.3 39 50 19Z M33 40 L50 50 67 40 50 65Z" fill-rule="evenodd"/>
+    <g fill="#7586ac" opacity=".27">
+      <path d="M22.5 26.6 Q39 38.5 43 36 L50 50 33 40Z"/>
+      <g transform="translate(100 0) scale(-1 1)">
+        <path d="M22.5 26.6 Q39 38.5 43 36 L50 50 33 40Z"/>
+      </g>
+    </g>
+    <g fill="#667699" opacity=".38">
+      <path d="M18 53 Q35 52.3 40.2 56.8 L50 81 C40.2 59.3 37 56.9 18 53Z"/>
+      <g transform="translate(100 0) scale(-1 1)">
+        <path d="M18 53 Q35 52.3 40.2 56.8 L50 81 C40.2 59.3 37 56.9 18 53Z"/>
+      </g>
+    </g>
+  </g>
 </svg>
