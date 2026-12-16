@@ -2184,17 +2184,29 @@ impl App {
             kit::callout(ui, t, icons::LIGHTNING, tr!("All effects are on by default. Turning them off frees CPU and GPU for the show, which helps on older computers and large patches."), t.accent);
             ui.add_space(t.pad);
             let mut reactive = !self.settings.static_grid;
-            if kit::setting(ui, t, tr!("Background effects"), tr!("Dots in the canvas grid light up around nodes and follow cables as you drag. Off: a still grid, less drawing every frame."), |ui| kit::switch(ui, t, &mut reactive, tr!("Background effects"))).changed() {
+            if kit::setting(ui, t, tr!("Background effects"), tr!("Dots in the canvas grid light up around nodes and follow cables as you drag. Off: a still grid, less drawing every frame."), |ui| {
+                kit::switch(ui, t, &mut reactive, tr!("Background effects"))
+            })
+            .changed()
+            {
                 self.settings.static_grid = !reactive;
             }
             kit::divider(ui, t);
             let mut cables = !self.settings.static_cables;
-            if kit::setting(ui, t, tr!("Cable effects"), tr!("Light flows along cables, new cables pulse and signals glow with their level. Off: still cables, the biggest saving in large patches."), |ui| kit::switch(ui, t, &mut cables, tr!("Cable effects"))).changed() {
+            if kit::setting(ui, t, tr!("Cable effects"), tr!("Light flows along cables, new cables pulse and signals glow with their level. Off: still cables, the biggest saving in large patches."), |ui| {
+                kit::switch(ui, t, &mut cables, tr!("Cable effects"))
+            })
+            .changed()
+            {
                 self.settings.static_cables = !cables;
             }
             kit::divider(ui, t);
             let mut effects = !self.settings.disable_effects;
-            if kit::setting(ui, t, tr!("Interface effects"), tr!("Hover lights, selection glow, beat highlights and the bubbles around ports. Off: fewer repaints while you work."), |ui| kit::switch(ui, t, &mut effects, tr!("Interface effects"))).changed() {
+            if kit::setting(ui, t, tr!("Interface effects"), tr!("Hover lights, selection glow, beat highlights and the bubbles around ports. Off: fewer repaints while you work."), |ui| {
+                kit::switch(ui, t, &mut effects, tr!("Interface effects"))
+            })
+            .changed()
+            {
                 self.settings.disable_effects = !effects;
                 self.use_theme(ui.ctx(), self.settings.theme.clone());
             }

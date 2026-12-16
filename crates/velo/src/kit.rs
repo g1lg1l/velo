@@ -117,7 +117,13 @@ fn input_frame<R>(ui: &mut Ui, t: &Theme, icon: Option<&str>, width: f32, add: i
         })
         .inner;
     let (focused, hovered) = (resp.has_focus(), ui.rect_contains_pointer(rect));
-    let edge = if focused { t.accent } else if hovered { Theme::mix(t.line, t.fg_muted, 0.45) } else { t.line };
+    let edge = if focused {
+        t.accent
+    } else if hovered {
+        Theme::mix(t.line, t.fg_muted, 0.45)
+    } else {
+        t.line
+    };
     let fill = egui::epaint::RectShape::new(rect, CornerRadius::same(t.radius_sm), t.bg_field, Stroke::new(1.0, edge), StrokeKind::Inside);
     ui.painter().set(under, fill);
     if let Some(icon) = icon {
@@ -427,24 +433,23 @@ pub fn setting<R>(ui: &mut Ui, t: &Theme, title: &str, detail: &str, add: impl F
     let query = search_query(ui.ctx());
     let found = !query.is_empty() && (title.to_lowercase().contains(&query) || detail.to_lowercase().contains(&query));
     let under = ui.painter().add(egui::Shape::Noop);
-    let row = ui
-        .horizontal_top(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                let out = add(ui);
-                ui.add_space(t.pad * 2.0);
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    // the title's line on the control's middle
-                    ui.add_space((t.control_h - t.text_md - 4.0) / 2.0);
-                    ui.label(RichText::new(title).font(t.body()).color(t.fg_text));
-                    if !detail.is_empty() {
-                        hint(ui, t, detail);
-                    }
-                });
-                out
-            })
-            .inner
-        });
+    let row = ui.horizontal_top(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            let out = add(ui);
+            ui.add_space(t.pad * 2.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // the title's line on the control's middle
+                ui.add_space((t.control_h - t.text_md - 4.0) / 2.0);
+                ui.label(RichText::new(title).font(t.body()).color(t.fg_text));
+                if !detail.is_empty() {
+                    hint(ui, t, detail);
+                }
+            });
+            out
+        })
+        .inner
+    });
     if found {
         let rect = row.response.rect.expand2(vec2(8., 5.));
         ui.painter().set(under, egui::Shape::rect_filled(rect, t.radius_sm, t.accent.gamma_multiply(0.12)));

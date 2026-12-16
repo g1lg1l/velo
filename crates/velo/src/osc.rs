@@ -580,28 +580,28 @@ impl App {
             }
             fold.show_body_unindented(ui, |ui| {
                 ui.add_space(t.gap);
-            let addresses = [
-                ("/velo/scene/macro/1 f", tr!("Macro 1 to 8 of the selected scene, 0 to 1")),
-                ("/velo/scene/launch i|s", tr!("Launches a scene, by number or name")),
-                ("/velo/scene/select i|s", tr!("Selects a scene, by number or name")),
-                ("/velo/variation/1", tr!("Recalls a variation")),
-                ("/velo/param/<node>/<param> f", tr!("A parameter, 0 to 1 across its range")),
-                ("/velo/tempo/tap", tr!("Taps the tempo")),
-                ("/velo/tempo/bpm f", tr!("Sets the tempo")),
-                ("/velo/tempo/resync", tr!("The downbeat is now")),
-                ("/velo/blackout [f]", tr!("Flips blackout, or 1 on and 0 off")),
-                ("/velo/freeze [f]", tr!("Flips freeze, or 1 on and 0 off")),
-                ("/velo/speed f", tr!("The master speed, 0 (still) to 4")),
-                ("/velo/op/<operator> s", tr!("Runs an operator, its settings as JSON")),
-                ("/any/address f", tr!("Any other: learned on a control, as MIDI is")),
-            ];
-            egui::Grid::new("osc addresses").num_columns(2).spacing([t.pad * 2.0, t.gap + 2.0]).show(ui, |ui| {
-                for (address, what) in addresses {
-                    ui.add(egui::Label::new(RichText::new(address).font(Theme::mono(t.text_xs)).color(t.fg_text)).wrap_mode(egui::TextWrapMode::Extend));
-                    ui.label(RichText::new(what).small().color(t.fg_muted));
-                    ui.end_row();
-                }
-            });
+                let addresses = [
+                    ("/velo/scene/macro/1 f", tr!("Macro 1 to 8 of the selected scene, 0 to 1")),
+                    ("/velo/scene/launch i|s", tr!("Launches a scene, by number or name")),
+                    ("/velo/scene/select i|s", tr!("Selects a scene, by number or name")),
+                    ("/velo/variation/1", tr!("Recalls a variation")),
+                    ("/velo/param/<node>/<param> f", tr!("A parameter, 0 to 1 across its range")),
+                    ("/velo/tempo/tap", tr!("Taps the tempo")),
+                    ("/velo/tempo/bpm f", tr!("Sets the tempo")),
+                    ("/velo/tempo/resync", tr!("The downbeat is now")),
+                    ("/velo/blackout [f]", tr!("Flips blackout, or 1 on and 0 off")),
+                    ("/velo/freeze [f]", tr!("Flips freeze, or 1 on and 0 off")),
+                    ("/velo/speed f", tr!("The master speed, 0 (still) to 4")),
+                    ("/velo/op/<operator> s", tr!("Runs an operator, its settings as JSON")),
+                    ("/any/address f", tr!("Any other: learned on a control, as MIDI is")),
+                ];
+                egui::Grid::new("osc addresses").num_columns(2).spacing([t.pad * 2.0, t.gap + 2.0]).show(ui, |ui| {
+                    for (address, what) in addresses {
+                        ui.add(egui::Label::new(RichText::new(address).font(Theme::mono(t.text_xs)).color(t.fg_text)).wrap_mode(egui::TextWrapMode::Extend));
+                        ui.label(RichText::new(what).small().color(t.fg_muted));
+                        ui.end_row();
+                    }
+                });
             });
             ui.add_space(t.pad);
         });
