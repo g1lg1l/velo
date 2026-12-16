@@ -320,7 +320,11 @@ struct Settings {
     /// The frame-time HUD over the canvas (click the fps in the top bar).
     hud: bool,
     adaptive_nodes: bool,
+    half_blur: bool,
     minimap: bool,
+    /// Full-bleed picture cards. This only changes the editor.
+    live_cards: bool,
+    deck_modulations: bool,
     /// The scenes as a list of slim rows (many fit) instead of cards with their pictures large.
     scenes_compact: bool,
     /// The outside code editor for shader files: an app on macOS ("Visual Studio Code"), a
@@ -1614,7 +1618,12 @@ impl App {
         let bar = egui::Rect::from_min_size(pane.min, egui::vec2(pane.width(), t.row_h));
         let (what, color) = if on_air { (tr!("LIVE"), t.accent) } else { (tr!("PREVIEW"), t.fg_muted) };
         let label = painter.text(bar.left_center() + egui::vec2(t.pad, 0.0), egui::Align2::LEFT_CENTER, what, Theme::mono(t.text_xs), color);
-        kit::fit_text(&painter, label.right_center() + egui::vec2(t.gap, 0.0), egui::Align2::LEFT_CENTER, format!("· {name}"), t.small(), t.fg_text, bar.right() - label.right() - t.pad);
+        kit::fit_text(&painter, label.right_center() + egui::vec2(t.gap, 0.0), egui::Align2::LEFT_CENTER, format!("· {name}"), t.small(), t.fg_text, bar.right() - label.right() - t.pad - t.control_h);
+        let close = egui::Rect::from_center_size(bar.right_center() - egui::vec2(t.control_h / 2.0, 0.0), egui::Vec2::splat(t.control_h));
+        if ui.put(close, |ui: &mut egui::Ui| kit::icon_button(ui, t, icons::X, tr!("Hide the preview"), false)).clicked() {
+            self.settings.split = Split::Off;
+            self.settings.hide_preview = true;
+        }
         let area = egui::Rect::from_min_max(egui::pos2(pane.left(), bar.bottom()), pane.max).shrink(t.pad);
         let c = self.session.project.canvas;
         let aspect = c.width.max(1) as f32 / c.height.max(1) as f32;
@@ -1664,8 +1673,13 @@ impl App {
         let (at, align) = if view.width() < 820.0 { (view.left_bottom() + egui::vec2(t.pad, -t.pad), egui::Align2::LEFT_BOTTOM) } else { (view.center_bottom() - egui::vec2(0.0, t.pad), egui::Align2::CENTER_BOTTOM) };
         kit::pill(ui.ctx(), &t, "toolbar", at, align, |ui| {
             ui.add_space(t.pad - t.gap);
-            ui.label(RichText::new(&name).color(t.fg_text));
-            kit::vsep(ui, &t);
+            let max_name = (view.width() - 795.0).clamp(0.0, 130.0);
+            if max_name > 26.0 {
+                let w = ui.painter().layout_no_wrap(name.clone(), t.body(), t.fg_text).size().x.min(max_name);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(w, t.control_h), egui::Sense::hover());
+                kit::fit_text(ui.painter(), r.left_center(), egui::Align2::LEFT_CENTER, &name, t.body(), t.fg_text, w);
+                kit::vsep(ui, &t);
+            }
             if kit::icon_button(ui, &t, icons::PLUS, &self.tip(tr!("Add a node"), "canvas.add"), false).clicked() {
                 self.canvas.open_menu = true;
             }
@@ -1686,6 +1700,12 @@ impl App {
             let circuit = self.settings.circuit_cables;
             if kit::icon_button(ui, &t, icons::PATH, if circuit { tr!("Cables as soft curves") } else { tr!("Cables as traces: straight runs and 45° turns, to lay out by their bends") }, circuit).clicked() {
                 self.settings.circuit_cables = !circuit;
+            }
+            if view.width() >= 560.0 {
+                kit::vsep(ui, &t);
+                if let Some(style) = kit::segmented(ui, &t, usize::from(self.settings.live_cards), &["Studio", "Live"]) {
+                    self.settings.live_cards = style == 1;
+                }
             }
             let hidden = self.canvas.hidden;
             if kit::icon_button(ui, &t, icons::EYE, if hidden { tr!("Show the nodes") } else { tr!("Hide the nodes: the picture alone") }, hidden).clicked() {
@@ -1846,6 +1866,9 @@ impl App {
                 });
                 kit::hint(ui, &t, tr!("Displays follow their refresh rate. Otherwise the canvas sets the pace."));
                 ui.add_space(t.gap);
+                let label = tr!("Half-resolution Blur");
+                kit::setting(ui, &t, label, "", |ui| kit::switch(ui, &t, &mut self.settings.half_blur, label))
+                    .on_hover_text(tr!("Render intermediate Blur nodes at half width and height. Saves GPU work but can soften detail even at radius zero."));
                 let label = tr!("Adaptive node FPS");
                 kit::setting(ui, &t, label, "", |ui| kit::switch(ui, &t, &mut self.settings.adaptive_nodes, label))
                     .on_hover_text(tr!("When the live scene you are editing falls behind, repeat the heaviest eligible node every other frame. Requires GPU timings."));
@@ -2219,47 +2242,150 @@ impl App {
     }
 
     /// The deck under everything, the window's width (docs/scenes.md §2): what you play, in view
-    /// whatever the inspector shows. The selected scene's variations (click recalls, Shift+click
-    /// morphs over a bar, + stores where the macros are, the dice throws them somewhere new) and
-    /// its eight macros (a controller drives them, learn binds one), then every source moving
-    /// live, each dragged onto a slider to map it.
+    /// whatever the inspector shows. Scene controls and signal routing share the space,
+    /// so all eight macro knobs fit without squeezing the live source meters.
     fn deck(&mut self, ui: &mut egui::Ui) {
         let t = self.theme.clone();
-        // (the shared signals have no macros or variations: only the sources show)
-        let scene = self.session.active().filter(|s| s.id != velo_core::SHARED).map(|s| (s.id.clone(), s.macros.clone(), s.variations.clone()));
-        // another scene's: it waited for a value there
-        if self.assigning.as_ref().is_some_and(|(at, _)| scene.as_ref().is_none_or(|s| *at != s.0)) {
+        let Some(scene) = self.session.active() else { return };
+        let shared = scene.id == velo_core::SHARED;
+        let count = scene.nodes.iter().map(|n| n.mappings.len()).sum::<usize>();
+        if self.assigning.as_ref().is_some_and(|(at, _)| shared || *at != scene.id) {
             self.assigning = None;
         }
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(t.pad as i8, t.pad as i8)).show(ui, |ui| {
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(t.pad as i8, t.gap as i8)).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = t.pad;
-                // the sources as wide as they need, up to half the deck; the macros the rest
-                let count = SOURCES.len() + self.session.active().filter(|s| s.id != velo_core::SHARED).map_or(0, |s| s.nodes.iter().filter(|n| n.kind == velo_core::LFO).count()) + shared_sources(&self.session.project).len();
-                let sources_w = (count as f32 * (widgets::METER_W + t.gap) + 2.0 * t.pad).min(ui.available_width() * 0.5);
-                if let Some((id, macros, variations)) = &scene {
+                if shared {
+                    ui.vertical(|ui| self.sources_block(ui, &t, None));
+                } else if self.settings.deck_modulations {
+                    let width = (ui.available_width() * 0.49).max(280.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        self.modulation_routes(ui, &t, count);
+                    });
+                    kit::vsep(ui, &t);
+                    ui.vertical(|ui| self.sources_block(ui, &t, Some(count)));
+                } else if let Some(scene) = self.session.active() {
+                    let (id, macros, variations) = (scene.id.clone(), scene.macros.clone(), scene.variations.clone());
                     ui.vertical(|ui| {
                         ui.set_width(VARIATIONS_W);
-                        self.variations_block(ui, &t, id, macros, variations);
+                        self.variations_block(ui, &t, &id, &macros, &variations);
                     });
                     kit::vsep(ui, &t);
-                    let macros_w = ui.available_width() - sources_w - 2.0 * t.pad - 1.0;
-                    ui.vertical(|ui| {
-                        ui.set_width(macros_w);
-                        self.macros_block(ui, &t, id, macros);
-                    });
-                    kit::vsep(ui, &t);
+                    ui.vertical(|ui| self.macros_block(ui, &t, &id, &macros, count));
                 }
-                ui.vertical(|ui| self.sources_block(ui, &t));
             });
         });
+    }
+
+    /// Keep the selector in the rightmost heading so the deck never takes another row.
+    fn deck_tabs(&mut self, ui: &mut egui::Ui, t: &Theme, count: usize) {
+        let labels = [tr!("Scene"), &tr!("Modulations · {}", count)];
+        if let Some(i) = kit::segmented(ui, t, usize::from(self.settings.deck_modulations), &labels) {
+            self.settings.deck_modulations = i == 1;
+            self.assigning = None;
+        }
+    }
+
+    /// The same mapping editor as the inspector, with a direct amount control for live use.
+    fn modulation_routes(&mut self, ui: &mut egui::Ui, t: &Theme, count: usize) {
+        let Some(scene) = self.session.active() else { return };
+        let mut ops = Vec::new();
+        let mut close = false;
+        Self::deck_head(ui, t, icons::PATH, tr!("SIGNALS AND PARAMETERS"), tr!("Click a connection to edit its envelope or remove it"), |ui| {
+            let add = kit::button(ui, t, Some(icons::PLUS), tr!("Connect"), false);
+            kit::menu(t, &add).show(|ui| {
+                let mut sources: Vec<_> = SOURCES.iter().map(|s| (s.to_string(), source_label(s).to_string())).collect();
+                sources.extend(scene.nodes.iter().filter(|n| n.kind == velo_core::LFO).map(|n| (n.id.clone(), n.name.clone())));
+                sources.extend(shared_sources(&self.session.project));
+                let mut any = false;
+                for n in &scene.nodes {
+                    let params = canvas::mappable(n);
+                    if params.is_empty() {
+                        continue;
+                    }
+                    any = true;
+                    ui.push_id(&n.id, |ui| {
+                        ui.menu_button(&n.name, |ui| {
+                            for (param, label) in params {
+                                ui.menu_button(label, |ui| {
+                                    for (key, from) in &sources {
+                                        if ui.button(from).clicked() {
+                                            ops.push(("mapping.add", json!({"node": n.id, "param": param, "source": key}), None));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
+                        })
+                    });
+                }
+                if !any {
+                    ui.label(tr!("No parameters to connect"));
+                }
+            });
+        });
+        if count == 0 {
+            kit::hint(ui, t, tr!("Drag a signal onto a parameter in the inspector, or choose Connect."));
+        }
+        egui::ScrollArea::vertical().id_salt(("routes", &scene.id)).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            for n in scene.nodes.iter().filter(|n| !n.mappings.is_empty()) {
+                for m in &n.mappings {
+                    ui.push_id((&n.id, &m.source, &m.param), |ui| {
+                        ui.horizontal_top(|ui| {
+                            let source = mapping_source(&self.session.project, scene, &m.source);
+                            let title = format!("{source} → {} · {}", n.name, param_name(n, &m.param));
+                            let width = ui.available_width();
+                            let amount = (width * 0.32).clamp(115.0, 220.0);
+                            let (r, chip) = ui.allocate_exact_size(egui::vec2(width - amount - ui.spacing().item_spacing.x, t.control_h + 4.0), egui::Sense::click());
+                            let level = self.live.as_ref().map_or(0.0, |l| l.level(&m.source)).clamp(0.0, 1.0);
+                            let painter = ui.painter();
+                            let at = r.left_center();
+                            let split = (r.width() * 0.35).min(108.0);
+                            painter.rect_filled(r, t.radius_sm, if chip.hovered() { t.bg_control } else { t.bg_field });
+                            let ink = Theme::mix(t.fg_muted, t.cat_signal, 0.42 + level * 0.58);
+                            for (i, h) in [0.55, 1.0, 0.7].into_iter().enumerate() {
+                                let center = at + egui::vec2(9.0 + 3.5 * i as f32, 0.);
+                                painter.rect_filled(egui::Rect::from_center_size(center, egui::vec2(2., (8. + 12. * level) * h)), 1, ink);
+                            }
+                            kit::fit_text(painter, at + egui::vec2(23., 0.), egui::Align2::LEFT_CENTER, &source, t.small(), t.fg_text, (split - 26.).max(0.));
+                            kit::icon_at(painter, at + egui::vec2(split + 7., 0.), icons::ARROW_RIGHT, 12., t.fg_muted);
+                            kit::fit_text(painter, at + egui::vec2(split + 21., 0.), egui::Align2::LEFT_CENTER, format!("{} · {}", n.name, param_name(n, &m.param)), t.small(), t.fg_text, (r.width() - split - 28.).max(0.));
+                            let chip = chip.on_hover_text(&title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if let Some(edit) = widgets::mapping_popup(t, &chip, &title, m) {
+                                map_ops(&edit, &n.id, m, &mut ops);
+                                close |= edit.done;
+                            }
+                            ui.vertical(|ui| {
+                                ui.set_width(amount);
+                                let out = widgets::slider(ui, t, &widgets::MAP_AMOUNT, m.amount, &widgets::Marks { tint: Some(t.cat_signal), ..Default::default() });
+                                if let Some(value) = out.value {
+                                    map_ops(&widgets::MapEdit { amount: Some(value), ..Default::default() }, &n.id, m, &mut ops);
+                                }
+                                close |= out.response.drag_stopped() || out.response.lost_focus();
+                            });
+                        })
+                    });
+                }
+            }
+        });
+        for (op, props, merge) in ops {
+            match merge {
+                Some(key) => self.run_merge(op, props, &key),
+                None => self.run(op, props),
+            }
+        }
+        if close {
+            self.session.close_merge();
+        }
     }
 
     /// A block's title in the deck, with what it's for in its tooltip and its own buttons on
     /// the right.
     fn deck_head<R>(ui: &mut egui::Ui, t: &Theme, icon: &str, title: &str, about: &str, right: impl FnOnce(&mut egui::Ui) -> R) -> R {
         ui.horizontal(|ui| {
-            ui.set_height(DECK_HEAD);
+            ui.set_height(t.control_h);
             kit::heading(ui, t, icon, title).on_hover_text(about);
             kit::right(ui, right)
         })
@@ -2292,13 +2418,19 @@ impl App {
     }
 
     /// The scene's eight macros: knobs, an empty one a slot to give a value to.
-    fn macros_block(&mut self, ui: &mut egui::Ui, t: &Theme, id: &str, macros: &[velo_core::Macro]) {
+    fn macros_block(&mut self, ui: &mut egui::Ui, t: &Theme, id: &str, macros: &[velo_core::Macro], count: usize) {
         // what each macro drives, for its tooltip
         let drives: Vec<String> = macros.iter().map(|m| m.targets.iter().map(|x| self.target_name(&Target::Param { node: x.node.clone(), param: x.param.clone() })).collect::<Vec<_>>().join(", ")).collect();
         if let Some((_, i)) = self.assigning {
             self.info_next = tr!("Touch any value in the inspector and {} drives it · Esc cancels", midi::macro_name(&macros[i], i));
         }
-        Self::deck_head(ui, t, icons::GAUGE, tr!("MACROS"), tr!("This scene's eight knobs: click an empty one, then touch any value for it to drive; right-click one to rename it or learn MIDI"), |_| ());
+        Self::deck_head(ui, t, icons::GAUGE, tr!("MACROS"), tr!("This scene's eight knobs: click an empty one, then touch any value for it to drive; right-click one to rename it or learn MIDI"), |ui| {
+            self.deck_tabs(ui, t, count);
+            if ui.available_width() > 105.0 {
+                let used = macros.iter().filter(|m| !m.targets.is_empty()).count();
+                ui.label(RichText::new(tr!("{} of 8 assigned", used)).small().color(t.fg_muted));
+            }
+        });
         // spread over the block, a knob a slot; scrolling once they don't fit
         let slot = (ui.available_width() / macros.len().max(1) as f32).max(MACRO_SLOT);
         kit::hscroll(ui, "macros", |ui| {
@@ -2314,7 +2446,7 @@ impl App {
 
     /// Every source moving live: the audio's levels, hits and melody, the beat clock, the
     /// scene's LFOs; each dragged onto a slider maps it.
-    fn sources_block(&mut self, ui: &mut egui::Ui, t: &Theme) {
+    fn sources_block(&mut self, ui: &mut egui::Ui, t: &Theme, count: Option<usize>) {
         let values = self.live.as_ref().map(live::Live::sources);
         let beats = self.live.as_ref().map_or(0.0, live::Live::beats);
         // the scene's LFOs: sources too, by their node's id
@@ -2326,7 +2458,11 @@ impl App {
             .unwrap_or_default();
         // the shared signals' outputs, every scene's to map, marked as shared
         let shared: Vec<(String, String, f32)> = shared_sources(&self.session.project).into_iter().map(|(key, name)| (key.clone(), name, self.live.as_ref().map_or(0.0, |l| l.level(&key)))).collect();
-        Self::deck_head(ui, t, icons::WAVEFORM, tr!("SOURCES"), tr!("What moves with the music: drag one onto any slider and the music moves it"), |_| ());
+        Self::deck_head(ui, t, icons::WAVEFORM, tr!("SOURCES"), tr!("What moves with the music: drag one onto any slider and the music moves it"), |ui| {
+            if let Some(n) = count {
+                self.deck_tabs(ui, t, n);
+            }
+        });
         let Some(values) = values else {
             ui.label(RichText::new(tr!("The audio's levels, the beat and LFOs show here once the engine runs.")).small().color(t.fg_muted));
             return;
@@ -2374,7 +2510,7 @@ impl App {
         let empty = m.targets.is_empty() && !self.learn.on;
         let waiting = self.assigning.as_ref().is_some_and(|a| a.0 == scene && a.1 == i);
         let learning = self.learn.target.as_ref() == Some(&target);
-        // its cap's color, the OP-1's four in turn
+        // Adjacent pairs share an arc color.
         let cap = widgets::cap_color(t, i);
         widgets::numbered(ui, t, i + 1, &m.name, if empty && !waiting { t.fg_muted } else { cap });
         // its loop, if it has one: the knob shows what the loop plays
@@ -2669,12 +2805,16 @@ impl App {
         let wanted = self.preview_wanted();
         let Some(live) = &mut self.live else { return };
         live.budget = self.usage.vram_budget;
+        #[cfg(target_os = "macos")]
+        {
+            live.shared_memory = self.usage.memory_total;
+        }
         if let Some((scene, beats)) = self.session.morph.take() {
             live.morph(scene, beats);
         }
         let scene = self.session.active();
         live.engine.status.adaptive.store(self.settings.adaptive_nodes, Relaxed);
-        let mut error = live.sync(ctx, &self.session.project, self.session.revision(), scene, wanted);
+        let mut error = live.sync(ctx, &self.session.project, self.session.revision(), scene, wanted, self.settings.half_blur);
         // what the edited scene costs the GPU, kept for its card's heavy badge
         if let Some((id, ms)) = live.scene_cost() {
             // a new line only the first time: this runs every frame
@@ -2851,7 +2991,6 @@ impl App {
         hz.filter(|&hz| hz >= 1.0).unwrap_or(canvas)
     }
 
-    /// The output as a floating card in the canvas' top-right corner (Figma-like); P hides it.
     /// The frame-time HUD over the canvas's top-left corner: the engine's rate, the render
     /// thread's frame times of the last few seconds against the canvas's budget, frames late
     /// for the output and stalls, and what the UI costs.
@@ -2891,11 +3030,16 @@ impl App {
         });
     }
 
+    /// The floating monitor keeps the output unobstructed. Drag its lower left corner
+    /// to resize around the top right pivot, or double click the grip for automatic sizing.
     fn preview_card(&mut self, ctx: &egui::Context, t: &Theme, view: egui::Rect) {
+        use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, vec2};
         let c = self.session.project.canvas;
-        // a third of a narrow canvas at most, so the nodes keep room beside it
-        let w = (view.width() * 0.32).clamp(168.0, 288.0);
-        let h = (w * c.height as f32 / c.width.max(1) as f32).clamp(60.0, 400.0);
+        let aspect = c.width.max(1) as f32 / c.height.max(1) as f32;
+        let max_h = (view.height() * 0.75 - t.bar_h).max(64.0);
+        let max_w = (view.width() * 0.75).min(max_h * aspect).max(184.0);
+        let w = self.canvas.preview_width.unwrap_or((view.width() * 0.32).min(304.0)).clamp(184.0, max_w);
+        let h = (w / aspect).clamp(60.0, max_h);
         let picture = self.live.as_ref().and_then(live::Live::picture);
         let (blackout, frozen, pattern) = self.live.as_ref().map_or((false, false, false), |l| (l.blackout, l.frozen, l.pattern));
         // adjusting the projection, the preview shows it landing on the output
@@ -2909,59 +3053,88 @@ impl App {
         let on_air = self.live.as_ref().is_none_or(|l| l.live_scene() == Some(scene.as_str()));
         let armed = self.live.as_ref().and_then(|l| l.armed(&scene));
         let launch_tip = self.tip(tr!("Launch"), "stage.launch");
-        // on air, its edge lights up on every beat
+        // A small tally light follows the beat without flashing the entire window.
         let beat = if on_air && t.motion > 0.0 { self.live.as_ref().map_or(0.0, |l| l.clock()[1]) } else { 0.0 };
         let mut launch = false;
         let (mut hide, mut behind) = (false, self.settings.preview_background);
         // a little window: drag it anywhere, it stays where you left it
         let shown = egui::Area::new(Id::unique("preview-card")).order(egui::Order::Middle).default_pos(view.right_top() + egui::vec2(-t.pad, t.pad)).pivot(egui::Align2::RIGHT_TOP).movable(true).constrain_to(view).show(ctx, |ui| {
-            let card = Frame::new().fill(t.bg_panel).stroke(egui::Stroke::new(1.0, t.line)).corner_radius(t.radius_md).shadow(ctx.global_style().visuals.popup_shadow).inner_margin(t.gap).show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(t.gap, t.gap);
-                ui.horizontal(|ui| {
-                    ui.set_width(w);
+            Frame::new().fill(t.bg_panel).stroke(Stroke::new(1.0, t.line)).corner_radius(t.radius_md).shadow(ctx.global_style().visuals.popup_shadow).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                ui.set_width(w);
+                ui.allocate_ui_with_layout(vec2(w, t.bar_h), Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(t.gap);
-                    let (what, color) = if on_air { (tr!("LIVE"), t.accent) } else { (tr!("PREVIEW"), t.fg_muted) };
-                    ui.label(RichText::new(what).font(Theme::mono(t.text_xs)).extra_letter_spacing(1.0).color(color));
-                    ui.add(egui::Label::new(RichText::new(format!("· {name}")).small().color(t.fg_text)).truncate());
-                    // what the audience sees instead, said
-                    for (on, what, color) in [(blackout, tr!("BLACKOUT"), t.warn), (frozen, tr!("FROZEN"), t.accent), (pattern, tr!("TEST PATTERN"), t.warn), (adjusting, tr!("PROJECTION"), t.accent)] {
-                        if on {
-                            ui.label(RichText::new(what).font(Theme::mono(t.text_xs)).color(color));
-                        }
+                    hide = kit::icon_button(ui, t, icons::X, &tip, false).clicked();
+                    if kit::icon_button(ui, t, icons::PICTURE_IN_PICTURE, tr!("Show the preview behind the canvas"), behind).clicked() {
+                        behind ^= true;
                     }
-                    kit::right(ui, |ui| {
-                        hide = kit::icon_button(ui, t, icons::X, &tip, false).clicked();
-                        if kit::icon_button(ui, t, icons::PICTURE_IN_PICTURE, tr!("Show the preview behind the canvas"), behind).clicked() {
-                            behind ^= true;
+                    if !on_air {
+                        let r = kit::icon_button(ui, t, icons::PLAY, &launch_tip, armed.is_some());
+                        launch = !self.learnable(ui, &r, &Target::LaunchSelected) && r.clicked();
+                        if let Some(progress) = armed {
+                            widgets::countdown(ui, t, progress);
                         }
-                        if on_air {
-                            // the size only where the header has room for it beside the name
-                            if w >= 240.0 {
-                                ui.label(RichText::new(format!("{}×{}", c.width, c.height)).font(Theme::mono(t.text_xs)).color(t.fg_muted));
-                            }
-                        } else {
-                            let r = kit::icon_button(ui, t, icons::PLAY, &launch_tip, armed.is_some());
-                            launch = !self.learnable(ui, &r, &Target::LaunchSelected) && r.clicked();
-                            if let Some(progress) = armed {
-                                widgets::countdown(ui, t, progress);
-                            }
-                        }
-                    });
+                    } else if w >= 280.0 {
+                        ui.label(RichText::new(format!("{}×{}", c.width, c.height)).font(Theme::mono(t.text_xs)).color(t.fg_muted));
+                        ui.add_space(t.gap);
+                    }
+                    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.bar_h), Sense::hover());
+                    let painter = ui.painter_at(bar);
+                    let (what, color) = if on_air { (tr!("LIVE"), t.accent) } else { (tr!("PREVIEW"), t.fg_muted) };
+                    let label = painter.layout_no_wrap(what.into(), Theme::mono(t.text_xs), color);
+                    let light = bar.left_center() + vec2(16.0, 0.0);
+                    let compact = bar.width() < label.size().x + 68.0;
+                    let width = if compact { 16.0 } else { label.size().x + 22.0 };
+                    let chip = Rect::from_center_size(light + vec2(width / 2.0 - 8.0, 0.0), vec2(width, 18.0));
+                    painter.rect_filled(chip, t.radius_sm, color.gamma_multiply(0.10));
+                    painter.circle_filled(light, 3.0 + 3.5 * beat, color.gamma_multiply(0.22 * beat));
+                    painter.circle_filled(light, 2.6, color);
+                    if !compact {
+                        painter.galley(light + vec2(6.0, -label.size().y / 2.0), label, color);
+                    }
+                    let at = chip.right_center() + vec2(t.pad, 0.0);
+                    let (_, cut) = kit::fit_text(&painter, at, Align2::LEFT_CENTER, &name, t.body(), t.fg_text, bar.right() - at.x - t.gap);
+                    if compact || cut {
+                        ui.interact(bar, ui.scope_id().with("scene"), Sense::hover()).on_hover_text(format!("{what} · {name}"));
+                    }
                 });
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
-                match picture {
-                    Some(id) => egui::Image::new((id, rect.size())).corner_radius(t.radius_sm).tint(t.picture_tint()).paint_at(ui, rect),
-                    None => {
-                        ui.painter().rect_filled(rect, t.radius_sm, t.bg_field);
-                        kit::fit_text(ui.painter(), rect.center(), egui::Align2::CENTER_CENTER, tr!("Nothing goes out yet"), t.small(), t.fg_muted, rect.width());
+                // Output overrides stay visible even when the scene name is long.
+                for (on, what, color) in [(blackout, tr!("BLACKOUT"), t.warn), (frozen, tr!("FROZEN"), t.accent), (pattern, tr!("TEST PATTERN"), t.warn), (adjusting, tr!("PROJECTION"), t.accent)] {
+                    if on {
+                        let (strip, _) = ui.allocate_exact_size(vec2(w, 19.0), Sense::hover());
+                        ui.painter().rect_filled(strip, 0, color.gamma_multiply(0.10));
+                        kit::fit_text(ui.painter(), strip.center(), Align2::CENTER_CENTER, what, Theme::mono(t.text_xs), color, w - t.pad);
+                    }
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                let corners = CornerRadius { sw: t.radius_md, se: t.radius_md, ..CornerRadius::ZERO };
+                let painter = ui.painter();
+                painter.rect_filled(rect, corners, t.bg_field);
+                if let Some(id) = picture {
+                    let size = vec2(w.min(h * aspect), h.min(w / aspect));
+                    let round = if (size - rect.size()).length() < 0.5 { corners } else { CornerRadius::ZERO };
+                    egui::Image::new((id, size)).corner_radius(round).tint(t.picture_tint()).paint_at(ui, Rect::from_center_size(rect.center(), size));
+                } else {
+                    kit::fit_text(painter, rect.center(), Align2::CENTER_CENTER, tr!("Nothing goes out yet"), t.small(), t.fg_muted, w - t.pad);
+                }
+                let grip = Rect::from_min_size(rect.left_bottom() - vec2(0.0, 21.0), vec2(21.0, 21.0));
+                let resize = ui.interact(grip, ui.scope_id().with("resize"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeNeSw);
+                if resize.double_clicked() {
+                    self.canvas.preview_width = None;
+                } else if resize.dragged() {
+                    let axis = vec2(-1.0, 1.0 / aspect);
+                    let delta = resize.drag_delta().dot(axis) / axis.length_sq();
+                    self.canvas.preview_width = Some((w + delta).clamp(184.0, max_w));
+                }
+                if resize.hovered() || resize.dragged() || ui.rect_contains_pointer(rect) {
+                    for length in [5.0, 10.0] {
+                        let p = rect.left_bottom() + vec2(5.0, -5.0);
+                        let line = [p - vec2(0.0, length), p + vec2(length, 0.0)];
+                        painter.line_segment(line, Stroke::new(3.0, egui::Color32::BLACK.gamma_multiply(0.45)));
+                        painter.line_segment(line, Stroke::new(1.3, egui::Color32::WHITE));
                     }
                 }
             });
-            if beat > 0.01 {
-                let edge = card.response.rect;
-                ui.painter().rect_stroke(edge, t.radius_md, egui::Stroke::new(1.5, t.accent.gamma_multiply(0.8 * beat)), egui::StrokeKind::Inside);
-                ui.painter().rect_stroke(edge.expand(2.0), t.radius_md + 2, egui::Stroke::new(3.0, t.accent.gamma_multiply(0.15 * beat)), egui::StrokeKind::Outside);
-            }
         });
         self.canvas.covered = Some(shown.response.rect);
         if hide {
@@ -4497,8 +4670,7 @@ const MORPH_BEATS: f32 = 4.0;
 /// A macro's number over its knob (widgets::DECK_KNOB_H), what the deck is built around.
 const MACROS_H: f32 = 76.0;
 /// A deck block's title row, and how wide the variations' block is (four keys a row).
-const DECK_HEAD: f32 = 20.0;
-const VARIATIONS_W: f32 = 132.0;
+const VARIATIONS_W: f32 = 152.0;
 /// The narrowest a macro's slot in the deck gets: its knob and a gap.
 const MACRO_SLOT: f32 = 64.0;
 
@@ -4732,7 +4904,7 @@ impl App {
         ui.painter().rect_filled(full, 0, t.bg_base);
         // the picture as the canvas' backdrop, whole (letterboxed), under the grid and the nodes
         // (alone while the nodes are hidden)
-        if (self.settings.preview_background || self.canvas.hidden)
+        let backdrop = if (self.settings.preview_background || self.canvas.hidden)
             && self.settings.split == Split::Off
             && let Some(id) = self.live.as_ref().and_then(live::Live::picture)
         {
@@ -4740,8 +4912,12 @@ impl App {
             let c = self.session.project.canvas;
             let aspect = c.width.max(1) as f32 / c.height.max(1) as f32;
             let size = if area.width() / area.height().max(1.0) > aspect { egui::vec2(area.height() * aspect, area.height()) } else { egui::vec2(area.width(), area.width() / aspect) };
-            egui::Image::new((id, size)).tint(self.theme.picture_tint()).paint_at(ui, egui::Rect::from_center_size(area.center(), size));
-        }
+            let picture = egui::Rect::from_center_size(area.center(), size);
+            egui::Image::new((id, size)).tint(self.theme.picture_tint()).paint_at(ui, picture);
+            Some((id, picture))
+        } else {
+            None
+        };
         // split: the nodes keep the canvas but the picture's side (as the center was last frame)
         let nodes = match (self.split_panes(), self.settings.split) {
             (Some((_, picture)), Split::Right) => egui::Rect::from_min_max(full.min, egui::pos2(picture.left(), full.bottom())),
@@ -4749,14 +4925,14 @@ impl App {
             _ => full,
         };
         if self.session.active().is_some() {
-            self.node_canvas(&mut ui.new_child(egui::UiBuilder::new().max_rect(nodes)));
+            self.node_canvas(&mut ui.new_child(egui::UiBuilder::new().max_rect(nodes)), backdrop);
         }
         // the panels slide in and out (the top bar's toggles, Cmd+B, Cmd+Alt+B, Cmd+J, Cmd+\
         // for all of them); dragging an edge past its minimum closes one too. They're docked,
         // edge to edge: egui's 1-px separator is the one divider between a panel and the canvas.
         // the deck before the side panels: under everything, the window's width
         let (before, mut open) = (self.settings.panels, self.settings.panels);
-        egui::Panel::bottom("deck").frame(fill(t.bg_panel)).exact_size(DECK_HEAD + 2.0 * t.gap + MACROS_H + t.text_xs + 4.0 + 2.0 * t.pad).show_collapsible(ui, &mut open.sources, |ui| kit::docked(ui, |ui| self.deck(ui)));
+        egui::Panel::bottom("deck").frame(fill(t.bg_panel)).exact_size(t.control_h + MACROS_H + t.text_xs + 4.0 + 2.0 * t.pad).show_collapsible(ui, &mut open.sources, |ui| kit::docked(ui, |ui| self.deck(ui)));
         egui::Panel::left("scenes").frame(fill(t.bg_panel)).resizable(true).default_size(228.0).size_range(188.0..=368.0).show_collapsible(ui, &mut open.scenes, |ui| kit::docked(ui, |ui| self.scenes_rail(ui)));
         // the AI outermost on the right, beside the inspector
         egui::Panel::right("chat").frame(fill(t.bg_panel)).resizable(true).default_size(340.0).size_range(280.0..=560.0).show_collapsible(ui, &mut open.chat, |ui| kit::docked(ui, |ui| self.chat_panel(ui)));

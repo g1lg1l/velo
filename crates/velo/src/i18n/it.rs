@@ -4,6 +4,15 @@
 
 pub static STRINGS: &[(&str, &str)] = &[
     // main.rs
+    ("Live node previews", "Anteprime dei nodi in modalità Live"),
+    ("NO SIGNAL", "NESSUN SEGNALE"),
+    ("Scene", "Scena"),
+    ("Modulations · {}", "Modulazioni · {}"),
+    ("SIGNALS AND PARAMETERS", "SEGNALI E PARAMETRI"),
+    ("Click a connection to edit its envelope or remove it", "Clicca un collegamento per modificarne l’inviluppo o rimuoverlo"),
+    ("No parameters to connect", "Nessun parametro da collegare"),
+    ("Drag a signal onto a parameter in the inspector, or choose Connect.", "Trascina un segnale su un parametro nell’ispettore o scegli Collega."),
+    ("{} of 8 assigned", "{} di 8 assegnate"),
     ("Cube", "Cubo"),
     ("Torus", "Toro"),
     ("Cylinder", "Cilindro"),
@@ -78,6 +87,11 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("INSPECTOR", "ISPETTORE"),
     ("CANVAS", "FORMATO"),
     ("Displays follow their refresh rate. Otherwise the canvas sets the pace.", "Gli schermi seguono la propria frequenza. Senza schermi vale quella del canvas."),
+    ("Half-resolution Blur", "Blur a metà risoluzione"),
+    (
+        "Render intermediate Blur nodes at half width and height. Saves GPU work but can soften detail even at radius zero.",
+        "Dimezza larghezza e altezza dei nodi Blur intermedi. Riduce il carico GPU ma può attenuare i dettagli anche con raggio zero.",
+    ),
     ("Adaptive node FPS", "FPS adattivi per nodo"),
     (
         "When the live scene you are editing falls behind, repeat the heaviest eligible node every other frame. Requires GPU timings.",

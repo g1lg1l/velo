@@ -245,7 +245,12 @@ pub struct Compiler {
     pub built: mpsc::Receiver<(u64, Result<Built, String>)>,
 }
 
-type Job = (u64, Scene, [u32; 2]);
+struct RenderSize {
+    canvas: [u32; 2],
+    half_blur: bool,
+}
+
+type Job = (u64, Scene, RenderSize);
 
 impl Compiler {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, wave: wgpu::TextureView) -> Self {
@@ -283,7 +288,12 @@ impl Compiler {
     /// Builds `scene` at `size` (the project's canvas) under `key`: the result comes back on
     /// [`Self::built`].
     pub fn build(&self, key: u64, scene: Scene, size: [u32; 2]) {
-        let _ = self.jobs.send((key, scene, size));
+        self.build_scaled(key, scene, size, false);
+    }
+
+    /// The local performance setting applies only to intermediate built-in blurs.
+    pub fn build_scaled(&self, key: u64, scene: Scene, size: [u32; 2], half_blur: bool) {
+        let _ = self.jobs.send((key, scene, RenderSize { canvas: size, half_blur }));
     }
 }
 
@@ -304,7 +314,7 @@ fn build(
     good: &mut HashMap<String, Program>,
     library: &mut crate::media::Library,
     scene: &Scene,
-    size: [u32; 2],
+    RenderSize { canvas: size, half_blur }: RenderSize,
 ) -> Result<Built, String> {
     let scene = &*expand(scene);
     let plan = plan_of(scene);
@@ -407,7 +417,13 @@ fn build(
     // node that shows it as an Image node reads its file
     let under = (!plan.under.is_empty()).then(|| crate::gpu::texture_for(device, size, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST));
     views.extend(under.iter().flat_map(|view| plan.under.iter().map(move |&n| (n, view.clone()))));
-    let runner = Runner::new(device, &programs, &specs, &views, size, wave);
+    let mut keep = vec![false; specs.len()];
+    for n in plan.output.into_iter().chain(plan.probes.iter().filter_map(|p| p.1)) {
+        keep[n] = true;
+    }
+    // Preserve the canvas resolution in globals: blur radii remain in output pixels.
+    let half = plan.nodes.iter().enumerate().map(|(n, (_, code))| half_blur && !keep[n] && matches!(code, Code::Builtin("blur"))).collect();
+    let runner = Runner::with_targets(device, &programs, &specs, &views, size, wave, Some(crate::gpu::Targets { keep, half }));
     if let Some(e) = [pollster::block_on(valid.pop()), pollster::block_on(memory.pop())].into_iter().flatten().next() {
         return Err(crate::gpu_error(&e));
     }

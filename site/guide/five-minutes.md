@@ -31,7 +31,7 @@ Type a few letters (`kal` for Kaleido, `plas` for the Plasma shader) or browse a
 
 ## 3. Link it to the music
 
-Select a node: its values appear in the inspector on the right. At the bottom, the deck shows every source moving live: the levels as meters (Level, Bass, Mid, High, Melody), the hits as pads that flash (Kick, Snare, Hat), the Beat and the Bar.
+Select a node: its values appear in the inspector on the right. At the bottom, choose **Modulations** to see the live sources including the levels as meters (Level, Bass, Mid, High, Melody), the hits as pads that flash (Kick, Snare, Hat), the Beat and the Bar.
 
 Drag **Kick** onto any slider in the inspector. Now the kick moves it. The slider shows how far the kick takes it and where it is right now.
 

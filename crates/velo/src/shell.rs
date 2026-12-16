@@ -1421,9 +1421,12 @@ impl App {
                         let h = kit::hover(ui, &t, &resp);
                         let painter = ui.painter();
                         painter.rect(r, CornerRadius::same(t.radius_md), Theme::mix(t.bg_panel, t.fg_text, 0.03 + 0.05 * h), Stroke::new(1.0, Theme::mix(t.line, t.accent, h * 0.7)), egui::StrokeKind::Inside);
-                        kit::icon_at(painter, r.left_top() + vec2(22.0, 24.0), icon, 18.0, Theme::mix(t.fg_muted, t.accent, 0.4 + 0.6 * h));
-                        painter.text(r.left_top() + vec2(14.0, 50.0), Align2::LEFT_CENTER, title, t.body(), t.fg_text);
-                        painter.text(r.left_top() + vec2(14.0, 68.0), Align2::LEFT_CENTER, what, t.small(), t.fg_muted);
+                        let center = r.left_top() + vec2(27.0, 23.0);
+                        painter.rect_filled(egui::Rect::from_center_size(center, vec2(28., 28.)), 8, Theme::mix(t.bg_panel, t.accent, 0.12 + 0.12 * h));
+                        kit::icon_at(painter, center, icon, 17.0, Theme::mix(t.accent, t.fg_text, 0.35));
+                        kit::icon_at(painter, r.right_top() + vec2(-20., 23.), icons::ARROW_RIGHT, 14., Theme::mix(t.fg_muted, t.fg_text, h));
+                        kit::fit_text(painter, r.left_top() + vec2(14., 50.), Align2::LEFT_CENTER, title, t.body(), t.fg_text, r.width() - 28.);
+                        kit::fit_text(painter, r.left_top() + vec2(14., 68.), Align2::LEFT_CENTER, what, t.small(), t.fg_muted, r.width() - 28.);
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             match i {
                                 0 => pick = Some(crate::files::Pending::New),
@@ -1692,7 +1695,7 @@ impl App {
                     ui.painter().rect_filled(side, CornerRadius { sw: t.radius_md, ..CornerRadius::ZERO }, t.bg_base);
                     ui.add_space(t.gap * 2.0);
                     for (i, (icon, label)) in pages.iter().enumerate() {
-                        let r = kit::row(ui, &t, Id::unique(("preferences row", i)), i == page);
+                        let r = kit::row_sized(ui, &t, Id::unique(("preferences row", i)), i == page, 36.0);
                         let painter = ui.painter();
                         kit::icon_at(painter, pos2(r.rect.left() + 20.0, r.rect.center().y), icon, 15.0, if i == page { t.accent } else { t.fg_muted });
                         painter.text(pos2(r.rect.left() + 38.0, r.rect.center().y), Align2::LEFT_CENTER, *label, t.body(), if i == page { t.fg_text } else { t.fg_muted });

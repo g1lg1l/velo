@@ -164,8 +164,7 @@ struct Slot {
     driving: Option<Vec<MacroRoute>>,
     /// Its engine node whose picture goes out (none: nothing does).
     output: Option<usize>,
-    /// It holds a picture of what plays under it (a layer on top showing the program).
-    under: bool,
+    picture_bytes: u64,
     /// The project's revision all of the above was last checked against (none: check it).
     seen: Option<u64>,
 }
@@ -215,6 +214,8 @@ pub struct Live {
     /// The video memory the system lets Velo hold, where it says (Windows), and the graphs held
     /// with what their pictures take, as of the last sync.
     pub budget: Option<u64>,
+    pub shared_memory: Option<u64>,
+    half_blur: bool,
     pub held: (usize, u64),
     /// Layer scenes switched off (launching one switches it), and the layers as last sent.
     pub off: std::collections::HashSet<String>,
@@ -282,6 +283,8 @@ impl Live {
             // the tests have no data folder of their own: the user's is not theirs to write in
             shot_dir: if cfg!(test) { None } else { crate::files::data_dir().map(|d| d.join("shots")) },
             budget: None,
+            shared_memory: None,
+            half_blur: false,
             held: (0, 0),
             off: Default::default(),
             layers: Vec::new(),
@@ -312,7 +315,13 @@ impl Live {
     /// build error to show.
     /// `revision`: the session's (see [`velo_core::Session::revision`]); while it's the same, what
     /// was sent of the project isn't looked at again.
-    pub fn sync(&mut self, ctx: &egui::Context, project: &Project, revision: u64, selected: Option<&Scene>, preview: bool) -> Option<String> {
+    pub fn sync(&mut self, ctx: &egui::Context, project: &Project, revision: u64, selected: Option<&Scene>, preview: bool, half_blur: bool) -> Option<String> {
+        if self.half_blur != half_blur {
+            self.half_blur = half_blur;
+            for slot in &mut self.slots {
+                slot.asked = None;
+            }
+        }
         self.engine.status.canvas_fps.store(project.canvas.fps.clamp(1, 240), Relaxed);
         if let Ok(rates) = self.engine.status.rates.try_lock() {
             self.rates.clone_from(&rates);
@@ -395,7 +404,7 @@ impl Live {
             let shape = structure(Some(scene), size, now);
             if slot.asked != Some(shape) {
                 slot.asked = Some(shape);
-                self.compiler.build(slot.key, live_words(scene, now), size);
+                self.compiler.build_scaled(slot.key, live_words(scene, now), size, half_blur);
             }
         }
         let mut error = None;
@@ -406,7 +415,7 @@ impl Live {
                 Ok(b) => {
                     slot.built = true;
                     slot.output = b.plan.output;
-                    slot.under = !b.plan.under.is_empty();
+                    slot.picture_bytes = b.graph.runner.picture_bytes() + b.graph.under.as_ref().map_or(0, |v| u64::from(v.texture().width()) * u64::from(v.texture().height()) * 8);
                     self.errors.retain(|id, _| !b.plan.nodes.iter().any(|(n, _)| n == id));
                     self.errors.extend(b.errors);
                     slot.installed = b.plan.nodes.into_iter().map(|(id, _)| id).zip(b.shaders).collect();
@@ -532,24 +541,16 @@ impl Live {
         let status = &self.engine.status;
         let (live, fading) = (status.live.load(Relaxed), status.fading.load(Relaxed));
         let in_use: Vec<u64> = [live, fading, status.armed().map_or(0, |a| a.0), self.launched, self.edit, self.peek.as_ref().map_or(0, |p| p.key)].into_iter().chain(self.layers.iter().map(|l| l.0)).collect();
-        // what a graph's pictures take: a texture of the canvas each node, two for feedback, a
-        // history's frames at their scale, and two pictures a buffer at its scale (in quarters)
-        let texture = u64::from(size[0]) * u64::from(size[1]) * 8;
-        let quarters = |s: &velo_engine::ShaderNode| {
-            let buffers: u64 = s.buffers.iter().map(|b| (8.0 * b.scale * b.scale).ceil() as u64).sum();
-            // a mesh's samples (a texture's worth each) and its depth (half a texture's a sample); its triangles aren't counted
-            let mesh = if s.mesh { u64::from(velo_engine::gpu::MSAA) * 6 } else { 0 };
-            let history = if s.history { (4 * u64::from(velo_engine::gpu::HISTORY)).div_ceil(u64::from(velo_engine::gpu::HISTORY_SCALE.pow(2))) } else { 0 };
-            4 * (1 + u64::from(s.feedback)) + history + buffers + mesh
-        };
-        // and a layer on top showing the program, one picture of what plays under it
-        let bytes = |s: &Slot| (s.installed.iter().map(|(_, shader)| quarters(shader)).sum::<u64>() + 4 * u64::from(s.under)) * texture / 4;
+        let bytes = |s: &Slot| s.picture_bytes;
         let held: Vec<(u64, bool, u64)> = self.slots.iter().map(|s| (s.key, project.scene(&s.scene).is_some(), bytes(s))).collect();
         let room = match self.budget.filter(|b| *b > 0) {
             // half of what the system lets Velo hold: the rest is the computer's
             Some(budget) => Room::Bytes(budget / 2),
             // fewer scenes kept warm as the canvas grows: four at 1080p, one at 4K
-            None => Room::Graphs((WARM as u64 * 1920 * 1080 / (u64::from(size[0]) * u64::from(size[1])).max(1)).clamp(1, WARM as u64) as usize),
+            None => {
+                let max = (WARM as u64 * 1920 * 1080 / (u64::from(size[0]) * u64::from(size[1])).max(1)).clamp(1, WARM as u64) as usize;
+                self.shared_memory.map_or(Room::Graphs(max), |total| Room::Shared(max, total / 4))
+            }
         };
         for key in evictions(&held, &in_use, room) {
             self.slots.retain(|s| s.key != key);
@@ -622,7 +623,7 @@ impl Live {
                     macros: None,
                     driving: None,
                     output: None,
-                    under: false,
+                    picture_bytes: 0,
                     seen: None,
                 }
             }
@@ -1017,6 +1018,7 @@ fn set_shot(shots: &mut HashMap<String, egui::TextureHandle>, ctx: &egui::Contex
 #[derive(Clone, Copy, Debug)]
 enum Room {
     Graphs(usize),
+    Shared(usize, u64),
     Bytes(u64),
 }
 
@@ -1031,6 +1033,7 @@ fn evictions(held: &[(u64, bool, u64)], in_use: &[u64], room: Room) -> Vec<u64> 
     for &(key, exists, bytes) in held.iter().filter(|h| !in_use.contains(&h.0)) {
         let fits = match room {
             Room::Graphs(most) => kept < most,
+            Room::Shared(max, bytes_limit) => kept < max && taken + bytes <= bytes_limit,
             Room::Bytes(most) => kept < WARM_MOST && taken + bytes <= most,
         };
         if exists && fits {
@@ -1827,6 +1830,8 @@ mod tests {
         // most recent first: 300 MB in use, then what fits in 1 GB
         let mb = 1 << 20;
         let all = held(&[(1, 300 * mb), (2, 400 * mb), (3, 400 * mb), (4, 100 * mb)]);
+        assert_eq!(evictions(&all, &[1], Room::Shared(4, 1024 * mb)), [3]);
+        assert_eq!(evictions(&all, &[1], Room::Shared(1, 1024 * mb)), [4, 3, 2]);
         assert_eq!(evictions(&all, &[1], Room::Bytes(1024 * mb)), [3], "what doesn't fit goes; an older, smaller one still fits");
         assert_eq!(evictions(&all, &[1], Room::Bytes(600 * mb)), [3, 2], "the small old one still fits");
         assert!(evictions(&all, &[1, 2, 3, 4], Room::Bytes(mb)).is_empty(), "never one in use, whatever it takes");

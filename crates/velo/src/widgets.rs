@@ -194,9 +194,9 @@ fn ink(on: egui::Color32) -> egui::Color32 {
 use crate::theme::TE_INK;
 pub use crate::theme::{TE_BLUE, TE_GREEN, TE_ORANGE};
 
-/// Knob `i`'s cap: blue, green, white, orange, as on the OP-1, then again.
+/// A color per pair of scene macros.
 pub fn cap_color(t: &Theme, i: usize) -> egui::Color32 {
-    t.lit([TE_BLUE, TE_GREEN, t.fg_text, TE_ORANGE][i % 4])
+    [t.accent, t.cat_generator, t.warn, t.cat_signal][(i / 2) % 4]
 }
 
 /// How tall a deck knob is, its value under it.
@@ -216,7 +216,7 @@ pub fn numbered(ui: &mut Ui, t: &Theme, number: usize, name: &str, color: egui::
     ui.painter().galley(Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min, galley, t.fg_text);
 }
 
-/// A macro's knob in the deck: a cap in `cap`'s color on a ring of ticks, its value under it.
+/// A neutral dial with a colored arc and a value underneath.
 /// It glows while it turns, while `lit` (learning) and as it moves on its own (a controller,
 /// a morph), easing to a value it jumps to. Input as [`knob`].
 pub fn deck_knob(ui: &mut Ui, t: &Theme, info: &ParamInfo, name: &str, value: f32, cap: egui::Color32, lit: bool) -> (Response, Option<f32>) {
@@ -229,7 +229,16 @@ pub fn deck_knob(ui: &mut Ui, t: &Theme, info: &ParamInfo, name: &str, value: f3
     let held = ui.ctx().animate_bool_with_time(resp.id.with("glow"), resp.dragged() || lit, t.motion);
     let glow = held.max(moved(ui, t, resp.id.with("moved"), shown));
     let painter = ui.painter_at(rect.expand(6.0));
-    paint_knob(&painter, t, pos2(rect.center().x, rect.top() + 21.0), norm, cap, kit::hover(ui, t, &resp), glow);
+    let c = pos2(rect.center().x, rect.top() + 21.0);
+    let start = PI * 0.73;
+    let sweep = TAU + PI - 2.0 * start;
+    let at = start + sweep * norm;
+    let bright = Theme::mix(cap, t.fg_text, glow * 0.25);
+    arc(&painter, c, 19.0, start, start + sweep, Stroke::new(2.6, t.line));
+    arc(&painter, c, 19.0, start, at, Stroke::new(2.6, bright));
+    painter.circle_filled(c, 14.5, Theme::mix(t.bg_control, cap, 0.1 * kit::hover(ui, t, &resp) + 0.15 * glow));
+    let d = Vec2::angled(at);
+    painter.line_segment([c + d * 6.0, c + d * 13.0], Stroke::new(2.1, bright));
     let resp = knob_value(&painter, t, rect, info.format(shown), Theme::mix(t.fg_text, cap, glow), resp);
     (resp, new)
 }
@@ -325,16 +334,17 @@ fn keycap(painter: &Painter, rect: Rect, fill: egui::Color32, sunk: f32) -> Rect
     face
 }
 
-/// A key in the deck: `text` printed on a keycap that sinks as it's pressed, lit orange while
+/// A key in the deck: `text` printed on a keycap that sinks as it's pressed, outlined while
 /// `on`. `label` names it for screen readers.
 pub fn deck_key(ui: &mut Ui, t: &Theme, size: Vec2, text: &str, label: &str, on: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let h = kit::hover(ui, t, &resp);
     let k = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, t.motion);
     let sunk = ui.ctx().animate_bool_with_time(resp.id.with("down"), resp.is_pointer_button_down_on(), t.motion * 0.5);
-    let fill = Theme::mix(Theme::mix(t.bg_control, t.fg_text, 0.08 * h), t.lit(TE_ORANGE), k);
+    let fill = Theme::mix(Theme::mix(t.bg_control, t.fg_text, 0.08 * h), t.accent, 0.14 * k);
     let face = keycap(ui.painter(), rect, fill, sunk);
-    kit::icon_at(ui.painter(), face.center(), text, t.text_sm + 1.0, Theme::mix(Theme::mix(t.fg_muted, t.fg_text, 0.6 + 0.4 * h), TE_INK, k));
+    ui.painter().rect_stroke(face, 4.0, Stroke::new(1.0, Theme::mix(t.line, t.accent, k)), StrokeKind::Inside);
+    kit::icon_at(ui.painter(), face.center(), text, t.text_sm + 1.0, Theme::mix(Theme::mix(t.fg_muted, t.fg_text, 0.6 + 0.4 * h), t.accent, k));
     kit::focus_ring(ui, t, &resp, 4);
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, label));
     resp
@@ -439,7 +449,7 @@ pub struct Marks<'a> {
 /// engine computed, or else base + Σ amount × level). Under it, a badge per mapping, one for
 /// the macro and one for a learned controller.
 /// Drag anywhere to scrub (Shift = fine), Alt-drag to change the first mapping's amount,
-/// double-click to type a value (Enter sets it, Esc doesn't), Cmd-click or Delete to reset;
+/// click to type a value (Enter sets it, Esc doesn't), Cmd-click or Delete to reset;
 /// drop a source chip on it to map it.
 pub fn slider(ui: &mut Ui, t: &Theme, info: &ParamInfo, value: f32, marks: &Marks) -> Slider {
     let Marks { mods, live, driver, binding, icon, tint } = marks;
@@ -466,11 +476,12 @@ pub fn slider(ui: &mut Ui, t: &Theme, info: &ParamInfo, value: f32, marks: &Mark
         out.response |= r;
     }
 
-    // typing a value: double-click opens the field for it (put in once the slider's painted,
+    // typing a value: a click opens the field for it (put in once the slider's painted,
     // over it)
     let edit_id = resp.id.with("typing");
     let mut typing: Option<String> = ui.data(|d| d.get_temp(edit_id));
-    if resp.double_clicked() {
+    let start_edit = resp.clicked() && !ui.input(|i| i.modifiers.command) && resp.interact_pointer_pos().is_some_and(|p| field.contains(p));
+    if start_edit && typing.is_none() {
         let shown = info.format(value);
         typing = Some(shown.split_whitespace().next().unwrap_or(&shown).to_string());
     }
@@ -526,29 +537,31 @@ pub fn slider(ui: &mut Ui, t: &Theme, info: &ParamInfo, value: f32, marks: &Mark
     painter.rect_filled(field, round, Theme::mix(t.bg_field, t.fg_text, 0.03 + 0.03 * h));
     let origin = if info.min < 0.0 && info.max > 0.0 { info.to_norm(0.0) } else { 0.0 };
     let (a, b) = (x_of(origin.min(shown)), x_of(origin.max(shown)));
-    let fill = Rect::from_min_max(pos2(a, field.top()), pos2(b, field.bottom()));
     let clipped = painter.with_clip_rect(field.intersect(painter.clip_rect()));
-    {
-        // the fill, clipped to the field's rounded corners by drawing it as the field's shape
-        let clip = clipped.with_clip_rect(fill);
-        clip.rect_filled(field, round, Theme::mix(t.bg_field, tint, 0.28 + 0.06 * h));
+    let fill = Rect::from_min_max(pos2(a, field.top()), pos2(b, field.bottom())).shrink(1.0);
+    if fill.is_positive() {
+        clipped.rect_filled(fill, t.radius_sm, Theme::mix(t.bg_field, t.fg_text, 0.115 + 0.04 * h));
     }
-    // a whole number's steps, a tick at each: the places the value can stop
-    if info.curve == Curve::Steps {
-        let steps = (info.max - info.min).round() as usize;
-        if (2..=32).contains(&steps) {
-            for step in 1..steps {
-                clipped.vline(x_of(step as f32 / steps as f32), field.y_range().shrink(field.height() * 0.36), Stroke::new(1.0, t.fg_text.gamma_multiply(0.16)));
+    let ticks = if info.curve == Curve::Steps { (info.max - info.min).round() as usize } else { (field.width() / 22.0) as usize };
+    let name_width = painter.layout_no_wrap(name.into(), t.body(), t.fg_text).size().x + t.pad + 6.0;
+    let read_width = painter.layout_no_wrap(info.format(value), t.readout(), t.fg_text).size().x + t.pad + 6.0;
+    if (2..=32).contains(&ticks) {
+        for step in 1..ticks {
+            let x = x_of(step as f32 / ticks as f32);
+            if x > field.left() + name_width && x < field.right() - read_width {
+                clipped.vline(x, field.y_range().shrink(12.0 - h), Stroke::new(1.0, t.fg_text.gamma_multiply(0.13 + 0.1 * h)));
             }
         }
     }
-    // zero, for a range across it: a short tick
     if origin > 0.0 {
-        clipped.vline(x_of(origin), field.y_range().shrink(9.0), Stroke::new(1.0, t.fg_muted.gamma_multiply(0.5)));
+        clipped.vline(x_of(origin), field.y_range().shrink(10.0), Stroke::new(1.0, t.fg_muted.gamma_multiply(0.45)));
     }
-    // the value's edge: a bright line, flaring for a moment as the value moves
     let flare = moved(ui, t, resp.id.with("moved"), shown);
-    clipped.vline(x_of(shown), field.y_range().shrink(5.0 - 3.0 * flare), Stroke::new(2.0 + flare, Theme::mix(tint, egui::Color32::WHITE, 0.4 * flare)));
+    let x = x_of(shown) + (0.5 - shown) * 9.0;
+    let behind = x < field.left() + name_width || x > field.right() - read_width;
+    let grip = Rect::from_center_size(pos2(x, field.center().y), vec2(2.5 + h, 14.0 + 5.0 * h));
+    let ink = Theme::mix(t.fg_muted, t.fg_text, h.max(flare));
+    clipped.rect_filled(grip, 2, ink.gamma_multiply(if behind { 0.24 } else { 0.68 + h * 0.32 }));
     if let Some(d) = driver {
         let (a, b) = (x_of(info.to_norm(d.range[0])), x_of(info.to_norm(d.range[1])));
         clipped.rect_filled(Rect::from_min_max(pos2(a.min(b), field.bottom() - 3.0), pos2(a.max(b), field.bottom())), CornerRadius::ZERO, t.fg_muted.gamma_multiply(0.6));
@@ -572,7 +585,7 @@ pub fn slider(ui: &mut Ui, t: &Theme, info: &ParamInfo, value: f32, marks: &Mark
         clipped.vline(now, field.y_range(), Stroke::new(2.0, Theme::mix(t.cat_signal, egui::Color32::WHITE, 0.3 * glow)));
     }
     // the name and the value, over all that (while typing, the field takes the value's place)
-    let pad = t.pad - 2.0;
+    let pad = t.pad + 1.0;
     let value_left = if editing {
         field.center().x
     } else {
@@ -590,11 +603,17 @@ pub fn slider(ui: &mut Ui, t: &Theme, info: &ParamInfo, value: f32, marks: &Mark
     if let Some(text) = &mut typing {
         let right = Rect::from_min_max(pos2(value_left, field.top()), field.max).shrink2(vec2(pad, 2.0));
         let edit = ui.put(right, egui::TextEdit::singleline(text).font(t.readout()).align(Align2::RIGHT_CENTER).frame(egui::Frame::NONE).id(edit_id.with("edit")));
-        if !edit.has_focus() && !edit.lost_focus() {
+        if start_edit {
+            use egui::text::{CCursor, CCursorRange};
+            let mut state = egui::TextEdit::load_state(ui.ctx(), edit.id).unwrap_or_default();
+            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()))));
+            egui::TextEdit::store_state(ui.ctx(), edit.id, state);
+        }
+        if start_edit || (!edit.has_focus() && !edit.lost_focus()) {
             edit.request_focus();
         }
         let (enter, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
-        if edit.lost_focus() || enter || escape {
+        if (edit.lost_focus() && !start_edit) || enter || escape {
             // a number, in the unit it's shown in (a percent is shown × 100)
             let number: String = text.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | ',')).collect();
             if !escape && let Ok(v) = number.replace(',', ".").parse::<f32>() {
@@ -880,9 +899,12 @@ pub fn loop_range(ui: &mut Ui, t: &Theme, length: f64, from: f32, to: f32) -> (R
         s += every;
     }
     let lit = Rect::from_x_y_ranges(x_of(a)..=x_of(b), track.y_range());
-    painter.rect_filled(lit, CornerRadius::ZERO, t.accent.gamma_multiply(0.22 + 0.08 * h));
+    painter.rect(lit, 4, t.accent.gamma_multiply(0.17 + 0.08 * h), Stroke::new(1.0, t.accent), StrokeKind::Inside);
     for x in [x_of(a), x_of(b)] {
-        painter.rect_filled(Rect::from_center_size(pos2(x, track.center().y), vec2(4.0, track.height() + 6.0)), CornerRadius::same(2), t.accent);
+        let close = resp.hover_pos().is_some_and(|p| (p.x - x).abs() <= 8.0);
+        let handle = Rect::from_center_size(pos2(x, track.center().y), vec2(11.0, track.height() + 4.0));
+        painter.rect_filled(handle, 4, Theme::mix(t.accent, t.fg_text, if close { 0.5 } else { 0.15 }));
+        painter.vline(x, handle.y_range().shrink(7.0), Stroke::new(2.0, t.bg_field));
     }
     let len = length as f32;
     let text = tr!("{} s → {} s · {} s of {} s", format!("{:.2}", a * len), format!("{:.2}", b * len), format!("{:.2}", (b - a) * len), format!("{len:.1}"));
@@ -999,7 +1021,7 @@ fn angle_dial(ui: &mut Ui, t: &Theme, rect: Rect, id: egui::Id, info: &ParamInfo
     (set, resp)
 }
 
-const MAP_AMOUNT: ParamInfo = ParamInfo { name: "Amount", min: -1.0, max: 1.0, default: Mapping::AMOUNT, curve: Curve::Linear, unit: "%" };
+pub(crate) const MAP_AMOUNT: ParamInfo = ParamInfo { name: "Amount", min: -1.0, max: 1.0, default: Mapping::AMOUNT, curve: Curve::Linear, unit: "%" };
 const MAP_ATTACK: ParamInfo = ParamInfo { name: "Attack", min: 1.0, max: 1000.0, default: Mapping::ATTACK_MS, curve: Curve::Log, unit: "ms" };
 const MAP_RELEASE: ParamInfo = ParamInfo { name: "Release", min: 1.0, max: Mapping::MAX_MS, default: Mapping::RELEASE_MS, curve: Curve::Log, unit: "ms" };
 const MAP_INVERT: ParamInfo = ParamInfo { name: "Invert", min: 0.0, max: 1.0, default: 0.0, curve: Curve::Steps, unit: "onoff" };
@@ -1144,14 +1166,13 @@ pub enum Meter {
 /// A source's column in the deck: its meter over its name, Teenage Engineering's way, lit as it
 /// moves; grabbed and dropped on a slider, it maps it.
 fn meter(ui: &mut Ui, t: &Theme, name: &str, level: f32, meter: Meter, height: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(METER_W, height), Sense::hover());
+    let label = (ui.painter().layout_no_wrap(name.into(), t.small(), t.fg_text).size().x + 10.0).clamp(METER_W, 84.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(label, height), Sense::hover());
     let h = kit::hover(ui, t, &resp);
     let painter = ui.painter();
-    if h > 0.0 {
-        painter.rect_filled(rect, CornerRadius::same(t.radius_sm), t.bg_control.gamma_multiply(0.5 * h));
-    }
+    painter.rect_filled(rect, t.radius_sm, Theme::mix(t.bg_field, t.bg_control, 0.35 + 0.55 * h));
     let label_h = t.text_xs + 8.0;
-    let well = Rect::from_min_max(rect.min + vec2(0.0, t.gap), pos2(rect.right(), rect.bottom() - label_h));
+    let well = Rect::from_min_max(rect.min + vec2(0.0, 10.0), pos2(rect.right(), rect.bottom() - label_h - 6.0));
     let (c, v) = (well.center(), level.clamp(0.0, 1.0));
     let (now, dt) = ui.input(|i| (i.time, i.stable_dt.min(0.1)));
     match meter {
@@ -1213,13 +1234,7 @@ fn meter(ui: &mut Ui, t: &Theme, name: &str, level: f32, meter: Meter, height: f
             }
         }
     }
-    // its name in mono capitals, a little smaller to fit, then ending in "…"
-    let (text, mut font) = (name.to_uppercase(), Theme::mono(t.text_xs - 1.0));
-    let wide = painter.layout_no_wrap(text.clone(), font.clone(), t.fg_muted).size().x;
-    if wide > rect.width() - 2.0 {
-        font.size = (font.size * (rect.width() - 2.0) / wide).max(8.0);
-    }
-    kit::fit_text(painter, pos2(rect.center().x, rect.bottom() - label_h / 2.0), Align2::CENTER_CENTER, text, font, Theme::mix(t.fg_muted, t.fg_text, 0.3 + 0.7 * h), rect.width() - 2.0);
+    kit::fit_text(painter, pos2(rect.center().x, rect.bottom() - 12.0), Align2::CENTER_CENTER, name, t.small(), Theme::mix(t.fg_muted, t.fg_text, 0.5 + 0.5 * h), rect.width() - 4.0);
     resp.on_hover_cursor(egui::CursorIcon::Grab)
 }
 
@@ -1315,15 +1330,14 @@ pub fn wash(t: &Theme, hue: f32) -> (egui::Color32, egui::Color32) {
 /// a ring inside, three spokes turned by `angle`. `wound` (0..1) is how much tape is on it, a
 /// fainter circle between the hub and the rim.
 pub fn reel(painter: &Painter, center: Pos2, radius: f32, angle: f32, wound: f32, ink: egui::Color32, width: f32) {
-    let stroke = Stroke::new(width, ink);
-    painter.circle_stroke(center, radius, stroke);
-    painter.circle_stroke(center, radius * (0.42 + 0.46 * wound.clamp(0.0, 1.0)), Stroke::new(width * 0.7, ink.gamma_multiply(0.3)));
-    painter.circle_stroke(center, radius * 0.25, stroke);
-    painter.circle_stroke(center, radius * 0.11, stroke);
-    for spoke in 0..3 {
-        let d = egui::Vec2::angled(angle + spoke as f32 * TAU / 3.0);
-        painter.line_segment([center + d * radius * 0.32, center + d * radius * 0.62], stroke);
+    painter.circle(center, radius, ink.gamma_multiply(0.07), Stroke::new(width, ink.gamma_multiply(0.6)));
+    painter.circle_filled(center, radius * (0.46 + 0.42 * wound.clamp(0.0, 1.0)), ink.gamma_multiply(0.18));
+    for spoke in 0..5 {
+        let d = Vec2::angled(angle + spoke as f32 * TAU / 5.0);
+        let p = center + d * radius * 0.64;
+        painter.circle_filled(p, radius * 0.16, ink.gamma_multiply(if spoke == 0 { 1.0 } else { 0.48 }));
     }
+    painter.circle(center, radius * 0.23, ink.gamma_multiply(0.2), Stroke::new(width, ink));
 }
 
 /// A launch's countdown: a ring filling up to its boundary.
@@ -1740,7 +1754,7 @@ pub fn detector_graph(ui: &mut Ui, t: &Theme, points: &VecDeque<(f64, f32, bool)
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(t.radius_sm), t.bg_field);
-    let area = rect.shrink2(vec2(2.0, 6.0));
+    let area = rect.shrink2(vec2(8.0, 9.0));
     let x = |at: f64| area.right() - ((now - at) / span) as f32 * area.width();
     let y = |v: f32| area.bottom() - (v / top).clamp(0.0, 1.0) * area.height();
     // the threshold's line moves when a drag starts on it, to where the pointer is
@@ -1751,17 +1765,27 @@ pub fn detector_graph(ui: &mut Ui, t: &Theme, points: &VecDeque<(f64, f32, bool)
         ui.data_mut(|d| d.insert_temp(grab, on_line));
     }
     let dragging = response.dragged() && ui.data(|d| d.get_temp::<bool>(grab)).unwrap_or(false);
-    let moved = response.interact_pointer_pos().filter(|_| dragging).map(|p| (area.bottom() - p.y) / area.height() * top);
+    let moved = response.interact_pointer_pos().filter(|_| dragging).map(|p| ((area.bottom() - p.y) / area.height()).clamp(0.0, 1.0) * top);
     let lit = dragging || response.hover_pos().is_some_and(near);
     if lit {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let cut = y(moved.unwrap_or(threshold));
+    let active = Rect::from_min_max(area.min, pos2(area.right(), cut));
+    painter.rect_filled(active, 3, t.accent.gamma_multiply(if lit { 0.18 } else { 0.085 }));
+    for i in 1..8 {
+        painter.vline(area.left() + area.width() * i as f32 / 8.0, area.y_range(), Stroke::new(1.0, t.fg_muted.gamma_multiply(0.12)));
     }
     let line: Vec<Pos2> = points.iter().map(|&(at, v, _)| pos2(x(at), y(v))).collect();
     if line.len() >= 2 {
         fill_under(&painter, &line, area.bottom(), t.cat_signal.gamma_multiply(0.3), t.cat_signal.gamma_multiply(0.04));
         painter.add(Shape::line(line, Stroke::new(1.2, t.cat_signal)));
     }
-    painter.hline(area.x_range(), y(moved.unwrap_or(threshold)), Stroke::new(if lit { 2.5 } else { 1.5 }, t.accent));
+    let ink = Theme::mix(t.accent, t.fg_text, if lit { 0.55 } else { 0.22 });
+    painter.hline(area.x_range(), cut, Stroke::new(if lit { 2.0 } else { 1.0 }, ink));
+    for x in [area.left(), area.right()] {
+        painter.circle(pos2(x, cut), if lit { 4.5 } else { 3.5 }, ink, Stroke::new(1.0, t.bg_field));
+    }
     for &(at, _, hit) in points {
         if hit {
             painter.circle_filled(pos2(x(at), rect.top() + 3.0), 2.0, t.accent);

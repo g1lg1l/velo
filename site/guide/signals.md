@@ -58,7 +58,7 @@ The **Beat** node turns the tempo into signals: a hit on every beat and a ramp t
 
 There are two ways to make a signal move a value, and they make the same link.
 
-**From the deck.** The deck along the bottom shows every source moving live. Drag one (say **Kick**) onto any slider in the inspector. The slider now shows the range the signal can take it to and where it is right now.
+**From the deck.** Choose **Modulations** in the bottom deck to see the live sources and what they control. Drag one (say **Kick**) onto any slider in the inspector. The slider now shows the range the signal can take it to and where it is right now.
 
 **From a signal's card.** Drag from a signal's output port (Audio In's Bass row, an LFO) onto any card. The card's values open in a list; pick one and a new jack slides out of the card's foot for it, the cable snapping in.
 

@@ -9,6 +9,8 @@
 //! Ideas from FigCraft (storytold/figcraft, MIT OR Apache-2.0): Figma's zoom steps, the fit
 //! margin, two-finger pan on touch screens.
 
+mod dots;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use eframe::egui::{self, Align2, CornerRadius, CursorIcon, EventFilter, FontId, Frame, Id, Key, Margin, Mesh, Modifiers, Painter, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2};
@@ -34,7 +36,7 @@ const SCOPE_H: f32 = 124.0;
 /// An Audio In's tape deck, under its header.
 const DECK_H: f32 = 84.0;
 /// A line of the jacks under a card's footer: a signal plugged into it.
-const JACK_H: f32 = 22.0;
+const JACK_H: f32 = 30.0;
 /// An output's row in a card that lists them (an Audio In's Level, Bass…).
 const ROW_H: f32 = 44.0;
 /// Samples in a row's curve: a second and a half.
@@ -284,10 +286,14 @@ struct Typing {
 /// The canvas' UI state: the view per scene and the selection. Not saved, not undoable.
 #[derive(Default)]
 pub struct State {
+    dot: Option<egui::TextureHandle>,
+    dropped_at: Option<f64>,
     /// The listed outputs' recent values (node id, output), a sample every 1/30 s, and when
     /// the last was taken: the curves in Audio In's and Beat's rows.
     trails: HashMap<(String, u8), VecDeque<f32>>,
     trail_at: f64,
+    // A hit travels once, even if its output fans out to several cables.
+    hits: HashMap<Id, HitPulse>,
     cameras: HashMap<String, Camera>,
     /// The scenes whose view is still the fit they were given, each with that view and the
     /// room it was fitted to (the canvas' uncovered part, the card over it, its center): fitted
@@ -360,6 +366,7 @@ pub struct State {
     /// The floating preview card over the canvas (last frame's), if it shows: fitting keeps
     /// the nodes out from under it.
     pub covered: Option<Rect>,
+    pub preview_width: Option<f32>,
     /// Asked for by the toolbar or the menu: the nodes arranged, done where the canvas runs.
     pub arrange: bool,
     /// The nodes copied last (Cmd+C or X) and the wires among them: Velo's own clipboard, for
@@ -450,7 +457,26 @@ fn props_button(r: Rect, zoom: f32) -> Rect {
 }
 
 fn power_button(r: Rect, zoom: f32) -> Rect {
-    Rect::from_center_size(pos2(r.right() - 14.0 * zoom, r.top() + HEADER_H * zoom / 2.0), vec2(20.0, 18.0) * zoom)
+    Rect::from_center_size(pos2(r.right() - 26.0 * zoom, r.top() + HEADER_H * zoom / 2.0), vec2(42.0, 22.0) * zoom)
+}
+
+fn paint_power(painter: &Painter, t: &Theme, b: Rect, zoom: f32, cat: egui::Color32, off: bool) {
+    let color = if off { t.fg_muted } else { cat };
+    let bg = if off { t.bg_field } else { Theme::mix(t.bg_field, cat, 0.16) };
+    painter.rect(b.shrink(zoom), 5.0 * zoom, bg, Stroke::new(1.0, Theme::mix(bg, color, 0.55)), StrokeKind::Inside);
+    kit::icon_at(painter, b.left_center() + vec2(10.0 * zoom, 0.0), icons::POWER, 12.0 * zoom, color);
+    painter.text(b.center() + vec2(7.0 * zoom, 0.0), Align2::CENTER_CENTER, if off { "OFF" } else { "ON" }, mono(10.0 * zoom), color);
+}
+
+// Compare a pass to the actual frame budget, including external display pacing.
+fn load_color(t: &Theme, ms: f32, budget: f32, limited: bool) -> egui::Color32 {
+    if ms >= budget {
+        t.error
+    } else if limited || ms >= budget * 0.5 {
+        t.warn
+    } else {
+        t.lit(widgets::TE_GREEN)
+    }
 }
 
 /// A card's content: its picture, meters or curve, between the header and the footer.
@@ -959,6 +985,24 @@ fn bounds(scene: &Scene, only: Option<&[String]>) -> Option<Rect> {
     Some(nodes.fold(first, |a, r| a.union(r)))
 }
 
+/// Point to the nearest node only when every node is out of sight.
+fn offscreen_target(view: Rect, covered: Option<Rect>, cards: &[Rect], strips: &[Rect]) -> Option<usize> {
+    let mut closest = None;
+    let mut best = f32::INFINITY;
+    for (i, (card, strip)) in cards.iter().zip(strips).enumerate() {
+        let shell = card.union(*strip);
+        if view.intersects(shell) && !covered.is_some_and(|r| r.contains_rect(shell.intersect(view))) {
+            return None;
+        }
+        let d = shell.distance_sq_to_pos(view.center());
+        if d < best {
+            best = d;
+            closest = Some(i);
+        }
+    }
+    closest
+}
+
 /// The zoom that fits `b` in `view` with a margin.
 fn fit_zoom(b: Rect, view: Rect) -> f32 {
     ((view.width() - 2.0 * FIT_MARGIN).max(50.0) / b.width()).min((view.height() - 2.0 * FIT_MARGIN).max(50.0) / b.height())
@@ -1034,10 +1078,10 @@ fn nearest(pts: &[Pos2], p: Pos2, reach: f32) -> Option<Pos2> {
 
 /// The point a fraction `k` of the way along a polyline.
 fn along(pts: &[Pos2], k: f32) -> Pos2 {
-    let lengths: Vec<f32> = pts.windows(2).map(|w| w[0].distance(w[1])).collect();
-    let mut left = lengths.iter().sum::<f32>() * k.clamp(0.0, 1.0);
-    for (w, l) in pts.windows(2).zip(&lengths) {
-        if left <= *l {
+    let mut left = pts.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>() * k.clamp(0.0, 1.0);
+    for w in pts.windows(2) {
+        let l = w[0].distance(w[1]);
+        if left <= l {
             return w[0] + (w[1] - w[0]) * (left / l.max(1e-6));
         }
         left -= l;
@@ -1045,11 +1089,43 @@ fn along(pts: &[Pos2], k: f32) -> Pos2 {
     pts.last().copied().unwrap_or_default()
 }
 
-/// Where light `k` of `n`, crawling along a wire at `speed` px a second, is at `now`: slowly,
-/// whatever the wire's length, a sign of what flows rather than its tempo.
-fn crawl(pts: &[Pos2], now: f64, speed: f32, k: usize, n: usize) -> Pos2 {
-    let length: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
-    along(pts, ((now * f64::from(speed) / f64::from(length.max(1.0))).fract() as f32 + k as f32 / n as f32).fract())
+#[derive(Default)]
+struct HitPulse {
+    high: bool,
+    at: Option<f64>,
+}
+
+impl HitPulse {
+    fn sample(&mut self, now: f64, level: f32) -> Option<f32> {
+        if !self.high && level >= 0.4 {
+            self.high = true;
+            self.at = Some(now);
+        } else if level < 0.25 {
+            self.high = false;
+        }
+        let phase = ((now - self.at?) / 0.42) as f32;
+        (phase < 1.0).then_some(phase)
+    }
+}
+
+/// A short stroke following the actual routed polyline, even through cable ties.
+fn paint_hit(painter: &Painter, pts: &[Pos2], phase: f32, stroke: Stroke) {
+    let len = pts.windows(2).map(|p| p[0].distance(p[1])).sum::<f32>();
+    let span = 26.0_f32.min(len * 0.55);
+    let mut end = phase * (len + span);
+    for pair in pts.windows(2) {
+        let d = pair[0].distance(pair[1]);
+        if d > 0.0 && end > 0.0 && end - span < d {
+            let at = |s: f32| pair[0].lerp(pair[1], (s / d).clamp(0.0, 1.0));
+            let seg = [at(end - span), at(end)];
+            painter.line_segment(seg, Stroke::new(stroke.width * 3.0, stroke.color.gamma_multiply(0.18)));
+            painter.line_segment(seg, stroke);
+        }
+        end -= d;
+        if end <= 0.0 {
+            break;
+        }
+    }
 }
 
 /// How wide a link's popover is.
@@ -1087,7 +1163,7 @@ fn param_info(n: &velo_core::Node, key: &str) -> Option<(&'static velo_core::Par
 
 /// What a signal can move on a node: its numbers (a vec2 by axis) and its colors (by their hue),
 /// by mapping key, as its inspector names them.
-fn mappable(n: &velo_core::Node) -> Vec<(String, String)> {
+pub(crate) fn mappable(n: &velo_core::Node) -> Vec<(String, String)> {
     use velo_engine::ParamType;
     let Some(shader) = crate::live::shader(&n.kind, n.code.as_deref()) else { return Vec::new() };
     shader
@@ -1119,16 +1195,36 @@ fn mono(size: f32) -> FontId {
     Theme::mono((size * 2.0).round() / 2.0)
 }
 
-/// Each node's tint: its first input's, a little further round the wheel, so a chain reads as
-/// one image flowing through (until the engine draws real viewers). Chains start from their
-/// generator's kind (two Noises look alike, a Gradient differs), nudged by its id.
-fn hues(scene: &Scene, index: &HashMap<&str, usize>) -> Vec<f32> {
+fn first_inputs(scene: &Scene, index: &HashMap<&str, usize>) -> Vec<Option<usize>> {
     let mut feed = vec![None; scene.nodes.len()];
     for e in scene.edges.iter().filter(|e| e.to.1 == 0) {
         if let (Some(&a), Some(&b)) = (index.get(e.from.0.as_str()), index.get(e.to.0.as_str())) {
             feed[b] = Some(a);
         }
     }
+    feed
+}
+
+// Follow the same first-input bypass as the compiler. A disabled generator or a
+// cycle consisting entirely of disabled nodes has no picture.
+fn picture_input(scene: &Scene, feed: &[Option<usize>], mut i: usize) -> Option<usize> {
+    for _ in 0..feed.len() {
+        i = feed[i]?;
+        let n = &scene.nodes[i];
+        if !n.off {
+            return Some(i);
+        }
+        if node_kind(&n.kind).is_none_or(|k| k.category == velo_core::Category::Generator || k.inputs.is_empty()) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Each node's tint: its first input's, a little further round the wheel, so a chain reads as
+/// one image flowing through (until the engine draws real viewers). Chains start from their
+/// generator's kind (two Noises look alike, a Gradient differs), nudged by its id.
+fn hues(scene: &Scene, feed: &[Option<usize>]) -> Vec<f32> {
     (0..scene.nodes.len())
         .map(|i| {
             let (mut at, mut steps) = (i, 0);
@@ -1238,30 +1334,6 @@ fn outline(r: Rect, radius: f32, from: Pos2) -> Vec<Pos2> {
     std::iter::once(from).chain(round).chain(std::iter::once(from)).collect()
 }
 
-/// The dot grid: one mesh of tiny squares, sparser as you zoom out.
-fn grid(painter: &Painter, t: &Theme, rect: Rect, origin: Pos2, zoom: f32) {
-    let mut step = GRID * zoom;
-    while step < 14.0 {
-        step *= 2.0;
-    }
-    while step > 56.0 {
-        step /= 2.0;
-    }
-    let start = |o: f32, edge: f32| o + ((edge - o) / step).floor() * step;
-    let color = Theme::mix(t.bg_base, t.fg_muted, 0.22);
-    let mut mesh = Mesh::default();
-    let mut y = start(origin.y, rect.top());
-    while y <= rect.bottom() {
-        let mut x = start(origin.x, rect.left());
-        while x <= rect.right() {
-            mesh.add_colored_rect(Rect::from_center_size(pos2(x, y), vec2(1.5, 1.5)), color);
-            x += step;
-        }
-        y += step;
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
 /// A port's name in a small pill beside it, outside the card.
 fn port_label(painter: &Painter, t: &Theme, p: Pos2, text: &str, output: bool) {
     let galley = painter.layout_no_wrap(text.to_string(), Theme::mono(t.text_sm), t.fg_text);
@@ -1278,6 +1350,9 @@ struct Look<'a> {
     kind: Option<&'a NodeKind>,
     selected: bool,
     off: bool,
+    live: bool,
+    budget: f32,
+    on_air: bool,
     hue: f32,
     /// What the viewer shows instead of its tint: the engine's preview (the Output node).
     picture: Option<(egui::TextureId, Rect)>,
@@ -1320,7 +1395,7 @@ fn paint_lfo(painter: &Painter, t: &Theme, r: Rect, zoom: f32, lfo: &velo_engine
 /// 1, as many upright lines as keep its cells near square (three columns at least, twelve at
 /// most), and (where words can be read) "1" and "0" at its top and bottom.
 fn paint_grid(painter: &Painter, t: &Theme, area: Rect, zoom: f32) {
-    let (edge, inner) = (Stroke::new(1.0, t.line), Stroke::new(1.0, t.line.gamma_multiply(0.6)));
+    let (edge, inner) = (Stroke::new(1.0, t.line.gamma_multiply(0.42)), Stroke::new(1.0, t.line.gamma_multiply(0.48)));
     for level in [0.0, 0.5, 1.0] {
         painter.hline(area.x_range(), area.bottom() - level * area.height(), if level == 0.5 { inner } else { edge });
     }
@@ -1382,7 +1457,7 @@ fn paint_rows(painter: &Painter, t: &Theme, r: Rect, zoom: f32, deck: f32, rows:
             painter.rect_filled(band, 0, t.cat_signal.gamma_multiply(0.18 * v));
         }
         // the curve, oldest at the card's left edge, now at its right edge where the port is
-        let area = Rect::from_min_max(pos2(band.left(), band.top() + 6.0 * zoom), pos2(band.right(), band.bottom() - 1.0));
+        let area = Rect::from_min_max(band.min + vec2(5.0, 3.0) * zoom, band.max - vec2(13.0, 3.0) * zoom);
         paint_grid(painter, t, area, zoom);
         if let Some(trail) = row.trail {
             paint_trail(painter, area, zoom, trail, t.cat_signal, true);
@@ -1443,18 +1518,18 @@ fn paint_deck(painter: &Painter, t: &Theme, room: Rect, zoom: f32, deck: &Deck) 
     let (z, level) = (zoom, deck.level.clamp(0.0, 1.0));
     // a grid of units over the cassette: its body runs from (3, 5) to (21, 16.5), about a real
     // one's 100 by 63 mm
-    let u = 5.4 * z;
-    let origin = room.left_top() + vec2(14.0 * z - 3.0 * u, 11.0 * z - 5.0 * u);
+    let u = 5.2 * z;
+    let origin = room.left_top() + vec2(12.0 * z - 3.0 * u, 12.0 * z - 5.0 * u);
     let at = |x: f32, y: f32| origin + vec2(x, y) * u;
     let body = Rect::from_min_max(at(3.0, 5.0), at(21.0, 16.5));
     // its screen, dark as the canvas: everything on it is one thin line
-    painter.rect_filled(body, CornerRadius::same((0.9 * u) as u8), t.bg_base);
+    painter.rect(body, CornerRadius::same((1.3 * u) as u8), t.bg_base, Stroke::new(1.0, t.line), StrokeKind::Inside);
     let ink = t.fg_text.gamma_multiply(0.9);
     let (line, thin) = (Stroke::new(1.1 * z, ink), Stroke::new(1.0 * z, t.fg_muted.gamma_multiply(0.7)));
     // the reels, turning with the level, the tape on each as far as it has run
     let (a, b, radius) = (at(7.3, 9.7), at(16.7, 9.7), 3.4 * u);
-    widgets::reel(painter, a, radius, deck.reel, 1.0 - deck.tape, ink, 1.1 * z);
-    widgets::reel(painter, b, radius, deck.reel, deck.tape, ink, 1.1 * z);
+    widgets::reel(painter, a, radius, deck.reel, 1.0 - deck.tape, Theme::mix(ink, t.cat_signal, 0.2 + 0.65 * level), 0.9 * z);
+    widgets::reel(painter, b, radius, deck.reel, deck.tape, Theme::mix(ink, t.cat_signal, 0.2 + 0.65 * level), 0.9 * z);
     // between them, the loop it plays in
     painter.rect_stroke(Rect::from_center_size(at(12.0, 9.7), vec2(1.7, 0.8) * u), CornerRadius::same((0.4 * u) as u8), thin, StrokeKind::Middle);
     // the tape: off each reel's foot, over a roller, past the head in the middle, trembling
@@ -1477,18 +1552,22 @@ fn paint_deck(painter: &Painter, t: &Theme, room: Rect, zoom: f32, deck: &Deck) 
     painter.rect_stroke(head, 0.0, line, StrokeKind::Middle);
     painter.line_segment([at(12.0, 14.45), at(12.0, 13.8)], thin);
     // beside it: the source and the tempo, the level, its figure
-    let (left, right) = (body.right() + 22.0 * z, room.right() - 16.0 * z);
-    let mono = FontId::monospace(t.text_xs * z);
+    let (left, right) = (body.right() + 13.0 * z, room.right() - 13.0 * z);
     if zoom >= TEXT_ZOOM {
-        let top = room.top() + 15.0 * z;
-        let tempo = deck.bpm.map(|(bpm, hit)| {
-            let ink = Theme::mix(t.fg_text, t.cat_signal, hit.clamp(0.0, 1.0));
-            painter.text(pos2(right, top), Align2::RIGHT_CENTER, format!("{bpm:.1} BPM"), mono.clone(), ink)
-        });
-        let room_left = tempo.map_or(right, |r| r.left() - 10.0 * z) - left;
-        kit::fit_text(painter, pos2(left, top), Align2::LEFT_CENTER, deck.source.to_uppercase(), mono.clone(), t.fg_muted, room_left);
+        let top = room.top() + 18.0 * z;
+        kit::fit_text(painter, pos2(left, top), Align2::LEFT_CENTER, deck.source, font(11.0 * z), t.fg_text, right - left);
+        let y = room.top() + 63.0 * z;
+        let label = painter.text(pos2(left, y), Align2::LEFT_CENTER, crate::source_label("level"), font(10.0 * z), t.fg_muted);
+        painter.text(label.right_center() + vec2(6.0 * z, 0.0), Align2::LEFT_CENTER, format!("{:.0}%", level * 100.0), mono(11.0 * z), t.fg_text);
+        if let Some((bpm, hit)) = deck.bpm {
+            let at = painter.text(pos2(right, y), Align2::RIGHT_CENTER, format!("{bpm:.1} BPM"), mono(11.0 * z), t.fg_text);
+            let pulse = if t.motion > 0.0 { hit.clamp(0.0, 1.0) } else { 0.0 };
+            let pos = at.left_center() - vec2(8.0 * z, 0.0);
+            painter.circle_filled(pos, (3.0 + 3.0 * pulse) * z, t.cat_signal.gamma_multiply(0.24 * pulse));
+            painter.circle_filled(pos, 2.4 * z, Theme::mix(t.fg_muted, t.cat_signal, 0.45 + 0.55 * pulse));
+        }
     }
-    let meter = Rect::from_min_max(pos2(left, room.top() + 27.0 * z), pos2(right, room.top() + 55.0 * z));
+    let meter = Rect::from_min_max(pos2(left, room.top() + 32.0 * z), pos2(right, room.top() + 48.0 * z));
     // far out its twenty-eight bars are less than a pixel each: one bar that fills, and farther
     // still a light that glows with the level
     if zoom < 0.3 {
@@ -1507,15 +1586,10 @@ fn paint_deck(painter: &Painter, t: &Theme, room: Rect, zoom: f32, deck: &Deck) 
     }
     let (n, gap) = (28, 2.5 * z);
     let w = ((meter.width() - gap * (n - 1) as f32) / n as f32).max(1.0);
-    let lit_to = meter.left() + meter.width() * level;
-    if level > 0.02 {
-        painter.rect_filled(Rect::from_min_max(meter.left_top() - vec2(3.0, 3.0) * z, pos2(lit_to + 3.0 * z, meter.bottom() + 3.0 * z)), CornerRadius::same((3.0 * z) as u8), t.cat_signal.gamma_multiply(0.12));
-    }
     let peak = ((deck.peak.clamp(0.0, 1.0) * n as f32).ceil() as usize).saturating_sub(1);
     for s in 0..n {
         let x = meter.left() + s as f32 * (w + gap);
-        // bars rising to the right, as a level does
-        let h = meter.height() * (0.45 + 0.55 * s as f32 / (n - 1) as f32);
+        let h = meter.height();
         let bar = Rect::from_min_max(pos2(x, meter.bottom() - h), pos2(x + w, meter.bottom()));
         let lit = (s as f32 + 0.5) / n as f32 <= level;
         let color = if lit {
@@ -1526,11 +1600,6 @@ fn paint_deck(painter: &Painter, t: &Theme, room: Rect, zoom: f32, deck: &Deck) 
             t.line.gamma_multiply(0.8)
         };
         painter.rect_filled(bar, CornerRadius::same((w / 2.0).min(2.0 * z) as u8), color);
-    }
-    if zoom >= TEXT_ZOOM {
-        let foot = room.top() + 68.0 * z;
-        painter.text(pos2(left, foot), Align2::LEFT_CENTER, "LEVEL", mono.clone(), t.fg_muted);
-        painter.text(pos2(right, foot), Align2::RIGHT_CENTER, format!("{:>3.0}%", level * 100.0), mono, Theme::mix(t.fg_muted, t.fg_text, level));
     }
 }
 
@@ -1550,13 +1619,14 @@ struct Jack {
 /// left edge where the cable goes in (an input port's, with a hole and a pin lit by what comes
 /// through, larger while its cable is pointed at), where it's from and what it moves. `slot`
 /// (0..1): a new line sliding out for a signal dragged onto the card, its socket open.
-fn paint_jacks(painter: &Painter, t: &Theme, strip: Rect, zoom: f32, lines: &[Jack], slot: f32) {
-    let socket_at = |k: usize, hot: f32| (jack_socket(strip, zoom, k), (4.5 * zoom).max(2.0) + 1.5 * hot);
+fn paint_jacks(painter: &Painter, t: &Theme, strip: Rect, zoom: f32, lines: &[Jack], slot: f32, paint_base: impl Fn(Pos2)) {
+    let socket_at = |k: usize, hot: f32| (jack_socket(strip, zoom, k), (4.0 + 0.7 * hot) * zoom);
     for (k, jack) in lines.iter().enumerate() {
         let ((socket, r), v) = (socket_at(k, jack.hot), jack.v.clamp(0.0, 1.0));
         if k > 0 {
             painter.hline(strip.x_range(), strip.top() + k as f32 * JACK_H * zoom, Stroke::new(1.0, t.line.gamma_multiply(0.6)));
         }
+        paint_base(socket);
         painter.circle_filled(socket, r, Theme::mix(Theme::mix(t.line, t.cat_signal, 0.75), t.fg_text, 0.4 * jack.hot));
         painter.circle_filled(socket, r * 0.5, t.bg_base);
         painter.circle_filled(socket, r * 0.22, Theme::mix(t.fg_muted, t.cat_signal, 0.3 + 0.7 * v));
@@ -1772,21 +1842,29 @@ impl Settings<'_> {
 
 /// A card's viewer, all of its content: its picture (16:9, cropped to fill a taller card), or its
 /// tint (and "coming soon" on a node that doesn't render).
-fn viewer_paint(ui: &Ui, painter: &Painter, t: &Theme, viewer: Rect, zoom: f32, look: &Look) {
+fn viewer_paint(ui: &Ui, painter: &Painter, t: &Theme, viewer: Rect, zoom: f32, look: &Look, corner: CornerRadius) {
+    let shade = (look.live && zoom >= TEXT_ZOOM).then(|| live_shade(viewer, zoom, corner, t.bg_field));
     match look.picture {
-        _ if look.off => {
-            painter.rect_filled(viewer, 0, t.bg_field);
+        None if look.off => {
+            painter.rect_filled(viewer, corner, t.bg_field);
         }
-        Some((id, uv)) => {
+        Some((id, cell)) => {
             let k = (viewer.width() / viewer.height()) / (16.0 / 9.0);
-            let uv = if k < 1.0 { Rect::from_center_size(uv.center(), vec2(uv.width() * k, uv.height())) } else { Rect::from_center_size(uv.center(), vec2(uv.width(), uv.height() / k)) };
-            egui::Image::new((id, viewer.size())).uv(uv).tint(t.picture_tint()).paint_at(ui, viewer);
+            let size = if k < 1.0 { vec2(cell.width() * k, cell.height()) } else { vec2(cell.width(), cell.height() / k) };
+            let uv = Rect::from_center_size(cell.center(), size);
+            egui::Image::new((id, viewer.size())).uv(uv).corner_radius(corner).tint(t.picture_tint()).paint_at(ui, viewer);
+            if let Some(shade) = &shade {
+                painter.add(live_blur(shade, viewer, id, uv, cell, t.picture_tint()));
+            }
         }
-        None => wash(painter, viewer, 0.0, widgets::wash(t, look.hue)),
+        None => wash(painter, viewer, f32::from(corner.nw), widgets::wash(t, look.hue)),
+    }
+    if let Some(shade) = shade {
+        painter.add(shade);
     }
     // asleep: its last picture, dimmed, saying why it doesn't move
     if look.asleep {
-        painter.rect_filled(viewer, 0, t.bg_base.gamma_multiply(0.6));
+        painter.rect_filled(viewer, corner, t.bg_base.gamma_multiply(0.6));
         if zoom >= TEXT_ZOOM {
             painter.text(viewer.center(), Align2::CENTER_CENTER, tr!("Not shown now"), font(t.text_sm * zoom), t.fg_muted);
         }
@@ -1799,27 +1877,93 @@ fn viewer_paint(ui: &Ui, painter: &Painter, t: &Theme, viewer: Rect, zoom: f32, 
     }
 }
 
+/// Fade from the two outer edges, following the rounded corners. The middle stays untouched.
+fn live_shade(r: Rect, zoom: f32, corner: CornerRadius, bg: egui::Color32) -> Mesh {
+    let mut mesh = Mesh::default();
+    mesh.reserve_vertices(36);
+    mesh.reserve_triangles(32);
+    for (edge, direction, height, radius) in [(r.top(), 1.0, HEADER_H, corner.nw), (r.bottom(), -1.0, FOOTER_H, corner.sw)] {
+        let depth = height * zoom * 1.8;
+        let radius = f32::from(radius).min(depth * 0.4);
+        let start = mesh.vertices.len() as u32;
+        let mut row = |distance: f32, inset: f32| {
+            let y = edge + direction * distance;
+            let f = 1.0 - distance / depth;
+            let color = bg.gamma_multiply(0.96 * f * f * (2.0 - f));
+            let i = mesh.vertices.len() as u32;
+            mesh.colored_vertex(pos2(r.left() + inset, y), color);
+            mesh.colored_vertex(pos2(r.right() - inset, y), color);
+            if i > start {
+                mesh.add_triangle(i - 2, i - 1, i);
+                mesh.add_triangle(i, i - 1, i + 1);
+            }
+        };
+        if radius > 0.0 {
+            for step in 0..4 {
+                let (sin, cos) = (std::f32::consts::FRAC_PI_2 * step as f32 / 4.0).sin_cos();
+                row(radius * (1.0 - cos), radius * (1.0 - sin));
+            }
+        }
+        row(radius, 0.0);
+        for f in [0.45, 0.65, 0.82, 1.0] {
+            row(depth * f, 0.0);
+        }
+    }
+    mesh
+}
+
+/// Blend four nearby samples of the existing preview under the labels, in one textured mesh.
+/// Stay half a texel inside the thumbnail so filtering never pulls in the next node.
+fn live_blur(shade: &Mesh, viewer: Rect, id: egui::TextureId, uv: Rect, cell: Rect, tint: egui::Color32) -> Mesh {
+    use velo_engine::runtime::THUMB;
+    let texel = cell.size() / vec2(THUMB[0] as f32, THUMB[1] as f32);
+    let bounds = cell.shrink2(texel * 0.5);
+    let map = egui::emath::RectTransform::from_to(viewer, uv);
+    let mut mesh = Mesh::with_texture(id);
+    mesh.reserve_vertices(4 * shade.vertices.len());
+    mesh.reserve_triangles(4 * shade.indices.len() / 3);
+    for (i, offset) in [vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0)].into_iter().enumerate() {
+        let base = mesh.vertices.len() as u32;
+        for v in &shade.vertices {
+            let strength = f32::from(v.color.a()) / 255.0;
+            let uv = bounds.clamp(map * v.pos + offset * texel * strength);
+            let color = tint.gamma_multiply(strength / (1.0 + i as f32 * strength));
+            mesh.vertices.push(egui::epaint::Vertex { pos: v.pos, uv, color });
+        }
+        mesh.indices.extend(shade.indices.iter().map(|index| base + index));
+    }
+    mesh
+}
+
 fn paint_node(ui: &Ui, painter: &Painter, t: &Theme, r: Rect, zoom: f32, look: Look) {
     let Look { name, kind, .. } = look;
     let radius = (f32::from(t.radius_md) * zoom).clamp(2.0, 255.0) as u8;
-    let corner = CornerRadius::same(radius);
     let cat = kind.map_or(t.fg_muted, |k| t.category(k.category));
     // moving with a signal: a glow as strong as what moves it
     let (glow, shell) = (look.glow.clamp(0.0, 1.0), look.shell);
     let jacks = shell.bottom() > r.bottom() + 0.5;
-    if glow > 0.02 {
-        painter.rect_stroke(shell.expand(1.0), CornerRadius::same(radius.saturating_add(1)), Stroke::new((2.0 + 7.0 * glow) * zoom.sqrt(), t.cat_signal.gamma_multiply(0.22 * glow)), StrokeKind::Outside);
-    }
+    // Keep the bottom corner below the last socket's shoulder.
+    let corner = CornerRadius { sw: if jacks { (4.0 * zoom) as u8 } else { radius }, ..CornerRadius::same(radius) };
     painter.rect_filled(shell, corner, t.bg_card);
+    if jacks {
+        let strip = Rect::from_min_max(r.left_bottom(), shell.max);
+        painter.rect_filled(strip, CornerRadius { nw: 0, ne: 0, ..corner }, t.cat_signal.gamma_multiply(0.035 + 0.14 * glow));
+    }
     // header, content, footer (and the jacks under it): the header tinted with the category, a
     // divider under each part
     let header = Rect::from_min_size(r.min, vec2(r.width(), HEADER_H * zoom));
     let footer = Rect::from_min_max(pos2(r.left(), r.bottom() - FOOTER_H * zoom), r.max);
     let foot = if jacks { 0 } else { radius };
-    painter.rect_filled(header, CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 }, Theme::mix(t.bg_card, cat, 0.07));
-    painter.rect_filled(footer, CornerRadius { nw: 0, ne: 0, sw: foot, se: foot }, Theme::mix(t.bg_card, t.bg_field, 0.5));
-    painter.hline(r.x_range(), header.bottom(), Stroke::new(1.0, Theme::mix(t.line, cat, 0.3)));
-    painter.hline(r.x_range(), footer.top(), Stroke::new(1.0, t.line));
+    let top = CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 };
+    let bottom = CornerRadius { nw: 0, ne: 0, sw: foot, se: foot };
+    if look.live {
+        viewer_paint(ui, painter, t, r, zoom, &look, CornerRadius { sw: foot, se: foot, ..corner });
+    } else {
+        painter.rect_filled(header, top, Theme::mix(t.bg_card, cat, 0.10));
+        painter.rect_filled(footer, bottom, Theme::mix(t.bg_card, t.bg_field, 0.5));
+        painter.hline(r.x_range(), header.bottom(), Stroke::new(1.0, Theme::mix(t.line, cat, 0.3)));
+        painter.hline(r.x_range(), footer.top(), Stroke::new(1.0, t.line));
+    }
     if jacks {
         painter.hline(r.x_range(), footer.bottom(), Stroke::new(1.0, t.line));
     }
@@ -1827,15 +1971,24 @@ fn paint_node(ui: &Ui, painter: &Painter, t: &Theme, r: Rect, zoom: f32, look: L
     kit::spotlight(ui, t, shell, radius);
     // the header: its emoji (or its category's dot) and its name
     let mark = pos2(header.left() + 13.0 * zoom, header.center().y);
+    let glyph = kind.and_then(|k| node_presentation(k.id)).filter(|_| zoom >= TEXT_ZOOM);
     let emoji = !look.icon.is_empty() && zoom >= TEXT_ZOOM;
     if emoji {
         painter.text(mark, Align2::CENTER_CENTER, look.icon, font(13.0 * zoom), t.fg_text);
-    } else {
+    } else if let Some((symbol, _)) = glyph {
+        kit::icon_at(painter, mark, symbol, 14.0 * zoom, cat);
+    } else if !look.live {
         painter.circle_filled(mark, 3.5 * zoom, cat);
     }
     if zoom >= TEXT_ZOOM {
-        let left = mark.x + if emoji { 12.0 } else { 9.0 } * zoom;
-        let right = if kind.is_some_and(|k| k.category == velo_core::Category::Output) { header.right() - 10.0 * zoom } else { power_button(r, zoom).left() - 4.0 * zoom };
+        let left = mark.x + if emoji || glyph.is_some() { 12.0 } else { 9.0 } * zoom;
+        let right = if look.on_air {
+            painter.text(header.right_center() - vec2(8.0 * zoom, 0.0), Align2::RIGHT_CENTER, "LIVE", mono(t.text_xs * zoom), t.accent).left() - 4.0 * zoom
+        } else if kind.is_some_and(|k| k.category == velo_core::Category::Output) {
+            header.right() - 10.0 * zoom
+        } else {
+            power_button(r, zoom).left() - 4.0 * zoom
+        };
         kit::fit_text(painter, pos2(left, header.center().y), Align2::LEFT_CENTER, name, font(t.text_md * zoom), t.fg_text, right - left);
         // the footer: the kind, what moves it, the parameters' chevron
         let mut right = footer.right() - 8.0 * zoom;
@@ -1850,47 +2003,130 @@ fn paint_node(ui: &Ui, painter: &Painter, t: &Theme, r: Rect, zoom: f32, look: L
             let at = painter.text(pos2(right, footer.center().y), Align2::RIGHT_CENTER, text, font(10.5 * zoom), Theme::mix(t.fg_muted, t.cat_signal, 0.5 + 0.5 * glow));
             right = at.left() - 6.0 * zoom;
         }
+        let left = footer.left() + 8.0 * zoom;
         if let Some((fps, limited)) = look.rate {
             let color = if limited { t.warn } else { t.fg_text };
             let text = if limited { format!("½ {fps:.0} fps") } else { format!("{fps:.0} fps") };
             let at = painter.text(pos2(right, footer.center().y), Align2::RIGHT_CENTER, text, mono(t.text_xs * zoom), color);
             right = at.left() - 6.0 * zoom;
+            if !look.live
+                && !look.asleep
+                && let Some(ms) = look.cost
+            {
+                painter.circle_filled(pos2(right, footer.center().y), 2.8 * zoom, load_color(t, ms, look.budget, limited));
+                right -= 7.0 * zoom;
+            }
         }
-        // what it costs the GPU: quiet while it's light, amber past 1 ms, red past 4
-        if let Some(ms) = look.cost.filter(|ms| *ms >= 0.05) {
-            let color = if ms >= 4.0 {
-                t.error
-            } else if ms >= 1.0 {
-                t.warn
-            } else {
-                t.fg_muted.gamma_multiply(0.7)
-            };
-            let at = painter.text(pos2(right, footer.center().y), Align2::RIGHT_CENTER, format!("{ms:.1} ms"), mono(t.text_xs * zoom), color);
-            right = at.left() - 6.0 * zoom;
-        }
-        let kind = kind.map_or("?", |k| if name == k.label || name == i18n::t(k.label) { i18n::t(crate::role_of(k)) } else { i18n::t(k.label) }).to_uppercase();
-        let left = footer.left() + 10.0 * zoom;
-        if right - left > 20.0 * zoom {
-            kit::fit_text(painter, pos2(left, footer.center().y), Align2::LEFT_CENTER, &kind, mono(t.text_xs * zoom), t.fg_muted, right - left);
+        if !look.live || look.selected {
+            if let Some(ms) = look.cost.filter(|_| !look.asleep) {
+                let text = format!("{ms:.1} ms");
+                let font = mono(t.text_xs * zoom);
+                if painter.layout_no_wrap(text.clone(), font.clone(), t.fg_muted).size().x <= right - left {
+                    painter.text(pos2(left, footer.center().y), Align2::LEFT_CENTER, text, font, t.fg_muted);
+                }
+            } else if right - left > 20.0 * zoom {
+                let label = kind.map_or("?", |k| if name == k.label || name == i18n::t(k.label) { i18n::t(crate::role_of(k)) } else { i18n::t(k.label) });
+                kit::fit_text(painter, pos2(left, footer.center().y), Align2::LEFT_CENTER, label.to_uppercase(), mono(t.text_xs * zoom), t.fg_muted, right - left);
+            }
         }
     } else if zoom >= 0.3 {
         kit::fit_text(painter, pos2(r.left(), r.top() - 3.0), Align2::LEFT_BOTTOM, name, font(t.text_sm), t.fg_text, r.width());
-    } else {
+    } else if !look.live {
         painter.rect_filled(header, corner, cat.gamma_multiply(0.65));
     }
-    if !look.rows {
-        viewer_paint(ui, painter, t, viewer_rect(r, zoom), zoom, &look);
+    if !look.rows && !look.live {
+        viewer_paint(ui, painter, t, viewer_rect(r, zoom), zoom, &look, CornerRadius::ZERO);
     }
     if look.selected {
         painter.rect_stroke(shell, corner, Stroke::new(1.5, t.accent), StrokeKind::Outside);
-        painter.rect_stroke(shell.expand(1.5), CornerRadius::same(radius.saturating_add(2)), Stroke::new(3.0, t.accent.gamma_multiply(0.15)), StrokeKind::Outside);
+        painter.rect_stroke(shell.expand(1.5), corner + 2, Stroke::new(3.0, t.accent.gamma_multiply(0.15)), StrokeKind::Outside);
+    }
+}
+
+/// The opening in a card's edge. The shoulders start tangent to the side and turn
+/// around the pin. Paint it after the viewer and selection, before the pin and hover rings.
+struct Socket {
+    at: Pos2,
+    output: bool,
+    selected: bool,
+    scale: f32,
+}
+
+impl Socket {
+    fn rim(&self) -> Vec<Pos2> {
+        // A circular recess tangent to two smaller shoulder arcs.
+        let radius = 9.25_f32;
+        let shoulder = (12.0_f32.powi(2) - radius * radius) / (2.0 * radius);
+        let angle = (shoulder / (radius + shoulder)).acos();
+        let side = if self.output { -1.0 } else { 1.0 };
+        let mut rim = Vec::with_capacity(33);
+        for i in 0..=16 {
+            let (x, y) = if i < 6 {
+                let (s, c) = (angle * i as f32 / 6.0).sin_cos();
+                (shoulder * (1.0 - c), 12.0 - shoulder * s)
+            } else {
+                let (s, c) = (angle * (16 - i) as f32 / 10.0).sin_cos();
+                (radius * c, radius * s)
+            };
+            rim.push(self.at + vec2(side * x, -y) * self.scale);
+        }
+        for i in (0..16).rev() {
+            rim.push(pos2(rim[i].x, 2.0 * self.at.y - rim[i].y));
+        }
+        rim
+    }
+
+    fn paint(&self, painter: &Painter, t: &Theme, backdrop: Option<(egui::TextureId, Rect)>) {
+        let mut rim = self.rim();
+        let outward = vec2(if self.output { 1.0 } else { -1.0 }, 0.0);
+        let mut cut = Mesh::default();
+        cut.reserve_vertices(rim.len() * 2);
+        cut.reserve_triangles((rim.len() - 1) * 2);
+        let outside = if self.selected { 4.5_f32.min(self.scale * 5.0) } else { 0.5 };
+        for &p in &rim {
+            let i = cut.vertices.len() as u32;
+            cut.colored_vertex(pos2(self.at.x, p.y) + outward * outside, t.bg_base);
+            cut.colored_vertex(p, t.bg_base);
+            if i > 0 {
+                cut.add_triangle(i - 2, i - 1, i);
+                cut.add_triangle(i, i - 1, i + 1);
+            }
+        }
+        // Restore the same part of the output under the opening, including its letterbox.
+        if let Some((id, area)) = backdrop.filter(|(_, area)| area.intersects(cut.calc_bounds())) {
+            if !area.contains_rect(cut.calc_bounds()) {
+                painter.add(cut.clone());
+            }
+            let map = egui::emath::RectTransform::from_to(area, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)));
+            cut.texture_id = id;
+            for v in &mut cut.vertices {
+                v.uv = map * v.pos;
+                v.color = t.picture_tint();
+            }
+            painter.with_clip_rect(area).add(cut);
+        } else {
+            painter.add(cut);
+        }
+        let stroke = if self.selected {
+            let halo = rim.iter().map(|&p| p + outward * 3.0).collect();
+            painter.add(Shape::line(halo, Stroke::new(3.0, t.accent.gamma_multiply(0.15))));
+            for p in &mut rim {
+                *p += outward * 0.75;
+            }
+            Stroke::new(1.5, t.accent)
+        } else {
+            Stroke::new(1.0, t.line)
+        };
+        painter.add(Shape::line(rim, stroke));
+        painter.circle_filled(self.at, 6.4 * self.scale, Theme::mix(t.bg_control, t.fg_muted, 0.23));
     }
 }
 
 /// A port: filled with its wire's color when wired, a hollow ring when not. Under the pointer
 /// (`hot`, eased 0..1) it grows and lights up.
-fn paint_port(painter: &Painter, t: &Theme, p: Pos2, zoom: f32, wired: Option<egui::Color32>, hot: f32) {
-    let r = (4.0 * zoom).max(1.5 + 1.5 * hot) + 1.5 * hot;
+fn paint_port(painter: &Painter, t: &Theme, socket: &Socket, wired: Option<egui::Color32>, hot: f32) {
+    let p = socket.at;
+    let r = (4.0 + hot) * socket.scale;
     let ring = Theme::mix(wired.unwrap_or_else(|| Theme::mix(t.line, t.fg_muted, 0.6)), t.accent, hot);
     let fill = wired.map_or(t.bg_card, |c| Theme::mix(t.line, c, 0.85));
     painter.circle_filled(p, r, Theme::mix(fill, t.accent, 0.3 * hot));
@@ -1910,7 +2146,7 @@ impl App {
 
     /// The active scene's graph, filling `ui`: the whole window under the bars. The panels
     /// float over it (Figma UI3); `self.canvas.view` is the part they leave uncovered.
-    pub fn node_canvas(&mut self, ui: &mut Ui) {
+    pub fn node_canvas(&mut self, ui: &mut Ui, backdrop: Option<(egui::TextureId, Rect)>) {
         let t = self.theme.clone();
         let keys = self.canvas_keys(ui.ctx()) && !self.modal() && !ui.ctx().text_edit_focused();
         let rect = ui.max_rect();
@@ -1921,8 +2157,8 @@ impl App {
         let Some(scene) = self.session.active() else { return };
         let picture = self.live.as_ref().and_then(crate::live::Live::picture);
         let thumbs: Vec<Option<(egui::TextureId, Rect)>> = scene.nodes.iter().map(|n| self.live.as_ref().and_then(|l| l.thumb(&n.id))).collect();
-        // the picture behind the canvas: no dots over it
-        let backdrop = self.settings.preview_background && picture.is_some();
+        let budget = 1000.0 / self.output_hz();
+        let on_air = self.live.as_ref().is_some_and(|l| l.live_scene() == Some(&scene.id));
         let st = &mut self.canvas;
         // the uncovered part is known from the second frame: until then, look but don't settle
         let settled = st.view.is_some();
@@ -2175,6 +2411,7 @@ impl App {
             .collect();
         // a card with parameters has a chevron in its header: they drop down under it
         let chevron = |i: usize| (cam.zoom >= TEXT_ZOOM && crate::live::shader(&nodes[i].kind, nodes[i].code.as_deref()).is_some()).then(|| props_button(rects[i], cam.zoom));
+        let live_card = |i: usize| self.settings.live_cards && !signal(i);
         let power = |i: usize| (cam.zoom >= TEXT_ZOOM && !kinds[i].is_some_and(|k| k.category == velo_core::Category::Output)).then(|| power_button(rects[i], cam.zoom));
         // every signal's line on screen to a card it moves, one however many of its values it
         // moves: the card, the signal node, its output, the source, the line
@@ -2546,6 +2783,7 @@ impl App {
         if bg.drag_stopped() || (st.drag.is_some() && !bg.dragged()) {
             match st.drag.take() {
                 Some(Drag::Nodes { anchor: (id, _), .. }) => {
+                    st.dropped_at = Some(now);
                     if let Some(e) = splice {
                         let edge = &scene.edges[e];
                         ops.push(("edge.connect", json!({ "from": [edge.from.0, edge.from.1], "to": [id, 0] }), Some("node.move")));
@@ -2754,8 +2992,39 @@ impl App {
 
         // ---- paint ----
         let painter = ui.painter_at(rect);
-        if !backdrop {
-            grid(&painter, &t, rect, center + cam.pan, cam.zoom);
+        // Reserve the bottom layer now. Feed the dots the same paths and phases we paint below.
+        let mut grid = backdrop.is_none().then(|| (painter.add(Shape::Noop), dots::Grid::new(rect, center + cam.pan, cam.zoom)));
+        let motion = t.motion > 0.0 && cam.zoom >= TEXT_ZOOM;
+        if let Some((_, dots)) = grid.as_mut().filter(|_| cam.zoom >= TEXT_ZOOM) {
+            for (i, card) in rects.iter().enumerate().filter(|(_, r)| rect.expand(70.0).intersects(**r)).take(80) {
+                let ink = kinds[i].map_or(t.accent, |k| t.category(k.category));
+                dots.wave(card.union(strips[i]), 64.0, if nodes[i].off { 0.13 } else { 0.38 }, ink);
+            }
+            for (i, pts) in wires.iter().flatten().take(80) {
+                dots.wire(pts, if nodes[*i].off { 0.15 } else { 0.46 }, kinds[*i].map_or(t.accent, |k| t.category(k.category)));
+            }
+            for (_, _, _, _, pts) in maps.iter().take(40) {
+                dots.wire(pts, 0.44, t.cat_signal);
+            }
+        }
+        let mut waves = grid.as_mut().filter(|_| motion).map(|(_, dots)| dots);
+        if let Some(dots) = &mut waves {
+            if let Some(p) = pointer.filter(|_| st.hovered && !matches!(st.drag, Some(Drag::Pan { .. }))) {
+                dots.wave(Rect::from_pos(p), 108.0, 0.78, t.accent);
+            }
+            let dragging = matches!(st.drag, Some(Drag::Nodes { .. }));
+            let release = st.dropped_at.map_or(1.0, |at| ((now - at) as f32 / (t.motion * 2.5)).clamp(0.0, 1.0));
+            if release < 1.0 {
+                kit::animate(ui.ctx());
+            }
+            if dragging || release < 1.0 || !st.glides.is_empty() {
+                for node in st.selected.iter().chain(st.glides.keys()).take(24) {
+                    if let Some(&i) = index.get(node.as_str()) {
+                        let phase = if dragging || st.glides.contains_key(node) { 0.0 } else { release };
+                        dots.wave(rects[i], 88.0 + 90.0 * phase, 1.0 - phase, kinds[i].map_or(t.accent, |k| t.category(k.category)));
+                    }
+                }
+            }
         }
         // the groups' frames under everything, each in a hue of its own, its name on its strip
         for (g, frame, title) in &frames {
@@ -2841,7 +3110,32 @@ impl App {
         };
         let width = (1.5 * cam.zoom).clamp(1.0, 2.5);
         // what a signal node's output reads now: its meters, its wires' glow
-        let read = |id: &str, port: u8| scene.node(id).filter(|n| !n.off).and_then(|_| self.live.as_ref()?.signal(id, port)).unwrap_or(0.0);
+        let feed = first_inputs(scene, &index);
+        let read = |id: &str, port: u8| index.get(id).filter(|&&i| !nodes[i].off).and_then(|_| self.live.as_ref()?.signal(id, port)).unwrap_or(0.0);
+        let flow = motion && wires.iter().flatten().count() <= 80;
+        // Bound both the number of animated strokes and their tessellation far outside the viewport.
+        let mut animated = false;
+        let hits = &mut st.hits;
+        if hits.len() > nodes.len() * 16 {
+            hits.clear();
+        }
+        let mut signal_path = |i: usize, port: u8, pts: &[Pos2], stroke: Stroke, v: f32, dots: Option<&mut dots::Grid>| {
+            if cam.zoom < TEXT_ZOOM || Rect::from_points(pts).size().max_elem() > 3200.0 {
+                painter.add(Shape::line(pts.to_vec(), stroke));
+                return;
+            }
+            painter.extend(Shape::dashed_line(pts, stroke, 2.0 * cam.zoom, 5.0 * cam.zoom));
+            if motion && !nodes[i].off {
+                let key = id().with((&nodes[i].id, port));
+                if let Some(phase) = hits.entry(key).or_default().sample(now, v) {
+                    if let Some(dots) = dots {
+                        dots.pulse(along(pts, phase), 0.75, t.cat_signal);
+                    }
+                    paint_hit(&painter, pts, phase, Stroke::new(3.5 * cam.zoom.sqrt(), Theme::mix(t.cat_signal, t.fg_text, 0.72)));
+                    kit::animate(ui.ctx());
+                }
+            }
+        };
         // what a source a card is plugged into reads now: this graph's signal node's, or a shared one's
         let heard_from = |source: &str| match velo_core::shared_output(source) {
             Some(_) => self.live.as_ref().map_or(0.0, |l| l.level(source)),
@@ -2888,19 +3182,14 @@ impl App {
                 let glow = if splice == Some(e) { t.accent } else { color };
                 painter.add(Shape::line(pts.clone(), Stroke::new(w * 5.0, glow.gamma_multiply(0.14))));
             }
-            // what goes through it, as lights running to the input
-            if chosen || hover == Some(Hit::Wire(e)) {
-                for k in 0..3 {
-                    let at = crawl(pts, now, 40.0 * cam.zoom, k, 3);
-                    painter.circle_filled(at, 2.0 * cam.zoom.sqrt(), color);
-                }
-                ui.ctx().request_repaint();
-            }
             // a wire just made: one light along it
             if let Some(&(_, at)) = st.pulses.iter().find(|(to, _)| to == &edge.to) {
                 let k = ((now - at) / 0.45) as f32;
                 if k < 1.0 {
                     let p = along(pts, kit::ease(k));
+                    if let Some(dots) = &mut waves {
+                        dots.pulse(p, 1.0 - k * 0.5, cat);
+                    }
                     painter.circle_filled(p, 7.0 * cam.zoom.sqrt(), t.accent.gamma_multiply(0.25 * (1.0 - k)));
                     painter.circle_filled(p, 3.0 * cam.zoom.sqrt(), t.accent);
                     ui.ctx().request_repaint();
@@ -2914,26 +3203,45 @@ impl App {
                     painter.add(Shape::line(pts.clone(), Stroke::new(w * (2.0 + 4.0 * v), t.cat_signal.gamma_multiply(0.12 * v))));
                 }
                 let dash = Theme::mix(Theme::mix(t.line, t.cat_signal, 0.8), t.fg_text, 0.5 * v).gamma_multiply(fade);
-                painter.extend(Shape::dashed_line(pts, Stroke::new(w * (1.0 + v), dash), 6.0 * cam.zoom, 4.0 * cam.zoom));
+                signal_path(*a, edge.from.1, pts, Stroke::new(w * (1.0 + v), dash), v, waves.as_deref_mut());
                 for at in bends(&velo_core::Tie::wire(&edge.to), pts) {
                     painter.circle_filled(at, w * (1.0 + v) * 1.3, dash);
                 }
             } else {
-                painter.add(Shape::line(pts.clone(), Stroke::new(w, color.gamma_multiply(fade))));
+                let moving = (flow || (motion && (chosen || hover == Some(Hit::Wire(e)))))
+                    && (!nodes[*a].off || picture_input(scene, &feed, *a).is_some())
+                    && !self.live.as_ref().is_some_and(|l| l.asleep(&nodes[*a].id))
+                    && Rect::from_points(pts).size().max_elem() <= 3200.0;
+                if moving {
+                    let phase = (now / 2.4 + e as f64 * 0.38).fract() as f32;
+                    let light = Theme::mix(cat, t.fg_text, 0.58);
+                    if let Some(dots) = &mut waves {
+                        dots.pulse(along(pts, phase), (std::f32::consts::PI * phase).sin(), cat);
+                    }
+                    painter.add(Shape::line(pts.clone(), Stroke::new(w * 3.5, color.gamma_multiply(0.13))));
+                    painter.add(Shape::line(pts.clone(), Stroke::new(w, Theme::mix(color, cat, 0.24))));
+                    paint_hit(&painter, pts, phase, Stroke::new(w + 0.5, light));
+                    animated = true;
+                } else {
+                    painter.add(Shape::line(pts.clone(), Stroke::new(w, color.gamma_multiply(fade))));
+                }
                 for at in bends(&velo_core::Tie::wire(&edge.to), pts) {
                     painter.circle_filled(at, w * 1.3, color.gamma_multiply(fade));
                 }
             }
         }
+        if animated {
+            kit::animate(ui.ctx());
+        }
         for (_, at) in st.pulses.iter_mut().filter(|(_, at)| at.is_nan()) {
             *at = now;
         }
         st.pulses.retain(|(_, at)| now - at < 0.45);
-        let hues = hues(scene, &index);
+        let hues = hues(scene, &feed);
         // a wired input takes its wire's color: the color of what feeds it
         let color_of = |id: &str| index.get(id).and_then(|&i| kinds[i]).map_or(t.fg_muted, |k| t.category(k.category));
         let wired_in: HashMap<(&str, u8), egui::Color32> = scene.edges.iter().filter(|e| lifted != Some(&e.to)).map(|e| ((e.to.0.as_str(), e.to.1), color_of(&e.from.0))).collect();
-        let wired_out: HashSet<(&str, u8)> = scene.edges.iter().map(|e| (e.from.0.as_str(), e.from.1)).collect();
+        let wired_out: HashSet<(&str, u8)> = scene.edges.iter().map(|e| (e.from.0.as_str(), e.from.1)).chain(maps.iter().map(|(_, i, p, _, _)| (nodes[*i].id.as_str(), *p))).collect();
         let hot_port = match (hover, snap) {
             (_, Some(s)) => Some(s),
             (Some(Hit::Port(i, j, out)), _) => Some((i, j, out)),
@@ -2960,7 +3268,7 @@ impl App {
                 (values, ins)
             })
             .collect();
-        st.trails.retain(|(id, _), _| scene.node(id).is_some_and(|n| !n.off));
+        st.trails.retain(|(id, _), _| index.get(id.as_str()).is_some_and(|&i| !nodes[i].off));
         // the rows' curves: a sample every 1/30 s
         if now - st.trail_at >= 1.0 / 30.0 {
             st.trail_at = now;
@@ -2997,7 +3305,9 @@ impl App {
         }
         // the Audio In's reels turn faster as it's louder
         let level = nodes.iter().find(|n| n.kind == velo_core::AUDIO && !n.off).and_then(|n| Some(read(&n.id, node_kind(&n.kind)?.outputs.iter().position(|o| *o == "level")? as u8))).unwrap_or(0.0);
-        st.reel = (st.reel + dt * (0.4 + 6.0 * level.clamp(0.0, 1.0))) % std::f32::consts::TAU;
+        if t.motion > 0.0 && level > 0.001 {
+            st.reel = (st.reel + dt * (0.6 + 3.5 * level.clamp(0.0, 1.0))) % std::f32::consts::TAU;
+        }
         st.peak = level.max(st.peak - dt * 0.35).max(0.0);
         for (g, (j, i, out, source, curve)) in maps.iter().enumerate() {
             let n = &nodes[*j];
@@ -3017,17 +3327,9 @@ impl App {
             let lit = if hot || chosen { 0.7 } else { 0.4 * v };
             let color = if on_path(*i, *j) { t.accent } else { Theme::mix(t.cat_signal.gamma_multiply(0.8), t.fg_text, lit) }.gamma_multiply(fade);
             let stroke = Stroke::new((1.5 + 1.0 * v + f32::from(u8::from(hot || chosen))) * cam.zoom.sqrt(), color);
-            painter.extend(Shape::dashed_line(curve, stroke, 6.0 * cam.zoom, 4.0 * cam.zoom));
+            signal_path(*i, *out, curve, stroke, v, waves.as_deref_mut());
             for at in bends(&velo_core::Tie::line(&n.id, source), curve) {
                 painter.circle_filled(at, stroke.width * 1.3, color);
-            }
-            // what goes through it: lights crawling to the card, brighter as it's louder
-            if v > 0.05 || hot || chosen {
-                for k in 0..4 {
-                    let at = crawl(curve, now, 16.0 * cam.zoom, k, 4);
-                    painter.circle_filled(at, (1.5 + 2.5 * v) * cam.zoom.sqrt(), Theme::mix(t.cat_signal, t.fg_text, 0.5 * v).gamma_multiply((0.3 + 0.7 * v).max(if hot || chosen { 0.6 } else { 0.0 }) * fade));
-                }
-                ui.ctx().request_repaint();
             }
             // it lands in the card's jack (drawn with the card); how many of its values, by the middle
             if moved.len() > 1 && cam.zoom >= PORT_ZOOM {
@@ -3090,8 +3392,11 @@ impl App {
             let glow = if n.off { 0.0 } else { n.mappings.iter().map(|m| heard_from(&m.source)).fold(heard, f32::max) };
             // what it draws: the output's the preview, any other node's its own small picture
             let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            let input = picture_input(scene, &feed, i);
+            let bypass = n.off && !signal && input.is_some() && kinds[i].is_some_and(|k| k.category != velo_core::Category::Generator);
+            let no_signal = !n.off && input.is_none() && (output || kinds[i].is_some_and(|k| k.category == velo_core::Category::Effect && !k.inputs.is_empty() && k.id != velo_core::FEEDBACK));
             let shows = if n.off {
-                None
+                input.filter(|_| bypass).and_then(|j| thumbs[j])
             } else if output {
                 // of several Outputs, only the one going out shows the picture
                 picture.filter(|_| Some(i) == going_out).map(|p| (p, full))
@@ -3099,13 +3404,16 @@ impl App {
                 thumbs.get(i).copied().flatten()
             };
             let cost = self.live.as_ref().and_then(|l| l.cost(&n.id)).filter(|_| !n.off);
-            let asleep = !n.off && self.live.as_ref().is_some_and(|l| l.asleep(&n.id));
+            let asleep = !n.off && !no_signal && self.live.as_ref().is_some_and(|l| l.asleep(&n.id));
             let shell = Rect::from_min_max(r.min, pos2(r.right(), strips[i].bottom()));
             let look = Look {
                 name: &n.name,
                 kind: kinds[i],
                 selected: selected.contains(n.id.as_str()),
                 off: n.off,
+                live: live_card(i),
+                budget,
+                on_air: output && !no_signal && Some(i) == going_out && on_air && shows.is_some(),
                 hue: hues[i],
                 picture: shows,
                 soon,
@@ -3152,7 +3460,7 @@ impl App {
                         _ => self.live.as_ref().and_then(|l| l.audio.state()).map(|s| s.name.split(" · ").next().unwrap_or_default().to_string()).unwrap_or_default(),
                     };
                     let bpm = self.live.as_ref().map(|l| l.clock()).map(|c| (c[0], c[1]));
-                    let deck = Deck { reel: st.reel, tape: ((now / 90.0).fract() as f32 * 2.0 - 1.0).abs(), level, peak: st.peak, source: &source, bpm };
+                    let deck = Deck { reel: st.reel, tape: if t.motion > 0.0 { ((now / 90.0).fract() as f32 * 2.0 - 1.0).abs() } else { 0.5 }, level, peak: st.peak, source: &source, bpm };
                     paint_deck(&painter, &t, room, cam.zoom, &deck);
                 }
             } else if let (false, Some(k)) = (meters[i].0.is_empty(), kinds[i]) {
@@ -3179,15 +3487,33 @@ impl App {
                         Jack { label: format!("{} → {}", crate::mapping_source(&self.session.project, scene, s), moves.join(", ")), v, hot, ring }
                     })
                     .collect();
-                paint_jacks(&painter, &t, strips[i], cam.zoom, &lines, slots[i]);
+                paint_jacks(&painter, &t, strips[i], cam.zoom, &lines, slots[i], |at| {
+                    Socket { at, selected: selected.contains(n.id.as_str()), output: false, scale: cam.zoom * 0.85 }.paint(&painter, &t, backdrop);
+                });
             }
-            if n.off {
+            if n.off || no_signal {
                 let radius = (f32::from(t.radius_md) * cam.zoom).clamp(2.0, 255.0) as u8;
-                painter.rect_filled(shell, CornerRadius::same(radius), t.bg_base.gamma_multiply(0.55));
+                let viewer = viewer_rect(r, cam.zoom);
+                if n.off {
+                    painter.rect_filled(shell, CornerRadius::same(radius), t.bg_base.gamma_multiply(0.55));
+                }
+                if cam.zoom >= TEXT_ZOOM {
+                    let text = if bypass {
+                        "BYPASS"
+                    } else if n.off {
+                        "OFF"
+                    } else {
+                        tr!("NO SIGNAL")
+                    };
+                    let at = viewer.center();
+                    let galley = painter.layout_no_wrap(text.into(), mono(11.0 * cam.zoom), t.fg_text);
+                    painter.rect_filled(Rect::from_center_size(at, galley.size() + vec2(15.0, 7.0) * cam.zoom), radius, t.bg_field.gamma_multiply(0.94));
+                    painter.galley(at - galley.size() / 2.0, galley, t.fg_text);
+                }
             }
             let cat = kinds[i].map_or(t.fg_muted, |k| t.category(k.category));
             if let Some(b) = power(i) {
-                painter.text(b.center(), Align2::CENTER_CENTER, icons::POWER, font(13.0 * cam.zoom), if n.off { t.fg_muted } else { cat });
+                paint_power(&painter, &t, b, cam.zoom, cat, n.off);
             }
             for output in [false, true] {
                 for j in (0..count(i, output) as u8).filter(|&j| listed(i, j, output)) {
@@ -3195,6 +3521,11 @@ impl App {
                         continue;
                     }
                     let fed = if output { wired_out.contains(&(n.id.as_str(), j)).then_some(cat) } else { wired_in.get(&(n.id.as_str(), j)).copied() };
+                    // Dense fan-ins share the same pitch as the input hit targets.
+                    let pitch = if output && rows[i].is_some() { ROW_H } else { (r.height() / cam.zoom - HEADER_H - FOOTER_H) / (count(i, output) + 1) as f32 };
+                    let scale = cam.zoom * (pitch / 24.0).min(1.0);
+                    let socket = Socket { at: port(i, j, output), output, selected: selected.contains(n.id.as_str()), scale };
+                    socket.paint(&painter, &t, backdrop);
                     // while a wire is dragged, every port it may go into shows it
                     if let Some(drag) = &st.drag
                         && seek == Some(output)
@@ -3203,7 +3534,10 @@ impl App {
                         painter.circle_stroke(port(i, j, output), 7.0 * cam.zoom.sqrt(), Stroke::new(1.5, drag_color.gamma_multiply(0.5)));
                     }
                     let hot = ui.ctx().animate_bool_with_time(id().with(("port", n.id.as_str(), j, output)), hot_port == Some((i, j, output)), t.motion);
-                    paint_port(&painter, &t, port(i, j, output), cam.zoom, fed, hot);
+                    if snap == Some((i, j, output)) {
+                        painter.circle_stroke(socket.at, 10.0 * cam.zoom.sqrt(), Stroke::new(2.0, drag_color));
+                    }
+                    paint_port(&painter, &t, &socket, fed, hot);
                 }
             }
             if cam.zoom < 0.3 && r.width() >= 22.0 {
@@ -3266,6 +3600,9 @@ impl App {
             let (id, j) = if l.output { (&e.from.0, e.from.1) } else { (&e.to.0, e.to.1) };
             let Some(&i) = index.get(id.as_str()) else { continue };
             let (at, fade) = (port(i, j, l.output), 1.0 - k);
+            if let Some(dots) = &mut waves {
+                dots.wave(Rect::from_pos(at), 45.0 + 130.0 * k, fade, l.color);
+            }
             let ring = bubble * (0.5 + 0.7 * kit::ease(k * 1.2));
             painter.circle_stroke(at, ring, Stroke::new(7.0 * zs, l.color.gamma_multiply(0.08 * fade)));
             painter.circle_stroke(at, ring, Stroke::new((1.0 + 2.0 * fade) * zs, l.color.gamma_multiply(0.6 * fade)));
@@ -3341,9 +3678,19 @@ impl App {
                     .collect::<Vec<_>>()
             });
             if let Some(line) = line {
+                if let Some(dots) = &mut waves {
+                    for &at in line.iter().step_by(3) {
+                        dots.pulse(at, 0.5, drag_color);
+                    }
+                    dots.pulse(p, 1.0, drag_color);
+                }
                 painter.add(Shape::line(line, Stroke::new(width + 1.0, drag_color)));
                 painter.circle_filled(p, 3.5 * zs, drag_color);
             }
+        }
+        if let Some((layer, dots)) = grid {
+            let texture = st.dot.get_or_insert_with(|| dots::texture(ui.ctx()));
+            painter.set(layer, dots.mesh(&t, texture.id()));
         }
         // a line drawn across cables with Alt: dashed, the cables it crosses counted at its end
         if let (Some(Drag::Cut { origin }), Some(p)) = (&st.drag, pointer) {
@@ -3791,22 +4138,82 @@ impl App {
                 st.find = Some(find);
             }
         }
-        if self.settings.minimap && !rects.is_empty() && view.width() > 320.0 {
-            let area = Rect::from_min_size(view.left_bottom() + vec2(t.pad, -152.0), vec2(160.0, 88.0));
-            let bounds = rects.iter().fold(view, |b, r| b.union(*r));
-            let scale = ((area.width() - 12.0) / bounds.width()).min((area.height() - 12.0) / bounds.height());
-            let project = |r: Rect| Rect::from_center_size(area.center() + (r.center() - bounds.center()) * scale, (r.size() * scale).max(vec2(2.0, 2.0)));
-            painter.rect_filled(area, t.radius_md, t.bg_panel);
+        let viewport = view.with_max_y(view.bottom() - TOOLBAR_ROOM);
+        let away = offscreen_target(viewport, st.covered, &rects, &strips);
+        if self.settings.minimap && !rects.is_empty() && view.width() > 320.0 && view.height() > 172.0 {
+            let size = vec2(160.0, 88.0);
+            let area = Rect::from_min_size(view.right_bottom() - size - vec2(t.pad, 56.0), size);
+            let area = if st.covered.is_some_and(|c| c.intersects(area)) { area.translate(vec2(view.left() + t.pad - area.left(), 0.0)) } else { area };
+            let map = ui.interact(area, id().with("minimap"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+            // Freeze the map's world bounds during a drag, even when the viewport moves.
+            let initial = rects.iter().fold(viewport, |b, r| b.union(*r)).translate(-cam.pan);
+            let world = ui.data_mut(|d| {
+                let key = map.id.with("bounds");
+                if !map.dragged() {
+                    d.insert_temp(key, initial);
+                }
+                d.get_temp::<Rect>(key).unwrap_or(initial)
+            });
+            let bounds = world.translate(cam.pan);
+            let scale = ((area.width() - 20.0) / bounds.width()).min((area.height() - 20.0) / bounds.height());
+            let project = |r: Rect| Rect::from_center_size(area.center() + (r.center() - bounds.center()) * scale, (r.size() * scale).max(vec2(3.0, 3.0)));
+            painter.rect(area, t.radius_md, t.bg_panel, Stroke::new(1.0, t.line), StrokeKind::Inside);
+            let window = project(viewport);
+            painter.with_clip_rect(area.shrink(2.0)).rect_filled(window, 3, t.accent.gamma_multiply(0.09));
+            for edge in &scene.edges {
+                if let (Some(&a), Some(&b)) = (index.get(edge.from.0.as_str()), index.get(edge.to.0.as_str())) {
+                    painter.line_segment([project(rects[a]).right_center(), project(rects[b]).left_center()], Stroke::new(1.0, t.fg_muted));
+                }
+            }
+            for (to, from, _, _, _) in &maps {
+                painter.line_segment([project(rects[*from]).right_center(), project(rects[*to]).left_center()], Stroke::new(1.0, t.cat_signal.gamma_multiply(0.65)));
+            }
             for (i, r) in rects.iter().enumerate() {
                 let color = if st.selected.contains(&nodes[i].id) { t.accent } else { kinds[i].map_or(t.fg_muted, |k| t.category(k.category)) };
-                painter.rect_filled(project(*r), 1, color);
+                painter.rect_filled(project(*r), 2, color);
             }
-            painter.rect_stroke(project(view), 1, Stroke::new(1.0, t.fg_text), StrokeKind::Inside);
+            painter.with_clip_rect(area.shrink(2.0)).rect_stroke(window, 3, Stroke::new(1.2, Theme::mix(t.accent, t.fg_text, 0.55)), StrokeKind::Inside);
+            if let Some(p) = map.interact_pointer_pos().filter(|_| map.dragged() || map.clicked()) {
+                let target = bounds.center() + (area.clamp(p) - area.center()) / scale;
+                st.cameras.insert(scene.id.clone(), Camera { pan: cam.pan + viewport.center().to_vec2() - target.to_vec2(), ..cam });
+                (st.anim, st.goal) = (None, None);
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(i) = away.filter(|_| free.width() > 112.0 && free.height() > 78.0 && st.anim.is_none()) {
+            let dir = (rects[i].center() - free.center()).normalized();
+            let inner = free.shrink2(vec2(55.0, 37.0));
+            let distance = (inner.width() / dir.x.abs().max(0.001)).min(inner.height() / dir.y.abs().max(0.001)) * 0.5;
+            let mut at = inner.center() + dir * distance;
+            if self.settings.minimap && at.y > view.bottom() - 175.0 && at.x > view.right() - 220.0 {
+                at.y = (view.bottom() - 180.0).max(inner.top());
+            }
+            let bubble = Rect::from_center_size(at, vec2(88.0, 48.0));
+            let response = ui.interact(bubble, id().with("return-to-graph"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr!("Zoom to fit"));
+            let hot = kit::hover(ui, &t, &response);
+            painter.rect(bubble, 14, t.bg_panel, Stroke::new(1.4, Theme::mix(t.line, t.accent, 0.6 + 0.4 * hot)), StrokeKind::Inside);
+            let preview = Rect::from_min_size(bubble.min + vec2(6.0, 6.0), vec2(52.0, 36.0));
+            if let Some((tex, uv)) = thumbs[i] {
+                egui::Image::new((tex, preview.size())).uv(uv).corner_radius(9).tint(t.picture_tint()).paint_at(ui, preview);
+            } else {
+                let ink = kinds[i].map_or(t.fg_muted, |k| t.category(k.category));
+                painter.rect_filled(preview, 9, Theme::mix(t.bg_field, ink, 0.15));
+                kit::icon_at(&painter, preview.center(), node_presentation(&nodes[i].kind).map_or(icons::FUNCTION, |p| p.0), 19.0, ink);
+            }
+            kit::icon_turned(&painter, at + vec2(28.0, 0.0), icons::ARROW_RIGHT, 18.0, t.fg_text, dir.angle());
+            if response.clicked() {
+                st.zoom_to = Some(ZoomTo::Fit);
+                ui.ctx().request_repaint();
+            }
         }
         let corner = view.right_bottom() - vec2(t.pad, t.pad);
         kit::pill(ui.ctx(), &t, "zoom", corner, Align2::RIGHT_BOTTOM, |ui| {
             let r = kit::action(ui, &t, kit::Variant::Ghost, None, &format!("{:.0}%  {}", cam.zoom * 100.0, icons::CARET_DOWN)).on_hover_text(tr!("Zoom"));
             kit::menu(&t, &r).show(|ui| {
+                if kit::menu_tick(ui, &t, self.settings.live_cards, tr!("Live node previews")).clicked() {
+                    self.settings.live_cards ^= true;
+                    ui.close();
+                }
                 if kit::menu_tick(ui, &t, self.settings.minimap, tr!("Minimap")).clicked() {
                     self.settings.minimap ^= true;
                 }
@@ -5304,14 +5711,15 @@ mod tests {
     }
 
     #[test]
-    fn a_double_click_on_a_slider_types_a_value() {
+    fn a_single_or_double_click_on_a_slider_types_a_value() {
         for dropdown in [false, true] {
-            double_click_types(dropdown);
+            click_types(dropdown, 1);
+            click_types(dropdown, 2);
         }
     }
 
     /// In the inspector, or in the node's parameters dropped down on the canvas.
-    fn double_click_types(dropdown: bool) {
+    fn click_types(dropdown: bool, clicks: usize) {
         let mut h = Harness::new();
         h.app.canvas.selected = vec![h.id(0)];
         if dropdown {
@@ -5323,7 +5731,7 @@ mod tests {
         h.frame(Vec::new());
         let scale = h.widget("Scale").expect("the noise's Scale slider");
         h.move_to(scale.center());
-        for _ in 0..2 {
+        for _ in 0..clicks {
             h.button(scale.center(), true, NONE);
             h.button(scale.center(), false, NONE);
         }
@@ -5809,6 +6217,143 @@ mod tests {
         let kaleido = h.scene().nodes.last().unwrap().clone();
         assert_eq!(kaleido.kind, "velo.kaleido");
         assert_eq!(h.wires(), [(noise, kaleido.id, 0)]);
+    }
+
+    #[test]
+    fn load_dot_scales_with_the_frame_budget_and_warns_on_adaptive_skips() {
+        let t = Theme::dark();
+        assert_eq!(load_color(&t, 7.0, 16.0, false), t.lit(widgets::TE_GREEN));
+        assert_eq!(load_color(&t, 7.0, 16.0, true), t.warn);
+        assert_eq!(load_color(&t, 8.0, 16.0, false), t.warn);
+        assert_eq!(load_color(&t, 8.0, 8.0, false), t.error);
+    }
+
+    #[test]
+    fn one_hit_per_rising_edge_even_with_fanout() {
+        let mut pulse = HitPulse::default();
+        assert_eq!(pulse.sample(1.0, 0.85), Some(0.0));
+        assert_eq!(pulse.sample(1.0, 0.85), Some(0.0));
+        assert!(pulse.sample(1.21, 0.1).is_some_and(|phase| (phase - 0.5).abs() < 0.01));
+        assert_eq!(pulse.sample(1.5, 0.3), None);
+        assert_eq!(pulse.sample(1.6, 0.55), Some(0.0));
+        assert_eq!(pulse.sample(2.1, 0.6), None);
+    }
+
+    #[test]
+    fn switching_card_layout_is_local_and_preserves_selection() {
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.canvas.selected = vec![h.id(0)];
+        let before = h.app.session.revision();
+        h.frame(Vec::new());
+        h.click(h.widget("Live").expect("Live layout").center());
+        assert!(h.app.settings.live_cards);
+        h.click(h.widget("Studio").expect("Studio layout").center());
+        assert!(!h.app.settings.live_cards);
+        assert_eq!(h.app.canvas.selected, [h.id(0)]);
+        assert_eq!(before, h.app.session.revision());
+    }
+
+    #[test]
+    fn preview_grip_resizes_about_the_right_edge_and_resets() {
+        let mut h = Harness::new();
+        let card = h.app.canvas.covered.unwrap();
+        let grip = |r: Rect| r.left_bottom() + vec2(9.0, -9.0);
+        h.drag(grip(card), grip(card) + vec2(-60.0, 34.0));
+        let bigger = h.app.canvas.covered.unwrap();
+        assert!(bigger.width() > card.width() + 30.0, "{card:?} -> {bigger:?}");
+        assert!((bigger.right() - card.right()).abs() < 2.0);
+        h.click(grip(bigger));
+        h.click(grip(bigger));
+        h.frame(Vec::new());
+        assert!(h.app.canvas.preview_width.is_none());
+        assert_eq!(card.width(), h.app.canvas.covered.unwrap().width());
+    }
+
+    #[test]
+    fn return_hint_requires_every_node_to_be_hidden() {
+        let view = Rect::from_min_size(pos2(0., 0.), vec2(100., 100.));
+        let cards = [view.translate(vec2(300., 0.)), view.translate(vec2(90., 0.))];
+        let strips = [Rect::NOTHING; 2];
+        assert_eq!(offscreen_target(view, None, &[], &[]), None);
+        assert_eq!(offscreen_target(view, None, &cards, &strips), None);
+        assert_eq!(offscreen_target(view, Some(cards[1]), &cards, &strips), Some(1));
+        assert_eq!(offscreen_target(view.translate(vec2(-100., 0.)), None, &cards, &strips), Some(1));
+    }
+
+    #[test]
+    fn socket_rims_meet_the_card_edge_and_mirror_across_the_pin() {
+        let pin = pos2(100.0, 75.0);
+        let left = Socket { at: pin, output: false, selected: true, scale: 1.0 }.rim();
+        let right = Socket { at: pin, output: true, selected: false, scale: 1.0 }.rim();
+        assert_eq!(left.first().unwrap().x, pin.x);
+        assert_eq!(left.last().unwrap().x, pin.x);
+        assert!(left[left.len() / 2].x > pin.x + 8.0);
+        for (a, b) in left.iter().zip(right) {
+            assert_eq!(a.x + b.x, 2.0 * pin.x);
+            assert_eq!(a.y, b.y);
+        }
+    }
+
+    #[test]
+    fn live_fades_start_at_both_edges_and_keep_blur_inside_the_thumbnail() {
+        let r = Rect::from_min_size(pos2(24.0, 60.0), vec2(NODE_W, NODE_H));
+        let shade = live_shade(r, 1.0, CornerRadius::same(10), egui::Color32::BLACK);
+        assert!(shade.is_valid());
+        for edge in [r.top(), r.bottom()] {
+            let rows: Vec<_> = shade.vertices.iter().step_by(2).filter(|v| (v.pos.y - edge).abs() < r.height() * 0.5).collect();
+            assert_eq!(rows[0].pos.y, edge);
+            assert!(rows[0].color.a() > 200);
+            assert!(rows.windows(2).all(|pair| pair[0].color.a() > pair[1].color.a()));
+            assert_eq!(rows.last().unwrap().color.a(), 0);
+        }
+        let cell = Rect::from_min_size(pos2(0.25, 0.5), vec2(0.125, 0.125));
+        let blur = live_blur(&shade, r, egui::TextureId::default(), cell, cell, egui::Color32::WHITE);
+        assert!(blur.is_valid() && !blur.is_empty());
+        assert!(blur.vertices.iter().all(|v| cell.shrink(0.0001).contains(v.uv)));
+    }
+
+    #[test]
+    fn live_cards_keep_the_same_ports_and_resolve_bypass() {
+        let mut h = Harness::new();
+        h.app.settings.hide_preview = true;
+        h.app.settings.live_cards = true;
+        h.frame(Vec::new());
+        h.drag(h.port_at(0, 0, true), h.port_at(1, 0, false));
+        h.drag(h.port_at(1, 0, true), h.port_at(2, 0, false));
+        let input = |h: &Harness| {
+            let scene = h.scene();
+            let index = scene.nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
+            picture_input(scene, &first_inputs(scene, &index), 2)
+        };
+        assert_eq!(input(&h), Some(1));
+        h.click(power_button(h.node_at(1), 1.0).left_center() + vec2(10.0, 0.0));
+        assert_eq!(input(&h), Some(0));
+        h.click(power_button(h.node_at(0), 1.0).right_center() - vec2(10.0, 0.0));
+        assert_eq!(input(&h), None);
+        assert_eq!(h.wires().len(), 2);
+    }
+
+    #[test]
+    fn deck_tabs_keep_mappings_and_scene_controls() {
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.run("mapping.add", json!({"node":h.id(0), "param":"scale", "source":"kick"}));
+        h.frame(Vec::new());
+        h.click(h.widget("Modulations · 1").expect("modulation tab").center());
+        h.frame(Vec::new());
+        assert!(h.app.settings.deck_modulations);
+        assert!(h.widget("Connect").is_some());
+        let amount = h.widget("Amount").expect("route amount");
+        let before = h.scene().nodes[0].mappings[0].amount;
+        h.drag(amount.center(), amount.center() + vec2(20.0, 0.0));
+        assert_ne!(h.scene().nodes[0].mappings[0].amount, before);
+        h.app.run("edit.undo", json!({}));
+        assert_eq!(h.scene().nodes[0].mappings[0].amount, before);
+        h.frame(Vec::new());
+        h.click(h.widget("Scene").expect("scene tab").center());
+        assert!(!h.app.settings.deck_modulations);
+        assert_eq!(h.scene().nodes[0].mappings.len(), 1);
     }
 
     #[test]

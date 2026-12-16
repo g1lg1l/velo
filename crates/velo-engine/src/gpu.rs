@@ -1,5 +1,5 @@
 //! Shader nodes on the GPU: a pipeline per shader ([`Program`]), and a graph run as a chain of
-//! fullscreen passes ([`Runner`]): one texture per node, two for a feedback node (it reads the
+//! fullscreen passes ([`Runner`]): shared intermediate textures, two for a feedback node (it reads the
 //! one it wrote last frame), a black texture for unconnected inputs. A particle node keeps its
 //! particles in a buffer of its own: two compute steps move them, then a sprite each is added up.
 //! A Probe node's picture side reads a node's picture back as a color ([`Probe`]). A node with
@@ -229,6 +229,9 @@ struct RunNode {
     params: wgpu::Buffer,
     /// One texture, or two for feedback (written alternately).
     targets: Vec<wgpu::TextureView>,
+    /// A shared target is overwritten before the UI reads the graph. Capture its card first.
+    card: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    shared: bool,
     /// Each buffer's two pictures, drawn in turn: what it drew this frame and the frame before.
     buffers: Vec<[wgpu::TextureView; 2]>,
     /// A group for each pass (the buffers' first, the picture's last) and frame parity: the
@@ -265,12 +268,57 @@ struct Past {
     groups: [wgpu::BindGroup; 2],
 }
 
-/// A graph, ready to render frames: textures allocated, bind groups built. Nothing in
-/// [`Runner::render`] allocates or compiles.
 /// The most nodes of a graph whose cost is measured.
 pub const MAX_TIMED: usize = 96;
 
+/// Only compiled scenes can recycle targets: public runners let callers read any node.
+pub(crate) struct Targets {
+    pub keep: Vec<bool>,
+    pub half: Vec<bool>,
+}
+
+/// Each slot is live through the last consumer, including unused ports in a bind group.
+/// A back edge needs last frame's picture before its producer runs, so it never shares.
+fn target_slots(nodes: &[NodeSpec], order: &[usize], feedback: &[bool], policy: &Targets) -> Vec<usize> {
+    let mut at = vec![0; nodes.len()];
+    for (i, &n) in order.iter().enumerate() {
+        at[n] = i;
+    }
+    let mut last = at.clone();
+    let mut exclusive = feedback.to_vec();
+    for (i, node) in nodes.iter().enumerate() {
+        for &source in node.inputs.iter().flatten() {
+            exclusive[source] |= at[source] >= at[i];
+            last[source] = last[source].max(at[i]);
+        }
+    }
+    let mut slots = vec![0; nodes.len()];
+    let mut free = [Vec::new(), Vec::new()];
+    let mut release = vec![Vec::new(); nodes.len()];
+    let mut next = 0;
+    for (i, &n) in order.iter().enumerate() {
+        let scale = usize::from(policy.half[n]);
+        let reuse = if exclusive[n] { None } else { free[scale].pop() };
+        slots[n] = reuse.unwrap_or_else(|| {
+            next += 1;
+            next - 1
+        });
+        if !exclusive[n] && !policy.keep[n] {
+            release[last[n]].push((scale, slots[n]));
+        }
+        for &(scale, slot) in &release[i] {
+            free[scale].push(slot);
+        }
+    }
+    slots
+}
+
+/// A graph ready to render frames, with its textures allocated and bind groups built.
 pub struct Runner {
+    target_bytes: u64,
+    /// One backup only while a shared pass is rate-limited.
+    held: Option<(usize, wgpu::TextureView)>,
+    cards_due: bool,
     pub(crate) list_images: std::collections::HashMap<&'static str, usize>,
     size: [u32; 2],
     globals: wgpu::Buffer,
@@ -292,21 +340,41 @@ impl Runner {
     /// node as its `hap_alpha` (a Hap Q Alpha movie's alpha). Fails on a bad index, or on a cycle
     /// with no feedback node on it.
     pub fn new(device: &wgpu::Device, programs: &[Program], nodes: &[NodeSpec], media: &[(usize, wgpu::TextureView)], size: [u32; 2], wave: &wgpu::TextureView) -> Result<Self, String> {
+        Self::with_targets(device, programs, nodes, media, size, wave, None)
+    }
+
+    pub(crate) fn with_targets(device: &wgpu::Device, programs: &[Program], nodes: &[NodeSpec], media: &[(usize, wgpu::TextureView)], size: [u32; 2], wave: &wgpu::TextureView, policy: Option<Targets>) -> Result<Self, String> {
         let feedback: Vec<bool> = nodes.iter().map(|n| programs.get(n.program).is_some_and(|p| p.node.feedback)).collect();
         let order = topological(nodes, &feedback)?;
         let buffer = |label, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let globals = buffer("globals", (GLOBAL_FLOATS * 4) as u64);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let black = texture(device, [1, 1]);
-        let record = match nodes.iter().any(|n| programs.get(n.program).is_some_and(|p| p.node.history)) {
+        let slots = policy.as_ref().map_or_else(|| (0..nodes.len()).collect(), |p| target_slots(nodes, &order, &feedback, p));
+        let mut uses = vec![0; nodes.len()];
+        for &slot in &slots {
+            uses[slot] += 1;
+        }
+        let record = match uses.iter().any(|&count| count > 1) || nodes.iter().any(|n| programs.get(n.program).is_some_and(|p| p.node.history)) {
             true => Some(ShaderNode::parse(RECORD).and_then(|node| Program::new(device, node)).map_err(|e| format!("history: {e}"))?),
             false => None,
         };
         let no_params = buffer("params", 16);
         let mut targets = Vec::with_capacity(nodes.len());
-        for spec in nodes {
+        let mut pool = vec![None; nodes.len()];
+        let mut target_bytes = 0;
+        for (n, spec) in nodes.iter().enumerate() {
             let program = programs.get(spec.program).ok_or_else(|| format!("no program {}", spec.program))?;
-            targets.push((0..1 + usize::from(program.node.feedback)).map(|_| texture(device, size)).collect::<Vec<_>>());
+            let extent = if policy.as_ref().is_some_and(|p| p.half[n]) { size.map(|x| x.div_ceil(2)) } else { size };
+            let mut allocate = || {
+                target_bytes += u64::from(extent[0]) * u64::from(extent[1]) * 8;
+                texture(device, extent)
+            };
+            let mut views = vec![pool[slots[n]].get_or_insert_with(&mut allocate).clone()];
+            if program.node.feedback {
+                views.push(allocate());
+            }
+            targets.push(views);
         }
         // what node `n` shows after a frame of parity `p`
         let shown = |n: usize, p: usize| &targets[n][p % targets[n].len()];
@@ -405,12 +473,24 @@ impl Runner {
                 (buffer, points, groups)
             });
             let mesh = program.node.mesh.then(|| MeshState { color: multisampled(device, size, FORMAT), depth: multisampled(device, size, DEPTH), vertices: None });
-            run.push(RunNode { program: spec.program, params, targets: Vec::new(), buffers, groups, sim, alive: [PARTICLES.into(), PARTICLES.into()], mesh, past: past.map(|p| p.0) });
+            let shared = uses[slots[n]] > 1;
+            let card = record.as_ref().filter(|_| shared && n < crate::runtime::THUMBS.iter().product::<u32>() as usize).map(|record| {
+                let entries = [
+                    wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: no_params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(shown(n, 0)) },
+                ];
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("card"), layout: &record.layout, entries: &entries });
+                target_bytes += u64::from(crate::runtime::THUMB.iter().product::<u32>()) * 8;
+                (texture(device, crate::runtime::THUMB), group)
+            });
+            run.push(RunNode { shared, card, program: spec.program, params, targets: Vec::new(), buffers, groups, sim, alive: [PARTICLES.into(), PARTICLES.into()], mesh, past: past.map(|p| p.0) });
         }
         for (node, views) in run.iter_mut().zip(targets) {
             node.targets = views;
         }
-        Ok(Self { list_images: Default::default(), size, globals, nodes: run, inputs: nodes.iter().map(|n| n.inputs.clone()).collect(), order, frame: 0, record, sampler, black })
+        Ok(Self { target_bytes, held: None, cards_due: false, list_images: Default::default(), size, globals, nodes: run, inputs: nodes.iter().map(|n| n.inputs.clone()).collect(), order, frame: 0, record, sampler, black })
     }
 
     /// The file `node` reads as its first input from the next frame on (a Media List's slot
@@ -519,6 +599,45 @@ impl Runner {
         queue.write_buffer(&self.nodes[node].params, param as u64 * 16, &bytes);
     }
 
+    /// Unique color targets, cards and persistent shader state, before driver overhead.
+    pub fn picture_bytes(&self) -> u64 {
+        let pixels = |view: &wgpu::TextureView| {
+            let t = view.texture();
+            u64::from(t.width()) * u64::from(t.height())
+        };
+        let mut bytes = self.target_bytes;
+        for n in &self.nodes {
+            bytes += n.buffers.iter().flatten().map(pixels).sum::<u64>() * 8;
+            if let Some(p) = &n.past {
+                bytes += pixels(&p.frames[0]) * u64::from(HISTORY) * 8;
+            }
+            if let Some(m) = &n.mesh {
+                bytes += pixels(&m.color) * u64::from(MSAA) * 12;
+            }
+        }
+        bytes
+    }
+
+    pub(crate) fn prepare_frame(&mut self, device: &wgpu::Device, cards_due: bool, limited: Option<usize>) {
+        self.cards_due = cards_due;
+        let shared = limited.filter(|&n| self.nodes[n].shared);
+        if self.held.as_ref().map(|h| h.0) != shared {
+            self.held = shared.map(|n| {
+                let t = self.nodes[n].targets[0].texture();
+                (n, texture(device, [t.width(), t.height()]))
+            });
+        }
+    }
+
+    pub(crate) fn card(&self, n: usize) -> &wgpu::TextureView {
+        if let Some((i, view)) = &self.held
+            && *i == n
+        {
+            return view;
+        }
+        self.nodes[n].card.as_ref().map_or_else(|| self.output(n), |c| &c.0)
+    }
+
     /// Records one frame: every node, upstream first. `globals` are the `g` values after
     /// `resolution` (time, delta, frame…, see [`crate::GLOBALS`]); the resolution is filled in here.
     pub fn render(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, programs: &[Program], globals: &[f32]) {
@@ -542,12 +661,16 @@ impl Runner {
         queue.write_buffer(&self.globals, 0, &bytes);
         let parity = (self.frame % 2) as usize;
         for &n in &self.order {
-            if awake.is_some_and(|a| !a[n]) {
-                continue;
-            }
             let node = &self.nodes[n];
             let program = &programs[node.program];
             let target = &node.targets[parity % node.targets.len()];
+            let held = self.held.as_ref().filter(|h| h.0 == n).map(|h| h.1.texture());
+            if awake.is_some_and(|a| !a[n]) {
+                if let Some(t) = held {
+                    encoder.copy_texture_to_texture(t.as_image_copy(), target.texture().as_image_copy(), t.size());
+                }
+                continue;
+            }
             // a history: the first input into this frame's place in the ring, before the node reads it
             if let (Some(past), Some(record)) = (&node.past, &self.record) {
                 let head = (self.frame % u64::from(HISTORY)) as usize;
@@ -633,6 +756,18 @@ impl Runner {
                 }
                 (None, None) => pass.draw(0..3, 0..1),
             }
+            drop(pass);
+            if let Some(t) = held {
+                encoder.copy_texture_to_texture(target.texture().as_image_copy(), t.as_image_copy(), t.size());
+            }
+            if self.cards_due
+                && let (Some((view, group)), Some(record)) = (&node.card, &self.record)
+            {
+                let mut snapshot = crate::gpu::pass(encoder, Some("card"), view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+                snapshot.set_pipeline(&record.pipeline);
+                snapshot.set_bind_group(0, group, &[]);
+                snapshot.draw(0..3, 0..1);
+            }
         }
         self.frame += 1;
     }
@@ -697,7 +832,8 @@ impl Runner {
         }
     }
 
-    /// What `node` drew in the last frame rendered.
+    /// The rendered target. In compiled scenes only output and probe roots are retained
+    /// at full size after the frame. Standalone runners retain every node.
     pub fn output(&self, node: usize) -> &wgpu::TextureView {
         let n = &self.nodes[node];
         &n.targets[((self.frame + 1) % 2) as usize % n.targets.len()]
@@ -930,16 +1066,89 @@ mod tests {
 
     /// Reads a node's output back as raw half floats.
     fn read(device: &wgpu::Device, queue: &wgpu::Queue, runner: &Runner, node: usize) -> Vec<u16> {
-        let [w, h] = runner.size();
+        read_texture(device, queue, runner.output(node).texture())
+    }
+
+    fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u16> {
+        let (w, h) = (texture.width(), texture.height());
         let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(w * h * 8), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         let mut encoder = device.create_command_encoder(&Default::default());
         let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: None };
-        encoder.copy_texture_to_buffer(runner.output(node).texture().as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        encoder.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
         queue.submit([encoder.finish()]);
         buffer.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
         device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
         let data = buffer.slice(..).get_mapped_range().expect("mapped");
         data.as_chunks::<2>().0.iter().map(|c| u16::from_ne_bytes(*c)).collect()
+    }
+
+    #[test]
+    fn slots_keep_fanout_probes_and_back_edges_alive() {
+        let node = |inputs: &[usize]| NodeSpec { program: 0, inputs: inputs.iter().copied().map(Some).collect() };
+        let nodes = [node(&[]), node(&[0]), node(&[1]), node(&[2, 0]), node(&[3]), node(&[4])];
+        let policy = Targets { keep: vec![false, true, false, false, false, true], half: vec![false; 6] };
+        let slots = target_slots(&nodes, &[0, 1, 2, 3, 4, 5], &[false; 6], &policy);
+        assert!(slots[1..4].iter().all(|&s| s != slots[0]));
+        assert!(slots[2..].iter().all(|&s| s != slots[1]));
+        assert!(slots[4..].iter().any(|&s| slots[..3].contains(&s)));
+        let nodes = [node(&[2]), node(&[0]), node(&[1]), node(&[2]), node(&[3]), node(&[4])];
+        let slots = target_slots(&nodes, &[0, 1, 2, 3, 4, 5], &[true, false, false, false, false, false], &policy);
+        for n in [0, 2] {
+            assert_eq!(slots.iter().filter(|&&s| s == slots[n]).count(), 1);
+        }
+    }
+
+    #[test]
+    fn shared_targets_preserve_cards_held_frames_and_final_pixels() {
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let programs = [flat(&device, "1.0,0.0,0.0"), program(&device, "blur"), flat(&device, "0.0,0.0,1.0"), program(&device, "color")];
+        let nodes = [NodeSpec { program: 0, inputs: vec![] }, NodeSpec { program: 1, inputs: vec![Some(0)] }, NodeSpec { program: 2, inputs: vec![Some(1)] }, NodeSpec { program: 3, inputs: vec![Some(2)] }];
+        let size = [256, 144];
+        let wave = wave_texture(&device);
+        let mut original = Runner::new(&device, &programs, &nodes, &[], size, &wave).unwrap();
+        let create = |half| Runner::with_targets(&device, &programs, &nodes, &[], size, &wave, Some(Targets { keep: vec![false, false, false, true], half: vec![false, half, false, false] })).unwrap();
+        let mut shared = create(false);
+        let half = create(true);
+        assert_eq!(half.output(1).texture().width(), 128);
+        assert_eq!(half.output(3).texture().width(), 256);
+        assert!(shared.picture_bytes() < original.picture_bytes());
+        shared.prepare_frame(&device, true, Some(0));
+        for runner in [&mut original, &mut shared] {
+            for i in 0..nodes.len() {
+                runner.set_params(&queue, &programs, i, &[]);
+            }
+            draw(&device, &queue, runner, &programs, &[]);
+        }
+        assert_eq!(read(&device, &queue, &original, 3), read(&device, &queue, &shared, 3));
+        assert_eq!(read_texture(&device, &queue, shared.card(0).texture())[0], 0x3c00);
+        assert_eq!(read_texture(&device, &queue, shared.card(2).texture())[2], 0x3c00);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        shared.render_timed(&queue, &mut encoder, &programs, &[], None, Some(&[false, true, true, true]));
+        queue.submit([encoder.finish()]);
+        assert_eq!(read_texture(&device, &queue, shared.card(1).texture())[0], 0x3c00);
+    }
+
+    #[test]
+    fn native_pool_matches_an_unpooled_effect_chain_pixel_for_pixel() {
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu());
+        let programs: Vec<_> = ["gradient", "kaleido", "blur", "color", "transform", "feedback", "output"].iter().map(|name| program(&device, name)).collect();
+        let nodes: Vec<_> = (0..programs.len()).map(|i| NodeSpec { program: i, inputs: if i == 0 { vec![] } else { vec![Some(i - 1)] } }).collect();
+        let wave = wave_texture(&device);
+        let mut a = Runner::new(&device, &programs, &nodes, &[], [256, 144], &wave).unwrap();
+        let mut b = Runner::with_targets(&device, &programs, &nodes, &[], [256, 144], &wave, Some(Targets { keep: vec![false, false, false, false, false, false, true], half: vec![false; 7] })).unwrap();
+        for r in [&mut a, &mut b] {
+            for (i, p) in programs.iter().enumerate() {
+                r.set_params(&queue, &programs, i, &p.node.values(|_| None));
+            }
+        }
+        for tick in 0..4 {
+            for r in [&mut a, &mut b] {
+                draw(&device, &queue, r, &programs, &[tick as f32, 0.016, tick as f32, 16.0 / 9.0]);
+            }
+            let pixels = read(&device, &queue, &a, 6);
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[0] != 0));
+            assert_eq!(pixels, read(&device, &queue, &b, 6));
+        }
     }
 
     #[test]

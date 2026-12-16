@@ -175,7 +175,7 @@ impl Theme {
     }
 
     /// Ravune's neutral dark greys (the user's pick over pure black, 2026-10-29), 1-px borders,
-    /// one electric cyan.
+    /// one vivid purple.
     pub fn dark() -> Self {
         Self {
             name: "Velo Dark".into(),
@@ -189,7 +189,7 @@ impl Theme {
             fg_text: rgb(0xd6d6d6),
             // 4.7:1 on the cards (#2a2a2a), as small text needs
             fg_muted: rgb(0x969696),
-            accent: rgb(0x22d3ee),
+            accent: rgb(0xad46ff),
             select: rgb(0xc8c8c8),
             warn: rgb(0xf59e0b),
             error: rgb(0xef4444),
@@ -249,7 +249,7 @@ impl Theme {
             line: rgb(0xe4e4e7),
             fg_text: rgb(0x09090b),
             fg_muted: rgb(0x71717a),
-            accent: rgb(0x0891b2),
+            accent: rgb(0x8e24ce),
             select: rgb(0x18181b),
             warn: rgb(0xd97706),
             error: rgb(0xdc2626),

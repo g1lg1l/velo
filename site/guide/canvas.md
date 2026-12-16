@@ -20,9 +20,17 @@ The canvas is where you work: the selected scene's graph on an endless plane. It
 
 The zoom eases about the pointer, up to 8 times, and never further out than the view that shows every node. The zoom menu sits in the canvas's bottom right corner.
 
+Drag the floating preview to move it. Drag its lower left corner to resize it, or double-click that corner to return to automatic sizing. The small light beside **LIVE** follows the beat. Press <kbd>P</kbd> to hide or show the preview.
+
 ## Nodes
 
-A card has three parts: a header with its icon and name, its content (its picture, or a signal's curves and meters) and a footer with its kind, what moves it, and a chevron that drops its values down right on the canvas.
+Choose **Studio** or **Live** on the canvas toolbar. On narrow canvases use **Live node previews** in the zoom menu. This preference stays on your computer. The picture sent to the audience is unchanged.
+
+**Studio** shows the node's name, ON/OFF button, full-width picture, GPU time and measured fps. When GPU timing is available, a dot beside the fps compares this node's time to one output frame. Green means under half a frame, amber means at least half or an adaptively limited node, and red means a whole frame or more. At 60 fps one frame is 16.7 ms. The ½ mark means the node is updating every other frame.
+
+**Live** fills the card with a center crop of the picture. The edges soften behind the title and fps. Use the same ON/OFF button as in Studio. Select a node to see its GPU time. Signal nodes keep their meters in both views. The chevron opens parameters right on the canvas.
+
+Round ports sit in curved openings along the card's edge. A pulse travels toward the picture input, and signal cables flash on a rising signal. Nearby grid dots light up around nodes and cables and move as you drag. If all nodes leave the view, click the arrow preview to fit the graph. Click or drag in the minimap above the zoom control to navigate. Zoom out for a simpler view. **BYPASS** passes an effect's first input through, **OFF** turns a node off without a picture to pass through and **NO SIGNAL** marks a missing picture input.
 
 The groups in the node menu:
 

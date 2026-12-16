@@ -191,14 +191,13 @@ pub fn section<R: Default>(ui: &mut Ui, t: &Theme, icon: &str, title: &str, firs
 
 /// A section's title the width of its panel, its caret on the right turned as open as it is.
 fn section_title(ui: &mut Ui, t: &Theme, icon: &str, title: &str, open: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), t.text_md + 4.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), t.text_md + 8.0), Sense::click());
     let h = hover(ui, t, &resp);
     let color = Theme::mix(t.fg_muted, t.fg_text, h);
     let painter = ui.painter();
     let y = rect.center().y;
     icon_at(painter, pos2(rect.left() + 6.0, y), icon, 12.0, color);
-    let words = egui::WidgetText::from(RichText::new(sentence(title)).size(t.text_sm).color(color)).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
-    painter.galley(pos2(rect.left() + 18.0, y - words.size().y / 2.0), words, color);
+    fit_text(painter, pos2(rect.left() + 19.0, y), Align2::LEFT_CENTER, sentence(title), t.small(), color, (rect.width() - 38.0).max(0.0));
     icon_turned(painter, pos2(rect.right() - 6.0, y), crate::icons::CARET_DOWN, 12.0, color, -std::f32::consts::FRAC_PI_2 * (1.0 - open));
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, open > 0.5, title));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -881,39 +880,50 @@ pub fn segmented(ui: &mut Ui, t: &Theme, current: usize, labels: &[&str]) -> Opt
 /// [`segmented`], and the whole control's response (for a right-click menu on it).
 pub fn segmented_with(ui: &mut Ui, t: &Theme, current: usize, labels: &[&str]) -> (Option<usize>, Response) {
     let mut picked = None;
-    let measure = |font: &FontId, pad: f32| labels.iter().map(|l| ui.painter().layout_no_wrap(l.to_string(), font.clone(), t.fg_text).size().x + 2.0 * pad).collect::<Vec<f32>>();
-    let (mut font, mut widths) = (t.body(), measure(&t.body(), t.pad));
-    if widths.iter().sum::<f32>() + 4.0 > ui.available_width() {
-        (font, widths) = (t.small(), measure(&t.small(), t.gap + 2.0));
+    // Reserve the indicator in every segment so the text and dot share a center,
+    // and changing the selection never moves the surrounding controls.
+    let available = (ui.available_width() - 6.0).max(1.0);
+    let measure = |font: &FontId, extra: f32| labels.iter().map(|l| ui.painter().layout_no_wrap(l.to_string(), font.clone(), t.fg_text).size().x + extra).collect::<Vec<f32>>();
+    let (mut font, mut widths, mut marker) = (t.body(), measure(&t.body(), 32.0), 12.0);
+    if widths.iter().sum::<f32>() > available {
+        font = t.small();
+        widths = measure(&font, 24.0);
     }
-    let room = ui.available_width() - 4.0 - widths.iter().sum::<f32>();
-    if !ui.layout().is_horizontal() && room > 0.0 {
-        let more = room / widths.len().max(1) as f32;
+    if widths.iter().sum::<f32>() > available {
+        marker = 0.0;
+        widths = measure(&font, 14.0);
+    }
+    let total = widths.iter().sum::<f32>();
+    if total > available {
+        widths.iter_mut().for_each(|w| *w *= available / total);
+    } else if !ui.layout().is_horizontal() && available.is_finite() {
+        let more = (available - total) / widths.len().max(1) as f32;
         widths.iter_mut().for_each(|w| *w += more);
     }
-    let (rect, whole) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 4.0, t.control_h), Sense::hover());
-    let id = ui.scope_id().with(("segmented", labels));
+    let (rect, whole) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 6.0, t.control_h), Sense::hover());
+    let id = whole.id.with("segmented");
     let painter = ui.painter();
     // a quiet track, round at its ends; the choice sits on a pill a shade lighter, not a block
     // of the accent: the eye goes to the words, and to the dot beside the chosen ones
     let round = CornerRadius::same((rect.height() / 2.0) as u8);
     painter.rect_filled(rect, round, t.bg_field);
     let mut cells = Vec::with_capacity(labels.len());
-    let mut x = rect.left() + 2.0;
-    for (label, w) in labels.iter().zip(&widths) {
-        let cell = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(*w, rect.height() - 4.0));
-        cells.push((cell, ui.interact(cell, id.with(label), Sense::click())));
+    let mut x = rect.left() + 3.0;
+    for (index, w) in widths.iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(*w, rect.height() - 6.0));
+        cells.push((cell, ui.interact(cell, id.with(index), Sense::click())));
         x += w;
     }
     // the pill slides to the new choice like jelly: it reaches out the way it's going and
     // thins as it does, then gathers itself there
     if let Some((cell, _)) = cells.get(current) {
-        let cx = ui.ctx().animate_value_with_time(id.with("x"), cell.center().x, t.motion * 1.6);
+        let cx = ui.ctx().animate_value_with_time(id.with("x"), cell.center().x - rect.left(), t.motion * 1.6) + rect.left();
         let cw = ui.ctx().animate_value_with_time(id.with("w"), cell.width(), t.motion * 1.6);
         let ahead = cell.center().x - cx;
         let (reach, thin) = (ahead * 0.45, (ahead.abs() / rect.width().max(1.0)).min(1.0) * 0.3);
         let pill = Rect::from_min_max(pos2(cx - cw / 2.0 + reach.min(0.0), cell.top() + cell.height() * thin / 2.0), pos2(cx + cw / 2.0 + reach.max(0.0), cell.bottom() - cell.height() * thin / 2.0));
         let pill_round = CornerRadius::same((pill.height() / 2.0) as u8);
+        let pill = pill.intersect(rect.shrink(2.0));
         painter.rect_filled(pill, pill_round, Theme::mix(t.bg_field, t.fg_text, 0.15));
         painter.rect_stroke(pill, pill_round, Stroke::new(1.0, t.fg_text.gamma_multiply(0.10)), StrokeKind::Inside);
     }
@@ -925,10 +935,12 @@ pub fn segmented_with(ui: &mut Ui, t: &Theme, current: usize, labels: &[&str]) -
         let lit = ui.ctx().animate_bool_with_time(id.with(("on", i)), on, t.motion);
         let h = if on { 0.0 } else { hover(ui, t, resp) };
         let color = Theme::mix(Theme::mix(t.fg_muted, t.fg_text, 0.5 * h), t.fg_text, lit);
-        let words = painter.text(cell.center() + vec2(4.0 * lit, 0.0), Align2::CENTER_CENTER, *label, font.clone(), color);
-        // the dot that says which
-        if lit > 0.0 {
-            painter.circle_filled(pos2(words.left() - 7.0, cell.center().y), 2.5 * lit, t.accent);
+        let (words, cut) = fit_text(painter, cell.center() + vec2(marker * 0.5 * lit, 0.0), Align2::CENTER_CENTER, *label, font.clone(), color, cell.width() - marker - 8.0);
+        if cut {
+            resp.clone().on_hover_text(*label);
+        }
+        if marker > 0.0 && lit > 0.0 {
+            painter.circle_filled(pos2(words.left() - 8.0, cell.center().y), 2.5 * lit, t.accent);
         }
         focus_ring(ui, t, resp, (cell.height() / 2.0) as u8);
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));
@@ -958,15 +970,16 @@ pub fn row_sized(ui: &mut Ui, t: &Theme, id: Id, selected: bool, height: f32) ->
     let alpha = appear(ui, t, id, rect);
     let mut painter = ui.painter().clone();
     painter.multiply_opacity(alpha);
+    let rect = rect.shrink2(vec2(3.0, 1.0));
     if resp.hovered() && !selected {
-        painter.rect_filled(rect, CornerRadius::ZERO, Theme::mix(t.bg_panel, t.fg_text, 0.05));
+        painter.rect_filled(rect, t.radius_sm, Theme::mix(t.bg_panel, t.fg_text, 0.05));
     }
     if k > 0.0 {
-        painter.rect_filled(rect, CornerRadius::ZERO, Theme::mix(t.bg_panel, t.select, 0.12 * k));
-        painter.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), CornerRadius::ZERO, t.accent.gamma_multiply(k));
+        painter.rect_filled(rect, t.radius_sm, Theme::mix(t.bg_panel, t.select, 0.12 * k));
+        painter.rect_filled(Rect::from_min_size(rect.min + vec2(0., 5.), vec2(2.5, (rect.height() - 10.).max(1.))), t.radius_sm, t.accent.gamma_multiply(k));
     }
     if resp.has_focus() {
-        painter.rect_stroke(rect.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.0, t.select), StrokeKind::Inside);
+        painter.rect_stroke(rect.shrink(0.5), t.radius_sm, Stroke::new(1.0, t.select), StrokeKind::Inside);
     }
     resp
 }
@@ -1385,6 +1398,25 @@ pub fn popover_frame(ctx: &egui::Context, t: &Theme) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segmented_controls_keep_their_width_when_the_choice_changes() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let t = Theme::dark();
+        for width in [130.0, 220.0, 380.0] {
+            let mut first = None;
+            for current in [0, 1] {
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    let (_, group) = segmented_with(ui, &t, current, &["Scena", "Modulazioni · 12"]);
+                    assert!((group.rect.width() - width).abs() < 1.0);
+                    assert_eq!(*first.get_or_insert(group.rect), group.rect);
+                })
+                .drop_without_applying_deltas();
+            }
+        }
+    }
 
     #[test]
     fn capitals_read_in_sentence_case_with_acronyms_kept() {

@@ -98,7 +98,7 @@ Targets, measured on the reference machines.
 - **Overview.** Below 50% zoom, select a node to trace upstream and downstream connections or hover to read its name and update rate. Below 30%, category strips and icons replace labels. Enable Minimap in the zoom menu to see the viewport and selection in the graph.
 - **Inspector.** The selected node's parameters and what moves them; with nothing selected, the scene's launch settings. Docked on the right, beside the nodes when the canvas is split, or in a window of its own.
 - **AI panel (outermost right).** Closed until asked for (`Cmd+I`).
-- **The deck (bottom, the window's width).** What you play: the scene's variations, its eight macros, and every source as a live meter (levels as bars, hits as keys that flash). Drag a source onto any parameter to map it.
+- **The deck (bottom, the window's width).** Scene holds the variations and eight macros. Modulations shows connections, their amounts and live meters. Drag a source onto a parameter to map it.
 - **Status bar.** Notices on the left, Velo's load on the right.
 
 Each panel slides away with its toggle or key; `\` (or `|`, or `Cmd+\`) hides them all.

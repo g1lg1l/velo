@@ -964,6 +964,7 @@ impl Thread {
         let mut wave_bytes = [0u8; WAVE_COLUMNS * WAVE_ROWS * 16];
         let secs = |at: Instant| at.saturating_duration_since(start).as_secs_f64();
         let (mut last, mut last_preview, mut last_thumbs, mut frame) = (start, start, start, 0u64);
+        let mut card_turn = 0u64;
         let mut in_flight = std::collections::VecDeque::with_capacity(IN_FLIGHT + 1);
         // the edited graph's nodes timed, where the GPU has timestamps
         let timed = self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
@@ -1316,7 +1317,7 @@ impl Thread {
                 }
                 let set = timing.as_ref().filter(|x| time_now && *key == edit && x.key == edit).map(|x| &x.set);
                 // what nobody sees sleeps: a Switch's other inputs, a Blend's at no opacity, what
-                // doesn't reach the output. The edited graph's sleepers wake a frame in eight, for
+                // doesn't reach the output. The edited graph's sleepers wake every eighth thumbnail update for
                 // their cards, unless it's going out: a heavy one waking must never drop a frame
                 // of the show.
                 let mut awake = g.output.map(|out| {
@@ -1328,9 +1329,13 @@ impl Thread {
                     let mut awake = g.runner.needed(std::iter::once(out).chain(g.probes.iter().map(|p| p.node)), reads);
                     if *key == edit {
                         self.status.asleep.store(awake.iter().take(64).enumerate().filter(|(_, a)| !**a).fold(0, |bits, (n, _)| bits | 1 << n), Relaxed);
-                        if apart {
-                            for (n, a) in awake.iter_mut().enumerate() {
-                                *a |= (frame + n as u64).is_multiple_of(8);
+                        // Refresh dormant cards with their dependencies, since those
+                        // inputs may now share storage with another branch.
+                        if apart && now - last_thumbs >= THUMBS_EVERY {
+                            let roots = (0..awake.len()).filter(|&n| !awake[n] && (card_turn + n as u64).is_multiple_of(8));
+                            let extra = g.runner.needed(roots, reads);
+                            for (a, refresh) in awake.iter_mut().zip(extra) {
+                                *a |= refresh;
                             }
                         }
                     }
@@ -1339,6 +1344,7 @@ impl Thread {
                 if *key == edit && awake.is_none() {
                     self.status.asleep.store(0, Relaxed);
                 }
+                let mut hold = None;
                 if *key == edit {
                     let adaptive = self.status.adaptive.load(Relaxed) && *key == show.live && fading == 0 && timed;
                     if !adaptive {
@@ -1357,16 +1363,27 @@ impl Thread {
                             rates.skip = true;
                         }
                     }
+                    hold = rates.limited;
                     rates.count(g.runner.len(), awake.as_deref());
                     if now.duration_since(rates.since) >= Duration::from_millis(500) {
                         let elapsed = now.duration_since(rates.since);
                         if adaptive && awake.is_some() && self.status.costed.load(Relaxed) == edit {
                             let ms = |n: usize| f32::from_bits(self.status.costs.0[n].load(Relaxed));
                             let candidate = (0..g.runner.len().min(crate::gpu::MAX_TIMED))
-                                .filter(|&n| Some(n) != g.output && rates.draws[n] > 0 && g.runner.repeatable(n) && !g.media.iter().any(|m| m.node == n) && !g.probes.iter().any(|p| p.node == n) && !g.lists.iter().any(|l| l.node == n))
+                                .filter(|&n| {
+                                    Some(n) != g.output
+                                        && awake.as_ref().is_some_and(|mask| mask[n])
+                                        && g.runner.repeatable(n)
+                                        && !g.media.iter().any(|m| m.node == n)
+                                        && !g.probes.iter().any(|p| p.node == n)
+                                        && !g.lists.iter().any(|l| l.node == n)
+                                })
                                 .max_by(|&a, &b| ms(a).total_cmp(&ms(b)));
                             let total: f32 = (0..g.runner.len().min(crate::gpu::MAX_TIMED)).map(ms).sum();
                             rates.adjust(elapsed, budget, total, candidate.map(|n| (n, ms(n))));
+                            // Save the pass the frame before its first skip, and restore it
+                            // on the final skipped frame even if the limit just ended.
+                            hold = hold.or(rates.limited);
                         }
                         rates.publish(&self.status, edit, now);
                     }
@@ -1386,6 +1403,7 @@ impl Thread {
                         g.runner.write_param(&self.queue, p.node, i, [f32::from(u8::from(stopped)), 0.0, 0.0, 0.0]);
                     }
                 }
+                g.runner.prepare_frame(&self.device, *key == edit && now - last_thumbs >= THUMBS_EVERY, hold);
                 g.runner.render_timed(&self.queue, &mut encoder, &g.programs, &globals, set, awake.as_deref());
                 for p in &g.probes {
                     if let Some(crate::signal::Kind::Probe(s)) = g.signals.get(p.signal).map(|s| s.kind) {
@@ -1553,11 +1571,12 @@ impl Thread {
             {
                 thumbs_into = self.thumbs.free();
                 if let Some(i) = thumbs_into {
+                    card_turn += 1;
                     last_thumbs = now;
                     let drawn = g.runner.len().min((THUMBS[0] * THUMBS[1]) as usize);
                     let cells = (0..drawn).map(|n| {
                         let (col, row) = (n as u32 % THUMBS[0], n as u32 / THUMBS[0]);
-                        (g.runner.output(n), [(col * THUMB[0]) as f32, (row * THUMB[1]) as f32, THUMB[0] as f32, THUMB[1] as f32])
+                        (g.runner.card(n), [(col * THUMB[0]) as f32, (row * THUMB[1]) as f32, THUMB[0] as f32, THUMB[1] as f32])
                     });
                     thumb_blit.draw_cells(&self.device, &self.queue, &mut encoder, cells, &thumbs_view);
                     self.thumbs.copy_rows(&mut encoder, i, thumb_rows(drawn));

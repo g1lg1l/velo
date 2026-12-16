@@ -174,8 +174,8 @@ pub struct Chat {
     /// Send the draft next frame (`VELO_DEMO_CHAT`).
     pub send_now: bool,
     loaded: bool,
-    /// Rows of commands opened: (their conversation's `updated`, item index).
-    open: HashSet<(u64, usize)>,
+    /// Overrides to the default (expanded during work, folded afterwards).
+    toggled: HashSet<(u64, usize, bool)>,
     /// When the typed-in text last moved.
     typed: Option<Instant>,
     /// The prompt bar's height last frame: the conversation scrolls under it.
@@ -313,17 +313,22 @@ fn help(provider: Provider, problem: &str) -> Option<String> {
     None
 }
 
-/// Text with a light sweeping across it (RareUI's AI Status, AI Elements' Shimmer).
-fn shimmer(ui: &mut Ui, t: &Theme, text: &str) {
-    let mut job = LayoutJob::default();
-    let n = text.chars().count() as f32;
-    let at = (seconds() * 0.9).fract() as f32 * (n + 10.0) - 5.0;
-    for (i, c) in text.chars().enumerate() {
-        let k = (-((i as f32 - at) / 3.0).powi(2)).exp();
-        job.append(c.encode_utf8(&mut [0; 4]), 0.0, TextFormat::simple(FontId::proportional(t.text_sm), Theme::mix(t.fg_muted, t.fg_text, k)));
+fn clock_label(ui: &Ui, t: &Theme, at: Pos2, elapsed: u64) -> f32 {
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    ui.painter().text(at, Align2::RIGHT_CENTER, format!("{}:{:02}", elapsed / 60, elapsed % 60), Theme::mono(t.text_sm), t.fg_muted).left() - t.pad
+}
+
+// Sweep a narrow highlight over the existing glyphs without laying out a new font job per frame.
+fn shimmer(ui: &Ui, t: &Theme, at: Pos2, right: f32, text: &str) {
+    let (words, _) = kit::fit_text(ui.painter(), at, Align2::LEFT_CENTER, text, t.body(), t.fg_muted, right - at.x);
+    if t.motion > 0.0 && ui.is_rect_visible(words) {
+        let x = words.left() - 24.0 + (seconds() * 0.6).fract() as f32 * (words.width() + 48.0);
+        for (width, intensity) in [(42.0, 0.25), (24.0, 0.5), (10.0, 0.9)] {
+            let clip = Rect::from_center_size(pos2(x, at.y), vec2(width, words.height() + 4.0));
+            kit::fit_text(&ui.painter_at(clip), at, Align2::LEFT_CENTER, text, t.body(), t.fg_text.gamma_multiply(intensity), right - at.x);
+        }
+        kit::animate(ui.ctx());
     }
-    ui.label(job);
-    ui.ctx().request_repaint();
 }
 
 impl Conversation {
@@ -893,7 +898,7 @@ impl App {
         let changed = self.chat.chats[current].after.as_ref().is_some_and(|a| *a == self.session.project);
         let project = &self.session.project;
         let c = &mut self.chat.chats[current];
-        let open = &mut self.chat.open;
+        let toggled = &mut self.chat.toggled;
         let last_end = c.items.iter().rposition(|i| matches!(i, Item::End { .. }));
         let last_message = c.last_message();
         let retry = c.retry().cloned();
@@ -952,26 +957,30 @@ impl App {
                     }
                 }
                 Item::Steps(steps) => {
-                    // a row (AI Elements' Tool), and the commands under it when open
-                    let key = (c.updated, n);
-                    let is_open = open.contains(&key);
-                    if steps_row(ui, t, steps, is_open, project).clicked() {
-                        if is_open {
-                            open.remove(&key);
-                        } else {
-                            open.insert(key);
+                    let live = c.run.is_some() && n + 1 == count;
+                    let elapsed = c.started.filter(|_| live).map(|start| start.elapsed().as_secs());
+                    let key = (c.updated, n, live);
+                    let id = ui.scope_id().with(("steps", current, n, steps.first().map(|s| &s.id)));
+                    let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, live);
+                    fold.set_open(live ^ toggled.contains(&key));
+                    let progress = fold.openness(ui.ctx());
+                    if steps_row(ui, t, steps, progress, project, elapsed).clicked() {
+                        if !toggled.insert(key) {
+                            toggled.remove(&key);
                         }
+                        fold.toggle(ui);
                     }
-                    if is_open {
-                        let list = Frame::new().inner_margin(egui::Margin { left: 18, right: 4, top: 0, bottom: 2 }).show(ui, |ui| {
+                    fold.show_body_unindented(ui, |ui| {
+                        ui.set_opacity(progress);
+                        let list = Frame::new().inner_margin(egui::Margin { left: 25, right: 4, top: 0, bottom: 2 }).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             for step in steps.iter() {
                                 step_line(ui, t, step, project);
                             }
                         });
                         let rect = list.response.rect;
-                        ui.painter().vline(rect.left() + 9.0, rect.y_range(), Stroke::new(1.0, t.line));
-                    }
+                        ui.painter().vline(rect.left() + 16.0, rect.y_range(), Stroke::new(1.0, Theme::mix(t.line, t.accent, if live { 0.4 } else { 0.0 })));
+                    });
                 }
                 Item::Problem(text) => {
                     let last = last_message.is_some_and(|m| n > m);
@@ -1033,25 +1042,14 @@ impl App {
             heights.1.resize(heights.1.len().max(n + 1), 0.0);
             heights.1[n] = ui.cursor().top() - top;
         }
-        // a reply on its way: the orb, what it's doing, for how long (RareUI's AI Status)
-        if c.run.is_some() {
-            let doing = match c.running_step() {
-                Some(s) if s.label.starts_with("snapshot") => tr!("Looking at the preview").to_string(),
-                Some(s) if s.label == "listen" => tr!("Listening").to_string(),
-                Some(s) if s.label.starts_with("generate image") || s.label.starts_with("generation status") => tr!("Asking for pictures").to_string(),
-                Some(s) if !s.label.split(' ').next().is_some_and(|w| w.contains('.')) => tr!("Reading the project").to_string(),
-                Some(s) => tr!("Building · {}", s.label.split_whitespace().next().unwrap_or("")),
-                None => tr!("Thinking").to_string(),
-            };
+        // A tool group has its own live header. Keep a single clock between groups.
+        if c.run.is_some() && !matches!(c.items.last(), Some(Item::Steps(_))) {
             let elapsed = c.started.map_or(0, |s| s.elapsed().as_secs());
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                orb::paint(ui.painter(), rect.center(), 24.0, state, seconds(), t.accent);
-                shimmer(ui, t, &format!("{doing}…"));
-                ui.label(RichText::new(format!("{elapsed}s")).font(Theme::mono(t.text_xs)).color(t.fg_muted));
-            });
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+            ui.painter().rect_filled(rect, t.radius_md, Theme::mix(t.bg_panel, t.accent, 0.045));
+            paint_state(ui, t, rect.left_center() + vec2(16.0, 0.0), StepState::Running);
+            let right = clock_label(ui, t, rect.right_center() - vec2(12.0, 0.0), elapsed);
+            shimmer(ui, t, rect.left_center() + vec2(32.0, 0.0), right, tr!("Thinking"));
         }
         if typing {
             ui.ctx().request_repaint();
@@ -1293,7 +1291,7 @@ impl App {
         let id = egui::Id::unique("chat-prompt");
         let focused = ui.ctx().memory(|m| m.has_focus(id));
         let glow = ui.ctx().animate_bool_with_time(id.with("glow"), focused, t.motion);
-        let stroke = Stroke::new(1.0, Theme::mix(t.line, t.accent, glow));
+        let stroke = Stroke::new(1.0, Theme::mix(Theme::mix(t.line, t.fg_muted, 0.2), t.accent, glow * 0.78));
         let pasted: Vec<std::sync::Arc<egui::ColorImage>> = if focused { ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PasteImage(p) = e { Some(p.clone()) } else { None }).collect()) } else { Vec::new() };
         // egui-winit pastes only text or a picture and keeps the key press, so a V let go of with
         // no press seen was a paste: files copied in a file manager are read here
@@ -1320,7 +1318,7 @@ impl App {
             (self.chat.chats[self.chat.current].context, limits)
         });
         let (mut clicked, mut enter, mut attach, mut remove) = (false, false, false, None);
-        let frame = Frame::new().fill(t.bg_card).stroke(stroke).corner_radius(CornerRadius::same(16)).inner_margin(egui::Margin { left: 14, right: 10, top: 12, bottom: 10 }).show(ui, |ui| {
+        let frame = Frame::new().fill(t.bg_card).stroke(stroke).corner_radius(t.radius_md).inner_margin(egui::Margin { left: 5, right: 7, top: 13, bottom: 5 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !thumbs.is_empty() {
                 ui.horizontal_wrapped(|ui| {
@@ -1344,21 +1342,38 @@ impl App {
                 ui.add_space(4.0);
             }
             // as tall as its text, up to a point, then it scrolls
-            let edit =
-                egui::TextEdit::multiline(&mut self.chat.draft).id(id).frame(Frame::NONE).hint_text(tr!("Describe a visual…")).desired_rows(2).desired_width(f32::INFINITY).return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
+            let edit = egui::TextEdit::multiline(&mut self.chat.draft)
+                .id(id)
+                .frame(Frame::NONE)
+                .margin(egui::Margin::symmetric(9, 2))
+                .hint_text(RichText::new(tr!("Describe a visual…")).color(t.fg_muted))
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
             let r = egui::ScrollArea::vertical().id_salt("chat-draft").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| ui.add(edit)).inner;
             if std::mem::take(&mut self.chat.focus) {
                 r.request_focus();
             }
             enter = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
-            // under the words: pictures, who answers, how long it thinks; send at the far end
+            ui.add_space(8.0);
+            let effort = (provider != Provider::Local).then(|| effort_name(&self.settings.ai.effort));
+            let effort_w = effort.map_or(0.0, |e| bar_width(ui, t, e, true, false) + 4.0);
+            // Give account limits a separate line when they'd squeeze the model picker.
+            let mut gauge_w = gauge.as_ref().map_or(0.0, |(context, limits)| gauge_width(ui, t, *context, limits));
+            if gauge_w > 0.0 && ui.available_width() < 194.0 + effort_w + gauge_w {
+                if let Some((context, limits)) = &gauge {
+                    ui.horizontal(|ui| usage_gauge(ui, t, *context, limits));
+                }
+                gauge_w = 0.0;
+                ui.add_space(t.gap);
+            }
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                attach = kit::icon_button(ui, t, icons::PLUS, tr!("Attach pictures (or drop or paste them)"), false).clicked();
-                let effort = (self.settings.ai.provider != Provider::Local).then(|| effort_name(&self.settings.ai.effort));
-                let effort_w = effort.map_or(0.0, |e| bar_width(ui, t, e, true, false) + 4.0);
-                // the context's gauge takes its room by the send button
-                let gauge_w = gauge.as_ref().map_or(0.0, |(context, limits)| gauge_width(ui, t, *context, limits));
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let (add, button) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                let hover = kit::hover(ui, t, &button);
+                ui.painter().rect_filled(add, t.radius_sm, t.bg_control.gamma_multiply(hover));
+                kit::icon_at(ui.painter(), add.center(), icons::PLUS, 14.0, Theme::mix(t.fg_muted, t.fg_text, hover));
+                attach = button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("Attach pictures (or drop or paste them)")).clicked();
                 self.provider_menu(ui, t, effort_w + gauge_w);
                 if let Some(effort) = effort {
                     self.effort_menu(ui, t, effort);
@@ -1367,18 +1382,19 @@ impl App {
                     // one round button: an arrow to send, a square to stop
                     let (rect, b) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                     let ready = running || !self.chat.draft.trim().is_empty();
-                    let fill = if ready { t.accent } else { t.bg_control };
+                    let active = ui.ctx().animate_bool_with_time(id.with("ready"), ready, t.motion);
+                    let fill = Theme::mix(t.bg_control, t.accent, active);
                     let ink = if ready { t.bg_base } else { t.fg_muted };
                     let k = kit::hover(ui, t, &b);
                     let c = rect.center();
-                    ui.painter().circle_filled(c, 14.0, fill.gamma_multiply(1.0 - 0.15 * k));
+                    ui.painter().circle_filled(c, 14.0 + active * k, fill.gamma_multiply(1.0 - 0.12 * k));
                     if running {
                         ui.painter().rect_filled(Rect::from_center_size(c, vec2(9.0, 9.0)), 2, ink);
                     } else {
                         arrow(ui.painter(), c, ink, false);
                     }
-                    clicked = b.on_hover_text(if running { tr!("Stop") } else { tr!("Send (Enter)") }).clicked();
-                    if let Some((context, limits)) = &gauge {
+                    clicked = ready && b.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if running { tr!("Stop") } else { tr!("Send (Enter)") }).clicked();
+                    if let Some((context, limits)) = gauge.as_ref().filter(|_| gauge_w > 0.0) {
                         ui.add_space(6.0);
                         usage_gauge(ui, t, *context, limits);
                         ui.add_space(6.0);
@@ -1390,9 +1406,9 @@ impl App {
         let box_rect = frame.response.rect;
         self.chat.composer = Some(box_rect);
         let pointer = ui.ctx().pointer_hover_pos().filter(|p| box_rect.contains(*p));
-        let lit = ui.ctx().animate_bool_with_time(id.with("beam"), pointer.is_some(), 0.6);
-        let off = ui.ctx().animate_bool_with_time(id.with("beam-off"), focused, 0.3);
-        let strength = (0.7 + 0.3 * lit) * (1.0 - off);
+        let lit = ui.ctx().animate_bool_with_time(id.with("beam"), pointer.is_some(), t.motion * 2.0);
+        let off = ui.ctx().animate_bool_with_time(id.with("beam-off"), focused, t.motion);
+        let strength = if t.motion > 0.0 { 0.65 * lit * (1.0 - off) } else { 0.0 };
         if strength > 0.0 {
             let (dt, key) = (ui.input(|i| i.stable_dt).min(0.1), id.with("beam-turn"));
             let was: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
@@ -1406,7 +1422,7 @@ impl App {
                 None => was + dt * std::f32::consts::TAU / 1.96,
             };
             ui.data_mut(|d| d.insert_temp(key, turn));
-            beam(ui.painter(), box_rect, 16.0, strength, turn);
+            beam(ui.painter(), box_rect, f32::from(t.radius_md), strength, turn);
             kit::animate(ui.ctx());
         }
         if let Some(i) = remove {
@@ -1449,7 +1465,7 @@ impl App {
             Some(Err(_)) => t.error,
             None => t.fg_muted,
         };
-        let room = ui.available_width() - beside - t.control_h - t.gap;
+        let room = ui.available_width() - beside - t.control_h - 2.0 * t.gap;
         // the model when one is picked, else who answers with its own
         let provider = self.settings.ai.provider;
         let shown = match provider.model(&mut self.settings.ai).trim() {
@@ -1476,8 +1492,10 @@ impl App {
             }
             self.chat_work(ui.ctx(), || News::Found(ai::detect()));
         }
-        egui::Popup::menu(&r).width(320.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            Frame::new().inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| ui.with_layout(Layout::top_down(Align::Min), |ui| self.provider_menu_ui(ui, t)));
+        let bar = self.chat.composer.unwrap_or(r.rect);
+        composer_menu(&r, t, bar, |ui| {
+            let room = (bar.top() - ui.ctx().content_rect().top() - 42.0).max(96.0);
+            egui::ScrollArea::vertical().id_salt("provider").max_height(room).auto_shrink([false, true]).show(ui, |ui| self.provider_menu_ui(ui, t));
         });
     }
 
@@ -1488,7 +1506,7 @@ impl App {
         let at = ai::EFFORTS.iter().position(|e| *e == self.settings.ai.effort).unwrap_or(2);
         let mut picked = None;
         // over the box, from its left edge, as it sits at the bottom of the panel
-        egui::Popup::menu(&r).anchor(self.chat.composer.unwrap_or(r.rect)).align(egui::RectAlign::TOP_START).gap(8.0).width(250.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        composer_menu(&r, t, self.chat.composer.unwrap_or(r.rect), |ui| {
             Frame::new().inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr!("Effort")).color(t.fg_muted));
@@ -1514,7 +1532,7 @@ impl App {
 
     fn provider_menu_ui(&mut self, ui: &mut Ui, t: &Theme) {
         let ctx = ui.ctx().clone();
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = 5.0;
         kit::caps(ui, t, tr!("WHO ANSWERS"));
         for provider in Provider::ALL {
             let (note, dot) = match self.chat.check(provider) {
@@ -1540,17 +1558,11 @@ impl App {
             Provider::Codex => (self.chat.codex_models.clone(), Some(tr!("Codex's default"))),
             Provider::Local => (self.chat.models.as_ref().and_then(|m| m.as_ref().ok()).into_iter().flatten().map(|m| (m.clone(), m.clone())).collect(), None),
         };
-        match (provider, &self.chat.models) {
-            (Provider::Local, None) => {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(12.0));
-                    ui.label(RichText::new(tr!("Asking for its models…")).small().color(t.fg_muted));
-                });
-            }
-            (Provider::Local, Some(Err(e))) => {
-                ui.add(Label::new(small(t, e).color(t.error)).wrap());
-            }
-            _ => {}
+        if let (Provider::Local, None) = (provider, &self.chat.models) {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0));
+                ui.label(RichText::new(tr!("Asking for its models…")).small().color(t.fg_muted));
+            });
         }
         // the models in a menu of their own beside this one, a search on top when the list is long
         let current = provider.model(&mut self.settings.ai).trim().to_string();
@@ -1630,14 +1642,14 @@ impl App {
         kit::caps(ui, t, tr!("CONNECT"));
         let current = ai::preset(&self.settings.ai.endpoint);
         let mut pick = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        let shown = current.map_or_else(|| self.settings.ai.endpoint.clone(), |i| ai::PRESETS[i].0.to_string());
+        egui::ComboBox::from_id_salt("service").width(ui.available_width()).selected_text(shown).truncate().show_ui(ui, |ui| {
             for (i, (name, endpoint, _)) in ai::PRESETS.iter().enumerate() {
                 let running = self.chat.found.as_ref().is_some_and(|f| f.iter().any(|(j, _)| *j == i));
                 let label = if running { format!("● {name}") } else { name.to_string() };
-                let r = ui.add(egui::Button::selectable(current == Some(i), RichText::new(label).small().color(if running { Theme::TONE_DONE } else { t.fg_text })));
-                if r.on_hover_text(if running { tr!("Running on this computer") } else { endpoint }).clicked() {
+                if kit::menu_tick(ui, t, current == Some(i), &label).on_hover_text(if running { tr!("Running on this computer") } else { endpoint }).clicked() {
                     pick = Some(i);
+                    ui.close();
                 }
             }
         });
@@ -1666,7 +1678,7 @@ impl App {
             } else {
                 tr!("Load the model with {}K of context or more: Velo's instructions and tools alone take about {}K, and a smaller one is cut without a word.", wanted, ai::context_floor().div_ceil(1024))
             };
-            ui.label(RichText::new(how).small().color(t.fg_muted));
+            ui.add(Label::new(small(t, how).color(t.fg_muted)).wrap());
             return;
         }
         ui.horizontal(|ui| {
@@ -1873,32 +1885,51 @@ fn effort_name(effort: &str) -> &'static str {
 }
 
 /// How wide a [`bar_button`] with this text is: an icon or a dot before it, a caret after.
+fn composer_menu(r: &egui::Response, t: &Theme, bar: Rect, body: impl FnOnce(&mut Ui)) {
+    let frame = Frame::popup(&r.ctx.global_style()).inner_margin(10).corner_radius(t.radius_md);
+    let width = (bar.width() - frame.total_margin().sum().x).max(1.0);
+    egui::Popup::menu(r).anchor(bar).align(egui::RectAlign::TOP_START).align_alternatives(&[]).gap(8.0).width(bar.width()).frame(frame).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_width(width);
+        ui.with_layout(Layout::top_down(Align::Min), body);
+    });
+}
+
 fn bar_width(ui: &Ui, t: &Theme, text: &str, icon: bool, caret: bool) -> f32 {
-    ui.painter().layout_no_wrap(text.to_string(), t.small(), t.fg_text).size().x + if icon { 28.0 } else { 20.0 } + if caret { 24.0 } else { 10.0 }
+    ui.painter().layout_no_wrap(text.to_string(), t.small(), t.fg_text).size().x + if icon { 23.0 } else { 16.0 } + if caret { 20.0 } else { 7.0 }
 }
 
 /// A button of the row under the box (who answers, the effort): an icon, or a dot when Velo
 /// knows whether that AI is ready, its text, a caret when it opens a list; lit while hovered or
 /// open, sunk while pressed, as the app's buttons are. At most `room` wide.
 fn bar_button(ui: &mut Ui, t: &Theme, icon: Option<&str>, dot: Option<Color32>, text: &str, caret: bool, room: f32) -> egui::Response {
-    let (lead, tail) = (if icon.is_some() { 28.0 } else { 20.0 }, if caret { 24.0 } else { 10.0 });
-    let (rect, r) = ui.allocate_exact_size(vec2(bar_width(ui, t, text, icon.is_some(), caret).min(room.max(60.0)), t.control_h), Sense::click());
+    let (lead, tail) = (if icon.is_some() { 23.0 } else { 16.0 }, if caret { 20.0 } else { 7.0 });
+    let (rect, r) = ui.allocate_exact_size(vec2(bar_width(ui, t, text, icon.is_some(), caret).min(room.max(54.0)), 24.0), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r));
     let k = kit::hover(ui, t, &r).max(if open { 1.0 } else { 0.0 });
     let shape = if r.is_pointer_button_down_on() { rect.shrink(1.0) } else { rect };
     let painter = ui.painter();
-    if k > 0.0 {
-        painter.rect_filled(shape, t.radius_sm, t.bg_control.gamma_multiply(k));
+    painter.rect_filled(shape, t.radius_sm, t.bg_control.gamma_multiply(k));
+    if icon.is_some() && text == effort_name("max") {
+        let phase = if t.motion > 0.0 { (seconds() * 0.38).fract() as f32 } else { 0.5 };
+        painter.rect_filled(shape, t.radius_sm, t.accent.gamma_multiply(0.10));
+        if t.motion > 0.0 {
+            let x = shape.left() - 12.0 + phase * (shape.width() + 24.0);
+            for w in [24.0, 16.0, 8.0] {
+                painter.with_clip_rect(Rect::from_center_size(pos2(x, shape.center().y), vec2(w, shape.height()))).rect_filled(shape, t.radius_sm, t.accent.gamma_multiply(0.085));
+            }
+            kit::animate(ui.ctx());
+        }
     }
-    let (y, ink) = (shape.center().y, Theme::mix(t.fg_muted, t.fg_text, k));
+    let (y, ink) = (shape.center().y, Theme::mix(t.fg_muted, t.fg_text, 0.75 + 0.25 * k));
     if let Some(icon) = icon {
-        kit::icon_at(painter, pos2(shape.left() + 15.0, y), icon, 15.0, ink);
+        kit::icon_at(painter, pos2(shape.left() + 12.0, y), icon, 13.0, ink);
     } else if let Some(dot) = dot {
-        painter.circle_filled(pos2(shape.left() + 11.0, y), 3.0, dot);
+        painter.circle_filled(pos2(shape.left() + 8.0, y), 2.5, dot);
     }
     kit::fit_text(painter, pos2(shape.left() + lead, y), Align2::LEFT_CENTER, text, t.small(), ink, shape.width() - lead - tail);
     if caret {
-        kit::icon_at(painter, pos2(shape.right() - 11.0, y), icons::CARET_DOWN, 11.0, ink);
+        let turn = ui.ctx().animate_bool_with_time(r.id.with("turn"), open, t.motion);
+        kit::icon_turned(painter, pos2(shape.right() - 11.0, y), icons::CARET_DOWN, 11.0, ink, std::f32::consts::PI * turn);
     }
     kit::focus_ring(ui, t, &r, t.radius_sm);
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1912,13 +1943,12 @@ fn stops(ui: &mut Ui, t: &Theme, n: usize, at: usize) -> Option<usize> {
     let x = |i: usize| inner.left() + inner.width() * i as f32 / (n - 1) as f32;
     let (painter, y) = (ui.painter(), rect.center().y);
     painter.rect_filled(rect, 14.0, t.bg_control);
-    // lit up to the handle
-    painter.rect_filled(Rect::from_min_max(rect.min, pos2(x(at) + 6.0, rect.max.y)), 14.0, Theme::mix(t.bg_control, t.fg_text, 0.1));
+    let selected = inner.left() + ui.ctx().animate_value_with_time(r.id.with("effort"), x(at) - inner.left(), t.motion);
     for i in (0..n).filter(|i| *i != at) {
         painter.circle_filled(pos2(x(i), y), 2.0, t.fg_muted);
     }
     let k = kit::hover(ui, t, &r);
-    painter.rect_filled(Rect::from_center_size(pos2(x(at), y), vec2(12.0, 24.0)), 6.0, Theme::mix(t.fg_text.gamma_multiply(0.85), t.fg_text, k));
+    painter.circle(pos2(selected, y), 6.0 + k, t.fg_text, Stroke::new(2.0, t.accent));
     let to = r.interact_pointer_pos().filter(|_| r.clicked() || r.dragged()).map(|p| ((p.x - inner.left()) / inner.width() * (n - 1) as f32).round().clamp(0.0, (n - 1) as f32) as usize);
     r.on_hover_cursor(egui::CursorIcon::PointingHand);
     to.filter(|i| *i != at)
@@ -2201,7 +2231,7 @@ fn quiet(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str) -> egui::Respo
 
 /// A reply's commands as one row (AI Elements' Tool, closed): their state, how many, the
 /// latest as people say it, and a caret that opens the list.
-fn steps_row(ui: &mut Ui, t: &Theme, steps: &[Step], open: bool, project: &Project) -> egui::Response {
+fn steps_row(ui: &mut Ui, t: &Theme, steps: &[Step], progress: f32, project: &Project, elapsed: Option<u64>) -> egui::Response {
     let failed = steps.iter().filter(|s| s.state == StepState::Failed).count();
     let state = if failed > 0 {
         StepState::Failed
@@ -2210,17 +2240,22 @@ fn steps_row(ui: &mut Ui, t: &Theme, steps: &[Step], open: bool, project: &Proje
     } else {
         StepState::Done
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let k = kit::hover(ui, t, &resp);
-    if k > 0.0 {
-        ui.painter().rect_filled(rect, t.radius_md, Theme::mix(t.bg_panel, t.fg_text, 0.04 * k));
-    }
-    let y = rect.center().y;
-    paint_state(ui, t, pos2(rect.left() + 16.0, y), state);
     let painter = ui.painter();
+    let live = elapsed.is_some();
+    let tint = if live { t.accent } else { t.fg_text };
+    painter.rect_filled(rect, t.radius_md, Theme::mix(t.bg_panel, tint, 0.045 + 0.045 * k));
+    let y = rect.center().y;
+    paint_state(ui, t, pos2(rect.left() + 16.0, y), if live && failed == 0 { StepState::Running } else { state });
     let count = if steps.len() == 1 { tr!("1 step").to_string() } else { tr!("{} steps", steps.len()) };
-    let (said, _) = kit::fit_text(painter, pos2(rect.left() + 32.0, y), Align2::LEFT_CENTER, count, t.small(), t.fg_text, rect.width() - 70.0);
-    let mut x = said.right() + 8.0;
+    let end = rect.right_center() - vec2(29.0, 0.0);
+    let right = elapsed.map_or(end.x, |s| clock_label(ui, t, end, s));
+    let mut x = rect.left() + 32.0;
+    if !live || failed > 0 {
+        let (said, _) = kit::fit_text(painter, pos2(x, y), Align2::LEFT_CENTER, count, t.small(), t.fg_text, right - x);
+        x = said.right() + 8.0;
+    }
     // the ones that failed, on a red chip
     if failed > 0 {
         let galley = painter.layout_no_wrap(tr!("{} failed", failed), FontId::proportional(t.text_xs), t.error);
@@ -2229,13 +2264,24 @@ fn steps_row(ui: &mut Ui, t: &Theme, steps: &[Step], open: bool, project: &Proje
         painter.galley(chip.min + vec2(6.0, 2.0), galley, t.error);
         x = chip.right() + 8.0;
     }
-    // the latest command, as people say it, as far as it fits
-    if let Some(last) = steps.last() {
-        let (title, detail) = describe(&last.label, project);
-        let line = if detail.is_empty() { title } else { format!("{title} · {detail}") };
-        kit::fit_text(painter, pos2(x, y), Align2::LEFT_CENTER, &line, FontId::proportional(t.text_xs + 0.5), t.fg_muted, rect.right() - 26.0 - x);
+    if right - x > 24.0 {
+        if live {
+            let doing = match steps.iter().rev().find(|s| s.state == StepState::Running) {
+                Some(s) if s.label.starts_with("snapshot") => tr!("Looking at the preview").to_string(),
+                Some(s) if s.label == "listen" => tr!("Listening").to_string(),
+                Some(s) if s.label.starts_with("generate image") || s.label.starts_with("generation status") => tr!("Asking for pictures").to_string(),
+                Some(s) if !s.label.split(' ').next().is_some_and(|w| w.contains('.')) => tr!("Reading the project").to_string(),
+                Some(s) => tr!("Building · {}", describe(&s.label, project).0),
+                None => tr!("Thinking").to_string(),
+            };
+            shimmer(ui, t, pos2(x, y), right, &doing);
+        } else if let Some(last) = steps.last() {
+            let (title, detail) = describe(&last.label, project);
+            let line = if detail.is_empty() { title } else { format!("{title} · {detail}") };
+            kit::fit_text(painter, pos2(x, y), Align2::LEFT_CENTER, &line, t.small(), t.fg_muted, right - x);
+        }
     }
-    kit::icon_turned(painter, pos2(rect.right() - 14.0, y), icons::CARET_DOWN, 12.0, Theme::mix(t.fg_muted, t.fg_text, k), if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 });
+    kit::icon_turned(painter, pos2(rect.right() - 14.0, y), icons::CARET_DOWN, 12.0, Theme::mix(t.fg_muted, t.fg_text, k), (progress - 1.0) * std::f32::consts::FRAC_PI_2);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -2264,14 +2310,17 @@ fn step_line(ui: &mut Ui, t: &Theme, step: &Step, project: &Project) {
     }
 }
 
-/// A command's state at `c`: a turning arc while it runs, a check, a cross.
+/// A command's state at `c`: three dots while it runs, a check, a cross.
 fn paint_state(ui: &Ui, t: &Theme, c: Pos2, state: StepState) {
     match state {
         StepState::Running => {
-            let start = (seconds() * 5.0) as f32;
-            let points: Vec<Pos2> = (0..=12).map(|i| c + egui::Vec2::angled(start + i as f32 / 12.0 * 4.0) * 5.0).collect();
-            ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, t.accent)));
-            ui.ctx().request_repaint();
+            for i in -1..=1 {
+                let phase = if t.motion > 0.0 { (seconds() as f32 * 6.0 - i as f32 * 1.4).sin() } else { 0.0 };
+                ui.painter().circle_filled(c + vec2(i as f32 * 5.0, -phase * 2.0), 1.8, t.accent.gamma_multiply(0.75 + phase * 0.25));
+            }
+            if t.motion > 0.0 {
+                kit::animate(ui.ctx());
+            }
         }
         StepState::Done => kit::icon_at(ui.painter(), c, icons::CHECK, 12.0, Theme::TONE_DONE),
         StepState::Failed => kit::icon_at(ui.painter(), c, icons::X, 12.0, t.error),
@@ -2367,6 +2416,55 @@ mod tests {
 
     fn said(text: &str) -> Item {
         Item::User(Message { text: text.into(), pictures: Vec::new() })
+    }
+
+    #[test]
+    fn narrow_prompt_fits_model_effort_and_context() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut app = App::for_tests();
+        let theme = app.theme.clone();
+        theme.apply(&ctx);
+        app.conversation().context = Context { used: Some(55000), window: Some(100000) };
+        app.settings.ai.provider = Provider::Codex;
+        Provider::Codex.model(&mut app.settings.ai).push_str("long-model-name-for-a-small-panel");
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(264.0, 320.0))), ..Default::default() };
+        ctx.run_ui(input, |ui| {
+            kit::region(ui);
+            let width = ui.available_width();
+            app.prompt_bar(ui, &theme);
+            let bar = app.chat.composer.unwrap();
+            assert!(bar.width() <= width + 1.0, "{bar:?} in {width}");
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn live_steps_fold_when_the_reply_finishes() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut app = App::for_tests();
+        let theme = app.theme.clone();
+        theme.apply(&ctx);
+        let (tx, events) = channel();
+        let c = app.conversation();
+        c.run = Some(Run::for_test(events));
+        c.started = Some(Instant::now());
+        tx.send(Event::Tool("1".into(), "snapshot".into())).unwrap();
+        c.take();
+        let draw = |app: &mut App| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.conversation_ui(ui, &theme, State::Working, &mut Actions::default());
+            })
+            .drop_without_applying_deltas();
+            app.chat.heights.1[0]
+        };
+        let expanded = draw(&mut app);
+        tx.send(Event::ToolDone("1".into(), None)).unwrap();
+        app.conversation().take();
+        app.conversation().run = None;
+        let folded = draw(&mut app);
+        assert!(expanded > folded + 10.0, "{expanded} -> {folded}");
     }
 
     #[test]

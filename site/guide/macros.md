@@ -2,7 +2,9 @@
 
 Every scene has **eight macros**: knobs that each drive any number of values at once, each through its own range. Map your controller's knobs to the eight macros once, and every scene decides what its macros do. The same controller layout then works across the whole show.
 
-The deck along the bottom (<kbd>Ctrl</kbd> <kbd>J</kbd> shows or hides it) holds them for the selected scene: the variations on the left, the eight macros across the middle, the sources on the right.
+Open **Scene** in the bottom deck (<kbd>Ctrl</kbd> <kbd>J</kbd> shows or hides it) for the selected scene's variations and eight macro knobs. The controller assignments stay with the knobs.
+
+Switch to **Modulations** to see how signals move parameters. The number on the tab counts the scene's connections. Drag the amount to adjust the strength or reverse its direction. Click a connection to edit its envelope or remove it. Choose **Connect** to pick a node, a parameter and a signal, or drag a source from the meters onto a slider in the inspector.
 
 <figure>
   <img src="/shots/macros.jpg" alt="The deck: variations A to H, eight macros named Zoom, Hue, Spin, Trails and more with their controller badges, and the sources as meters and pads" />
