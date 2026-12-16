@@ -4,7 +4,7 @@ Pictures travel on wires. Numbers travel as **signals**: the music's level and h
 
 ## Audio In
 
-Audio In is the music as signals. Its card is twice as wide as the others: under its header a cassette whose reels turn with the level, what it listens to, the tempo and a green level meter with a falling peak; under that a row for each band with its last second and a half drawn as a curve.
+Audio In turns music into signals. The meter shows the current level and recent peak. Beside it, four lights track the beat through the bar at the displayed BPM. Each row pairs the current signal strength with a curve showing the last second and a half.
 
 It puts out eight signals:
 
@@ -19,7 +19,7 @@ Each signal is levelled on its own as the music goes, so a quiet track still mov
 
 ### What it listens to
 
-Click the audio chip in the top bar, or the input in an Audio In's inspector (they're the same input):
+Click the source in the Audio In header to choose what Velo hears. This changes the shared input for all scenes. The audio chip in the top bar and the inspector offer the same choices.
 
 - **Computer audio**: whatever the computer plays, with no cables or virtual devices. This is the default.
 - **Default input**: the system's microphone or line in.
@@ -135,9 +135,9 @@ A signal node's card says what happens inside it. At the top, what it does with 
 
 Signals and logic nodes turn numbers into other numbers. A few to start with:
 
-- **Beat Kick**: a kick on every beat, as strong as the bass, and none while the bass is under its threshold. It stays on the grid where a heard kick misses or doubles, and goes quiet in a breakdown. Wire a Sequencer into its trigger for another rhythm, or another signal into `in` for another strength. The inspector shows both input levels and marks the thresholds. **Minimum strength** gates the output. A rising edge across **Trigger threshold** starts a pulse. **Attack** controls the rise time, and **Release** controls the fade.
+- **Beat Kick**: a kick on every beat, as strong as the bass, and none while the bass is under its threshold. It stays on the grid where a heard kick misses or doubles, and goes quiet in a breakdown. Wire a Sequencer into its trigger for another rhythm, or another signal into `in` for another strength. Drag the white markers on the two meters to adjust their thresholds directly on the node. The curve shows the resulting pulse. The inspector also shows both input levels and thresholds. **Minimum strength** gates the output. A rising edge across **Trigger threshold** starts a pulse. **Attack** controls the rise time, and **Release** controls the fade.
 - **Band**: how loud the music is between two frequencies you pick, for what the fixed bands lump together: the acid line (300 to 1500 Hz), the vocals, the low end. With **Auto** on it fills 0 to 1 over the range it has moved in lately; off, it reads the spectrum as the Waveform draws it.
-- **LFO**: a shape that repeats over a number of beats.
+- **LFO**: a shape that repeats over a number of beats. The moving dot shows the current position in the cycle. The value above the curve shows its strength.
 - **Time**: a ramp or a wave over a number of seconds.
 - **Sequencer**: a value a step on each beat.
 - **Envelope**: a rise and a fall on each hit. Lower its **Sustain** and it falls there over **Decay** first; in **Gate** mode it stays there while what comes in stays over the threshold, as long as a pad is held.

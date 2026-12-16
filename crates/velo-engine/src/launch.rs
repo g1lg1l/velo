@@ -22,6 +22,8 @@ pub struct Show {
     pub live: u64,
     armed: Option<Armed>,
     fade: Option<Fade>,
+    /// The outgoing program remains live until a manual transition reaches its end.
+    manual: Option<(u64, f32, Transition)>,
 }
 
 #[derive(Debug)]
@@ -43,9 +45,28 @@ struct Fade {
 }
 
 impl Show {
+    pub fn mix(&mut self, from: u64, to: u64, amount: f32, style: Transition) {
+        if from != self.live || from == to || to == 0 || self.fade.is_some() || self.armed.is_some() || !amount.is_finite() {
+            return;
+        }
+        self.manual = if amount >= 1. {
+            self.live = to;
+            None
+        } else if amount <= 0. {
+            None
+        } else {
+            Some((to, amount, style))
+        };
+    }
+
+    pub fn manual(&self) -> Option<(u64, f32, Transition)> {
+        self.manual
+    }
+
     /// Launches `key`: it replaces any launch still waiting. The live graph again calls the
     /// waiting one off.
     pub fn launch(&mut self, key: u64, transition: Transition, beats: f32, quantize: Quantize) {
+        self.manual = None;
         self.armed = (key != self.live).then_some(Armed { key, transition, beats, every: quantize.beats(), wait: None });
     }
 
@@ -126,6 +147,29 @@ mod tests {
             t += 1.0 / 60.0;
         }
         t
+    }
+
+    #[test]
+    fn manual_mix_holds_reverses_and_commits_only_at_the_end() {
+        let mut show = Show { live: 1, ..Default::default() };
+        show.mix(1, 2, 0.7, Transition::Wipe);
+        run(&mut show, 0., 20.);
+        assert_eq!(show.live, 1);
+        assert_eq!(show.manual(), Some((2, 0.7, Transition::Wipe)));
+        show.mix(1, 2, 0.3, Transition::Wipe);
+        assert_eq!(show.manual().unwrap().1, 0.3);
+        show.mix(1, 2, 0., Transition::Wipe);
+        assert!(show.manual().is_none());
+        assert_eq!(show.live, 1);
+        show.mix(1, 2, 1., Transition::Wipe);
+        assert_eq!(show.live, 2);
+        show.mix(1, 3, 0.5, CROSSFADE);
+        assert!(show.manual().is_none());
+        show.mix(2, 1, 0.5, CROSSFADE);
+        show.launch(3, CROSSFADE, 2., Quantize::Bar);
+        assert!(show.manual().is_none());
+        show.mix(2, 1, 1., CROSSFADE);
+        assert_eq!(show.live, 2);
     }
 
     #[test]

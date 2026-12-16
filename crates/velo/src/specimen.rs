@@ -181,7 +181,7 @@ impl Specimen {
                     }
                     widgets::switch(ui, t, &INVERT, 1.0);
                 });
-                ui.label(RichText::new(tr!("Knobs and switches from Ravune, for comparison. Alt-drag a slider to change its first mapping; click a badge for its settings.")).small().color(t.fg_muted));
+                ui.label(RichText::new(tr!("Alt-drag a slider to change its first mapping. Click a badge to edit its settings.")).small().color(t.fg_muted));
             });
         });
 

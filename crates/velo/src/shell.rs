@@ -421,7 +421,7 @@ impl App {
     }
 
     /// What an audio menu picked: an input to listen to, or the way to the permission.
-    fn pick_audio(&mut self, ctx: &egui::Context, (pick, help): (Option<Input>, bool)) {
+    pub(crate) fn pick_audio(&mut self, ctx: &egui::Context, (pick, help): (Option<Input>, bool)) {
         if help {
             // Preferences, on its Audio page
             ctx.data_mut(|d| d.insert_temp(Id::unique("preferences page"), 2usize));
@@ -2079,7 +2079,7 @@ impl App {
             }
             kit::divider(ui, t);
             let mut effects = !self.settings.disable_effects;
-            if kit::setting(ui, t, tr!("Decorative effects"), tr!("Animate cable pulses, audio reels and hover highlights."), |ui| kit::switch(ui, t, &mut effects, tr!("Decorative effects"))).changed() {
+            if kit::setting(ui, t, tr!("Decorative effects"), tr!("Animate cable pulses, beat highlights and hover effects."), |ui| kit::switch(ui, t, &mut effects, tr!("Decorative effects"))).changed() {
                 self.settings.disable_effects = !effects;
                 self.use_theme(ui.ctx(), self.settings.theme.clone());
             }
@@ -2408,7 +2408,7 @@ fn audio_words(state: &AudioState, current: Option<&Input>) -> (String, String) 
     }
 }
 
-fn audio_menu(ui: &mut Ui, t: &Theme, state: &AudioState, current: Option<&Input>) -> (Option<Input>, bool) {
+pub(crate) fn audio_menu(ui: &mut Ui, t: &Theme, state: &AudioState, current: Option<&Input>) -> (Option<Input>, bool) {
     let (mut pick, mut help) = (None, false);
     // nothing arrives: the way to the permission first (macOS: the one that holds it)
     if cfg!(target_os = "macos") && matches!(state.hearing, Hearing::Nothing | Hearing::Waiting) {

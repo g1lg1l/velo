@@ -202,6 +202,11 @@ pub struct Live {
     /// A variation recalled with a morph, for the next sync: (scene, beats).
     morph: Option<(String, f32)>,
     pub program_monitor: bool,
+    pub cue: Option<Prepared>,
+    pub mix: f32,
+    pub mix_style: Transition,
+    pub mix_beats: u32,
+    pub mix_quantize: Quantize,
     pub preview: Option<egui::TextureHandle>,
     /// The edited scene's nodes, small, in a grid (the engine's [`velo_engine::runtime::THUMBS`]).
     thumbs: Option<egui::TextureHandle>,
@@ -280,6 +285,11 @@ impl Live {
             showing: false,
             morph: None,
             program_monitor: false,
+            cue: None,
+            mix: 0.,
+            mix_style: Transition::Crossfade,
+            mix_beats: 4,
+            mix_quantize: Quantize::Off,
             preview: None,
             thumbs: None,
             shots: HashMap::new(),
@@ -347,6 +357,7 @@ impl Live {
         {
             self.launch_with(scene, Launch { transition: Transition::Cut, duration: 0.0, quantize: Quantize::Off });
         }
+        self.sync_cue(ctx, project);
         // the edited scene is held too: the preview shows it
         let edit = selected.filter(|_| !self.program_monitor).map_or(0, |s| self.slot(&s.id).key);
         if edit != self.edit {
@@ -546,7 +557,8 @@ impl Live {
         }
         let status = &self.engine.status;
         let (live, fading) = (status.live.load(Relaxed), status.fading.load(Relaxed));
-        let in_use: Vec<u64> = [live, fading, status.armed().map_or(0, |a| a.0), self.launched, self.edit, self.peek.as_ref().map_or(0, |p| p.key)].into_iter().chain(self.layers.iter().map(|l| l.0)).collect();
+        let in_use: Vec<u64> =
+            [live, fading, status.armed().map_or(0, |a| a.0), self.launched, self.edit, self.cue.as_ref().map_or(0, |c| c.key), self.peek.as_ref().map_or(0, |p| p.key)].into_iter().chain(self.layers.iter().map(|l| l.0)).collect();
         let bytes = |s: &Slot| s.picture_bytes;
         let held: Vec<(u64, bool, u64)> = self.slots.iter().map(|s| (s.key, project.scene(&s.scene).is_some(), bytes(s))).collect();
         let room = match self.budget.filter(|b| *b > 0) {
@@ -686,12 +698,15 @@ impl Live {
             return;
         }
         let key = self.slot(&scene.id).key;
+        self.mix = 0.;
         self.launched = key;
         self.engine.send(Command::Launch { scene: key, transition: launch.transition, duration_beats: launch.duration, quantize: launch.quantize });
     }
 
     /// Another project: its selected scene goes live with the next sync.
     pub fn restart(&mut self) {
+        self.set_mix(0.);
+        self.clear_cue();
         self.launched = 0;
     }
 
@@ -939,6 +954,89 @@ impl Live {
     pub fn set_pattern(&mut self, on: bool) {
         self.pattern = on;
         self.engine.send(Command::Pattern(on));
+    }
+}
+
+pub struct Prepared {
+    pub scene: String,
+    key: u64,
+    frames: Option<velo_engine::runtime::Cue>,
+    pub image: Option<egui::TextureHandle>,
+}
+
+impl Live {
+    fn clear_cue(&mut self) {
+        if self.cue.take().is_some() {
+            self.engine.send(Command::Cue(None));
+        }
+    }
+
+    pub fn prepare(&mut self, scene: &Scene) {
+        if scene.layer != velo_core::Layer::Scene || self.mix != 0. || self.live_scene() == Some(&scene.id) || self.cue.as_ref().is_some_and(|c| c.scene == scene.id) {
+            return;
+        }
+        let key = self.slot(&scene.id).key;
+        self.cue = Some(Prepared { scene: scene.id.clone(), key, frames: Some(self.engine.cue(key)), image: None });
+    }
+
+    fn sync_cue(&mut self, ctx: &egui::Context, project: &Project) {
+        let now = self.engine.status.live.load(Relaxed);
+        if self.cue.as_ref().is_some_and(|c| c.key == now || project.scene(&c.scene).is_none_or(|s| s.layer != velo_core::Layer::Scene)) {
+            if self.mix > 0. {
+                self.set_mix(0.);
+            }
+            self.clear_cue();
+        }
+        if !self.program_monitor {
+            if let Some(c) = &mut self.cue
+                && c.frames.take().is_some()
+            {
+                c.image = None;
+                self.engine.send(Command::Cue(None));
+            }
+            return;
+        }
+        if let Some((armed, _)) = self.engine.status.armed()
+            && let Some(s) = self.scene_of(armed).and_then(|id| project.scene(id))
+        {
+            self.prepare(s);
+        }
+        if self.cue.is_none()
+            && let Some(i) = project.scenes.iter().position(|s| self.live_scene() == Some(&s.id))
+            && let Some(s) = project.scenes.iter().cycle().skip(i + 1).take(project.scenes.len() - 1).find(|s| s.layer == velo_core::Layer::Scene && !s.silence)
+        {
+            self.prepare(s);
+        }
+        if let Some(c) = &mut self.cue {
+            let frames = c.frames.get_or_insert_with(|| self.engine.cue(c.key));
+            frames.take(|rgba| {
+                let frame = egui::ColorImage::from_rgba_premultiplied(PREVIEW.map(|x| x as usize), rgba);
+                match &mut c.image {
+                    Some(t) => t.set(frame, egui::TextureOptions::LINEAR),
+                    None => c.image = Some(ctx.load_texture("cue", frame, egui::TextureOptions::LINEAR)),
+                }
+            });
+        }
+    }
+
+    pub fn mix_ready(&self) -> bool {
+        let status = &self.engine.status;
+        let from = status.live.load(Relaxed);
+        from != 0 && self.launched == from && status.armed().is_none() && (self.mix > 0. || status.fading.load(Relaxed) == 0) && self.cue.as_ref().is_some_and(|c| c.image.is_some() && c.key != from)
+    }
+
+    pub fn set_mix(&mut self, amount: f32) {
+        if amount != 0. && !self.mix_ready() {
+            return;
+        }
+        let Some(c) = &self.cue else { return };
+        let from = self.engine.status.live.load(Relaxed);
+        self.engine.send(Command::Mix { from, to: c.key, amount, style: self.mix_style });
+        self.mix = amount;
+        if amount >= 1. {
+            self.launched = c.key;
+            self.mix = 0.;
+        }
     }
 }
 

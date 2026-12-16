@@ -2737,6 +2737,10 @@ impl App {
     fn autopilot(&mut self, dt: f32, now: f64) {
         let a = self.settings.autopilot;
         let Some(live) = &self.live else { return };
+        if live.mix > 0. {
+            self.pilot.next = None;
+            return;
+        }
         let beats = live.beats();
         // heard every frame, the autopilot on or not: switched on mid-track it must not take
         // the bass it never followed for one that just came back

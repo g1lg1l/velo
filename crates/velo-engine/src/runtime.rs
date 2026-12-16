@@ -263,6 +263,13 @@ pub enum Command {
     /// The graph being edited: its node is the watched one, and the preview shows it alone
     /// (rendering it too) while it isn't the live one.
     Edit(u64),
+    Cue(Option<Cue>),
+    Mix {
+        from: u64,
+        to: u64,
+        amount: f32,
+        style: Transition,
+    },
     /// A graph's picture for its scene's card: rendered for [`PEEK`] frames (alone, if it isn't
     /// rendering already), then what it shows goes to [`Engine::take_shot`]. One at a time.
     Peek(u64),
@@ -551,6 +558,14 @@ impl Engine {
         let _ = self.commands.send(command);
     }
 
+    /// Separate readback per cue: late frames from a previous choice cannot leak into this one.
+    pub fn cue(&self, key: u64) -> Cue {
+        let frames = Arc::new(Preview::new(&self.device, PREVIEW, PREVIEW_FORMAT));
+        let cue = Cue { key, frames };
+        self.send(Command::Cue(Some(cue.clone())));
+        cue
+    }
+
     /// Hands the newest preview frame (RGBA8, sRGB, [`PREVIEW`] sized) to `show`, if one is ready.
     /// The copy happens here, on the caller's thread, never on the render thread.
     pub fn take_preview(&self, show: impl FnOnce(&[u8])) -> bool {
@@ -567,6 +582,18 @@ impl Engine {
     /// [`THUMB`] sized.
     pub fn take_shot(&self, show: impl FnOnce(&[u8])) -> bool {
         self.shots.take(show)
+    }
+}
+
+#[derive(Clone)]
+pub struct Cue {
+    key: u64,
+    frames: Arc<Preview>,
+}
+
+impl Cue {
+    pub fn take(&self, show: impl FnOnce(&[u8])) -> bool {
+        self.frames.take(show)
     }
 }
 
@@ -972,6 +999,9 @@ impl Thread {
         let (mut timing, mut last_timing): (Option<Timing>, Instant) = (None, start);
         let (mut sharing, mut recording, mut still): (Option<Sharing>, Option<Sharing>, Option<Sharing>) = (None, None, None);
         let mut aside = Aside::default();
+        let mut cue: Option<(Cue, wgpu::TextureView)> = None;
+        let mut cue_blit = None;
+        let mut last_cue = Instant::now();
         loop {
             for command in self.commands.try_iter() {
                 if matches!(&command, Command::Install { key, .. } if *key == edit) {
@@ -1061,6 +1091,18 @@ impl Thread {
                     Command::Edit(key) => {
                         edit = key;
                         rates = RateWindow::new(Instant::now());
+                    }
+                    Command::Cue(next) => {
+                        aside = Aside::default();
+                        cue = next.map(|c| {
+                            let view = c.frames.texture.create_view(&Default::default());
+                            (c, view)
+                        });
+                    }
+                    Command::Mix { from, to, amount, style } => {
+                        if amount <= 0. || graphs.iter().any(|(key, g)| *key == to && g.output.is_some()) {
+                            show.mix(from, to, amount, style);
+                        }
                     }
                     Command::Peek(key) => peek = Some((key, PEEK)),
                     Command::Layers(on) => layers = on,
@@ -1206,7 +1248,8 @@ impl Thread {
             let t = secs(now) + lead;
             show.step(t, clock.beats(t), clock.bpm(), |key| graphs.iter().any(|g| g.0 == key));
             let fade = show.fade(t);
-            let fading = fade.map_or(0, |f| f.0);
+            let manual = show.manual();
+            let fading = manual.map(|m| m.0).or_else(|| fade.map(|f| f.0)).unwrap_or(0);
             let armed = show.armed(clock.beats(t));
             for (slot, key) in [(&self.status.live, show.live), (&self.status.fading, fading), (&self.status.armed, armed.map_or(0, |a| a.0))] {
                 slot.store(key, Relaxed);
@@ -1231,7 +1274,8 @@ impl Thread {
             }
             let mut encoder = self.device.create_command_encoder(&Default::default());
             // the edited scene that isn't going out rests while the show needs the frames
-            let apart = edit != 0 && edit != show.live && edit != fading && !showing.iter().any(|l| l.0 == edit);
+            let side = cue.as_ref().map_or(edit, |(c, _)| c.key);
+            let apart = side != 0 && side != show.live && side != fading && !showing.iter().any(|l| l.0 == side);
             if !apart {
                 aside = Aside::default();
             }
@@ -1248,7 +1292,7 @@ impl Thread {
                 *left = 1;
             }
             let peeked = peek.map_or(0, |p| p.0);
-            let renders = |key: &u64| !(resting && *key == edit) && ([show.live, fading, edit].contains(key) || showing.iter().any(|l| l.0 == *key)) || (*key == peeked && peeked != 0);
+            let renders = |key: &u64| !(resting && *key == side) && ([show.live, fading, side].contains(key) || showing.iter().any(|l| l.0 == *key)) || (*key == peeked && peeked != 0);
             if graphs.iter().any(|(key, g)| renders(key) && g.programs.iter().any(|p| p.node.audio)) {
                 self.wave.load(&mut wave);
                 for (bytes, value) in wave_bytes.as_chunks_mut::<4>().0.iter_mut().zip(wave.iter().flatten()) {
@@ -1276,7 +1320,7 @@ impl Thread {
             self.status.beats.store(beats.to_bits(), Relaxed);
             for (key, g) in graphs.iter_mut().filter(|(k, _)| renders(k)) {
                 // after a rest, the time it rested too: its motion keeps its speed
-                let delta = if apart && *key == edit { delta + std::mem::take(&mut aside.owed) } else { delta };
+                let delta = if apart && *key == side { delta + std::mem::take(&mut aside.owed) } else { delta };
                 // this graph's LFOs after the shared sources; its Probes with what they last read
                 for p in &g.probes {
                     g.signals[p.signal].feed(p.color());
@@ -1419,13 +1463,18 @@ impl Thread {
             let picture = |key: u64| graphs.iter().find(|g| g.0 == key).and_then(|(_, g)| g.output.map(|n| g.runner.output(n)));
             // the program: the live graph, or the crossfade into it (black for a side with
             // nothing to show); the preview shows it while the live graph is the edited one
-            let style = Transition::ALL.iter().position(|x| *x == show.transition()).unwrap_or(1) as f32;
-            let program = match fade {
-                Some((from, p)) => match (picture(from), picture(show.live)) {
-                    (None, None) => None,
-                    (a, b) => Some((a.unwrap_or(&black), b.unwrap_or(&black), p)),
-                },
-                None => picture(show.live).map(|v| (v, v, 0.0)),
+            let transition = manual.map_or_else(|| show.transition(), |m| m.2);
+            let style = Transition::ALL.iter().position(|x| *x == transition).unwrap_or(1) as f32;
+            let program = if let Some((to, p, _)) = manual {
+                Some((picture(show.live).unwrap_or(&black), picture(to).unwrap_or(&black), p))
+            } else {
+                match fade {
+                    Some((from, p)) => match (picture(from), picture(show.live)) {
+                        (None, None) => None,
+                        (a, b) => Some((a.unwrap_or(&black), b.unwrap_or(&black), p)),
+                    },
+                    None => picture(show.live).map(|v| (v, v, 0.0)),
+                }
             };
             let size = graphs.iter().find(|g| g.0 == show.live).map(|(_, g)| g.runner.size());
             // each layer a step nearer where it's going: in if it's switched on, out if not. One
@@ -1442,7 +1491,7 @@ impl Thread {
             let size = size.or_else(|| showing.iter().find_map(|l| graphs.iter().find(|g| g.0 == l.0).map(|(_, g)| g.runner.size())));
             // the graphs that read what plays under them (a layer on top with a Live node on the
             // program), and what each is given this frame; with none built, nothing here costs
-            let given = |key: u64| under(key, [show.live, fading], &showing, [edit, peeked]);
+            let given = |key: u64| under(key, [show.live, fading], &showing, [side, peeked]);
             let reading = |want: Under| graphs.iter().filter_map(move |(key, g)| g.under.as_ref().filter(|_| given(*key) == Some(want)));
             // one that isn't on yet still shows what it would do (its preview, its card): the
             // program is staged for it even with no layer on
@@ -1564,6 +1613,19 @@ impl Thread {
                     self.preview.copy(&mut encoder, i);
                 }
             }
+            let mut cue_into = None;
+            if let Some((c, target)) = &cue
+                && !resting
+                && now - last_cue >= Duration::from_millis(32)
+                && let Some(src) = picture(c.key)
+                && let Some(i) = c.frames.free()
+            {
+                let blit = cue_blit.get_or_insert_with(|| Blit::new(&self.device, PREVIEW_FORMAT));
+                blit.draw(&self.device, &self.queue, &mut encoder, [src, src], (0., 1.), target, None);
+                c.frames.copy(&mut encoder, i);
+                cue_into = Some((&c.frames, i));
+                last_cue = now;
+            }
             // the edited graph's nodes, each in its cell, for the canvas' cards
             let mut thumbs_into = None;
             if now - last_thumbs >= THUMBS_EVERY
@@ -1626,6 +1688,9 @@ impl Thread {
             // a newer picture replaces the one the UI hasn't taken; the old one goes back
             if let Some(i) = copy_into {
                 self.preview.mapped(i);
+            }
+            if let Some((frames, i)) = cue_into {
+                frames.mapped(i);
             }
             if let Some(i) = thumbs_into {
                 self.thumbs.mapped(i);
@@ -3069,6 +3134,39 @@ mod tests {
             assert!(Instant::now() < deadline, "back to full red and blue within 3 s");
         }
         assert_eq!(engine.status.shared(0), 0.0);
+    }
+
+    #[test]
+    fn cue_is_independent_and_the_fader_changes_program_pixels() {
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
+        for (key, color) in [(1, [1., 0., 0.]), (2, [0., 0., 1.])] {
+            engine.send(Command::Install { key, graph: flat(&engine, color) });
+        }
+        engine.send(Command::Launch { scene: 1, transition: Transition::Cut, duration_beats: 0., quantize: Quantize::Off });
+        let cue = engine.cue(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cue.take(|rgba| {
+            assert!(rgba[0] < 5 && rgba[2] > 250);
+        }) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let wait = |test: fn([f32; 2]) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !red_blue(&engine).is_some_and(test) {
+                assert!(Instant::now() < deadline);
+            }
+        };
+        let mix = |amount| engine.send(Command::Mix { from: 1, to: 2, amount, style: Transition::Crossfade });
+        wait(|[r, b]| r > 250. && b < 5.);
+        mix(0.5);
+        wait(|[r, b]| r > 80. && b > 80. && (r - b).abs() < 4.);
+        assert_eq!(engine.status.live.load(Relaxed), 1);
+        mix(0.);
+        wait(|[r, b]| r > 250. && b < 5.);
+        mix(1.);
+        wait(|[r, b]| b > 250. && r < 5.);
+        assert_eq!(engine.status.live.load(Relaxed), 2);
     }
 
     #[test]

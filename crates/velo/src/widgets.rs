@@ -85,26 +85,53 @@ pub fn toggle(ui: &mut Ui, t: &Theme, info: &ParamInfo, value: f32) -> (Response
     (resp, new)
 }
 
-/// Rotary knob, a mapping's (attack, release): a cap in the signal's green, its name in mono
-/// capitals over it. Drag up/down (Shift = fine), scroll, Cmd-click to reset, as a slider;
-/// focused, Up / Down nudge it and Delete resets it. It glows while it turns or its value
-/// moves. Returns the new value when the user changed it.
+/// A parameter label sits inside the cell. The macro deck supplies its own numbered label.
 pub fn knob(ui: &mut Ui, t: &Theme, info: &ParamInfo, value: f32) -> (Response, Option<f32>) {
-    let name = i18n::t(info.name);
-    let (rect, resp) = ui.allocate_exact_size(CELL, Sense::click_and_drag());
+    rotary(ui, t, info, value, None, t.cat_signal, false)
+}
+
+pub fn deck_knob(ui: &mut Ui, t: &Theme, info: &ParamInfo, name: &str, value: f32, cap: egui::Color32, lit: bool) -> (Response, Option<f32>) {
+    rotary(ui, t, info, value, Some(name), cap, lit)
+}
+
+const KNOB_START: f32 = PI * 0.73;
+const KNOB_END: f32 = TAU + PI - KNOB_START;
+const KNOB_RADIUS: f32 = 19.0;
+
+fn rotary(ui: &mut Ui, t: &Theme, info: &ParamInfo, value: f32, deck_name: Option<&str>, color: egui::Color32, lit: bool) -> (Response, Option<f32>) {
+    let name = deck_name.unwrap_or_else(|| i18n::t(info.name));
+    let size = if deck_name.is_some() { vec2(CELL.x, DECK_KNOB_H) } else { CELL };
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let new = knob_input(ui, &resp, info, value);
     let shown = new.unwrap_or(value);
     resp.widget_info(|| WidgetInfo::slider(true, shown as f64, format!("{name} {}", info.format(shown))));
     kit::focus_ring(ui, t, &resp, t.radius_sm);
+    let norm = eased(ui, t, resp.id.with("eased"), info.to_norm(shown), resp.dragged());
+    let held = ui.ctx().animate_bool_with_time(resp.id.with("glow"), resp.dragged() || lit, t.motion);
+    let glow = held.max(moved(ui, t, resp.id.with("moved"), shown));
     let painter = ui.painter_at(rect.expand(6.0));
-    let c = pos2(rect.center().x, rect.top() + 36.0);
-    let turning = ui.ctx().animate_bool_with_time(resp.id.with("glow"), resp.dragged(), t.motion);
-    let glow = turning.max(moved(ui, t, resp.id.with("moved"), shown));
-    paint_knob(&painter, t, c, eased(ui, t, resp.id.with("eased"), info.to_norm(shown), resp.dragged()), t.cat_signal, kit::hover(ui, t, &resp), glow);
-    // a long name ends in "…" (the whole of it on hover)
-    let resp = if kit::fit_text(&painter, pos2(c.x, rect.top()), Align2::CENTER_TOP, name.to_uppercase(), Theme::mono(t.text_xs), t.fg_muted, rect.width()).1 { resp.on_hover_text(name) } else { resp };
-    let resp = knob_value(&painter, t, rect, info.format(shown), Theme::mix(t.fg_text, t.cat_signal, glow), resp);
+    let c = pos2(rect.center().x, rect.top() + if deck_name.is_some() { 21.0 } else { 36.0 });
+    let angle = egui::lerp(KNOB_START..=KNOB_END, norm.clamp(0., 1.));
+    let bright = Theme::mix(color, t.fg_text, glow * 0.25);
+    let fill = Theme::mix(t.bg_control, color, 0.1 * kit::hover(ui, t, &resp) + 0.15 * glow);
+    knob_track(&painter, t, c);
+    dial_face(&painter, c, KNOB_RADIUS, KNOB_START, angle, fill, bright);
+    let resp = if deck_name.is_none() && kit::fit_text(&painter, pos2(c.x, rect.top()), Align2::CENTER_TOP, name.to_uppercase(), Theme::mono(t.text_xs), t.fg_text, rect.width()).1 { resp.on_hover_text(name) } else { resp };
+    let resp = knob_value(&painter, t, rect, info.format(shown), Theme::mix(t.fg_text, color, glow), resp);
     (resp, new)
+}
+
+fn knob_track(p: &Painter, t: &Theme, center: Pos2) {
+    arc(p, center, KNOB_RADIUS, KNOB_START, KNOB_END, Stroke::new(2.6, t.line));
+}
+
+/// Angle controls use a full turn starting at three o'clock, with the same cap and pointer.
+fn dial_face(p: &Painter, center: Pos2, radius: f32, start: f32, angle: f32, fill: egui::Color32, color: egui::Color32) {
+    let scale = radius / KNOB_RADIUS;
+    arc(p, center, radius, start, angle, Stroke::new(2.6 * scale, color));
+    p.circle_filled(center, 14.5 * scale, fill);
+    let d = Vec2::angled(angle) * scale;
+    p.line_segment([center + d * 6., center + d * 13.], Stroke::new(2.1 * scale, color));
 }
 
 /// A knob's value under it: a long one a little smaller to fit, then ending in "…" (the whole
@@ -152,45 +179,6 @@ fn knob_input(ui: &Ui, resp: &Response, info: &ParamInfo, value: f32) -> Option<
     new
 }
 
-/// A knob as Teenage Engineering draws one: a ring of ticks lit up to `norm` in `cap`'s color,
-/// a chunky flat cap in it on a lip, one line pointing at the value. `hot` (hovered) and
-/// `glow` (turning, moving) brighten it.
-fn paint_knob(painter: &Painter, t: &Theme, c: Pos2, norm: f32, cap: egui::Color32, hot: f32, glow: f32) {
-    const R: f32 = 13.0;
-    const TICKS: usize = 21;
-    let (a0, sweep) = (0.75 * PI, 1.5 * PI);
-    let norm = norm.clamp(0.0, 1.0);
-    let bright = Theme::mix(cap, egui::Color32::WHITE, 0.3 * glow);
-    if glow > 0.0 {
-        painter.circle_filled(c, R + 9.0, cap.gamma_multiply(0.12 * glow));
-    }
-    // the scale: a tick every twentieth, longer each quarter, lit as far as the value (the last
-    // one lighting as the value reaches it)
-    let off = Theme::mix(t.line, t.fg_muted, 0.35 * hot);
-    for k in 0..TICKS {
-        let f = k as f32 / (TICKS - 1) as f32;
-        let lit = ((norm - f) * (TICKS - 1) as f32 + 1.0).clamp(0.0, 1.0);
-        let d = Vec2::angled(a0 + sweep * f);
-        let long = if k % 5 == 0 { 8.0 } else { 6.0 };
-        painter.line_segment([c + d * (R + 3.5), c + d * (R + long)], Stroke::new(2.0, Theme::mix(off, bright, lit)));
-    }
-    // the cap on its lip, and its line in whichever ink reads on it
-    painter.circle_filled(c + vec2(0.0, 2.0), R, Theme::mix(cap, egui::Color32::BLACK, 0.5));
-    painter.circle_filled(c, R, Theme::mix(cap, egui::Color32::WHITE, 0.12 * hot + 0.2 * glow));
-    let d = Vec2::angled(a0 + sweep * norm);
-    painter.line_segment([c + d * 3.0, c + d * (R - 3.0)], Stroke::new(3.0, ink(cap)));
-}
-
-/// Dark ink on a light color, white on a dark one.
-fn ink(on: egui::Color32) -> egui::Color32 {
-    let luma = 0.299 * f32::from(on.r()) + 0.587 * f32::from(on.g()) + 0.114 * f32::from(on.b());
-    if luma > 110.0 { TE_INK } else { egui::Color32::WHITE }
-}
-
-// ---------------------------------------------------------------------------
-// The deck (docs/scenes.md §2), Teenage Engineering's way
-// ---------------------------------------------------------------------------
-
 use crate::theme::TE_INK;
 pub use crate::theme::{TE_BLUE, TE_GREEN, TE_ORANGE};
 
@@ -216,33 +204,6 @@ pub fn numbered(ui: &mut Ui, t: &Theme, number: usize, name: &str, color: egui::
     ui.painter().galley(Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min, galley, t.fg_text);
 }
 
-/// A neutral dial with a colored arc and a value underneath.
-/// It glows while it turns, while `lit` (learning) and as it moves on its own (a controller,
-/// a morph), easing to a value it jumps to. Input as [`knob`].
-pub fn deck_knob(ui: &mut Ui, t: &Theme, info: &ParamInfo, name: &str, value: f32, cap: egui::Color32, lit: bool) -> (Response, Option<f32>) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(CELL.x, DECK_KNOB_H), Sense::click_and_drag());
-    let new = knob_input(ui, &resp, info, value);
-    let shown = new.unwrap_or(value);
-    resp.widget_info(|| WidgetInfo::slider(true, shown as f64, format!("{name} {}", info.format(shown))));
-    kit::focus_ring(ui, t, &resp, t.radius_sm);
-    let norm = eased(ui, t, resp.id.with("eased"), info.to_norm(shown), resp.dragged());
-    let held = ui.ctx().animate_bool_with_time(resp.id.with("glow"), resp.dragged() || lit, t.motion);
-    let glow = held.max(moved(ui, t, resp.id.with("moved"), shown));
-    let painter = ui.painter_at(rect.expand(6.0));
-    let c = pos2(rect.center().x, rect.top() + 21.0);
-    let start = PI * 0.73;
-    let sweep = TAU + PI - 2.0 * start;
-    let at = start + sweep * norm;
-    let bright = Theme::mix(cap, t.fg_text, glow * 0.25);
-    arc(&painter, c, 19.0, start, start + sweep, Stroke::new(2.6, t.line));
-    arc(&painter, c, 19.0, start, at, Stroke::new(2.6, bright));
-    painter.circle_filled(c, 14.5, Theme::mix(t.bg_control, cap, 0.1 * kit::hover(ui, t, &resp) + 0.15 * glow));
-    let d = Vec2::angled(at);
-    painter.line_segment([c + d * 6.0, c + d * 13.0], Stroke::new(2.1, bright));
-    let resp = knob_value(&painter, t, rect, info.format(shown), Theme::mix(t.fg_text, cap, glow), resp);
-    (resp, new)
-}
-
 /// A macro's loop on its knob (the knob's `rect`): a blinking dot while it waits for the bar,
 /// then a ring filling through its bars, in `error` while it records and `accent` while it plays.
 pub fn loop_mark(ui: &Ui, t: &Theme, rect: Rect, phase: crate::looper::Phase, progress: f32) {
@@ -263,38 +224,22 @@ pub fn loop_mark(ui: &Ui, t: &Theme, rect: Rect, phase: crate::looper::Phase, pr
     }
 }
 
-/// An empty macro: where its knob would be, its ring unlit round a dashed socket with a +;
-/// `waiting` while it's the one a value goes to next (the socket lit in `cap` and turning,
-/// "touch…" under it).
+/// An unassigned macro has the same track with a plus in place of its pointer.
 pub fn macro_slot(ui: &mut Ui, t: &Theme, waiting: bool, cap: egui::Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(CELL.x, DECK_KNOB_H), Sense::click());
     let painter = ui.painter_at(rect.expand(6.0));
     let c = pos2(rect.center().x, rect.top() + 21.0);
     let h = kit::hover(ui, t, &resp);
-    paint_knob_ring(&painter, t, c, h);
-    let color = if waiting { cap } else { Theme::mix(t.fg_muted.gamma_multiply(0.7), t.fg_text, h) };
-    // the socket turns while it waits
-    let turn = if waiting { ui.input(|i| i.time) as f32 * 1.5 } else { 0.0 };
-    let ring: Vec<Pos2> = (0..=40).map(|k| c + Vec2::angled(turn + k as f32 / 40.0 * TAU) * 12.0).collect();
-    painter.extend(Shape::dashed_line(&ring, Stroke::new(1.5, color), 2.5, 2.5));
+    knob_track(&painter, t, c);
+    let color = if waiting { cap } else { Theme::mix(t.fg_muted, t.fg_text, h) };
+    painter.circle_filled(c, 14.5, Theme::mix(t.bg_control, cap, if waiting { 0.15 } else { 0.1 * h }));
     if waiting {
-        ui.ctx().request_repaint();
+        arc(&painter, c, KNOB_RADIUS, KNOB_START, KNOB_END, Stroke::new(2.6, color));
         kit::fit_text(&painter, pos2(c.x, rect.bottom()), Align2::CENTER_BOTTOM, tr!("touch…").to_uppercase(), Theme::mono(t.text_xs), cap, rect.width());
     }
     kit::icon_at(&painter, c, crate::icons::PLUS, 12.0, color);
     kit::focus_ring(ui, t, &resp, t.radius_sm);
     resp
-}
-
-/// A knob's ring of ticks with nothing lit.
-fn paint_knob_ring(painter: &Painter, t: &Theme, c: Pos2, hot: f32) {
-    let (a0, sweep) = (0.75 * PI, 1.5 * PI);
-    let off = Theme::mix(t.line, t.fg_muted, 0.35 * hot);
-    for k in 0..21 {
-        let d = Vec2::angled(a0 + sweep * k as f32 / 20.0);
-        let long = if k % 5 == 0 { 8.0 } else { 6.0 };
-        painter.line_segment([c + d * 16.5, c + d * (13.0 + long)], Stroke::new(2.0, off));
-    }
 }
 
 /// `target` as shown: last frame's, most of the way there (at once while `snap`, or with no
@@ -1002,20 +947,10 @@ fn angle_dial(ui: &mut Ui, t: &Theme, rect: Rect, id: egui::Id, info: &ParamInfo
     let shown = set.unwrap_or(value) / turn * TAU;
     let h = kit::hover(ui, t, &resp);
     let painter = ui.painter();
-    let r = rect.width() / 2.0 - 1.0;
-    painter.circle(c, r, Theme::mix(t.bg_field, t.fg_text, 0.03 + 0.03 * h), Stroke::new(1.0, Theme::mix(t.line, t.fg_muted, 0.3 * h)));
-    // a tick each quarter turn, the arc it turned through, then its hand and a dot at the rim
-    for k in 0..4 {
-        let d = Vec2::angled(k as f32 * TAU / 4.0);
-        painter.line_segment([c + d * (r - 2.5), c + d * r], Stroke::new(1.0, t.fg_muted.gamma_multiply(0.6)));
-    }
-    let steps = ((shown.abs() / TAU * 48.0).ceil() as usize).max(1);
-    let arc: Vec<Pos2> = (0..=steps).map(|k| c + Vec2::angled(shown * k as f32 / steps as f32) * (r - 3.0)).collect();
-    painter.add(egui::Shape::line(arc, Stroke::new(2.0, Theme::mix(t.bg_field, t.accent, 0.5))));
-    let tip = c + Vec2::angled(shown) * (r - 3.0);
-    painter.line_segment([c, tip], Stroke::new(2.0, t.accent));
-    painter.circle_filled(tip, 2.5, t.accent);
-    painter.circle_filled(c, 2.0, t.fg_muted);
+    let radius = rect.width() / 2.0 - 1.0;
+    painter.circle_stroke(c, radius, Stroke::new(2.6 * radius / KNOB_RADIUS, t.line));
+    let fill = Theme::mix(t.bg_control, t.accent, 0.1 * h + if resp.dragged() { 0.15 } else { 0. });
+    dial_face(painter, c, radius, 0., shown, fill, t.accent);
     kit::focus_ring(ui, t, &resp, (rect.width() / 2.0) as u8);
     let resp = resp.on_hover_cursor(egui::CursorIcon::Crosshair).on_hover_text(tr!("Drag round to point it · Shift snaps to 15°"));
     (set, resp)
@@ -1331,20 +1266,6 @@ pub fn hue_of(id: &str) -> f32 {
 pub fn wash(t: &Theme, hue: f32) -> (egui::Color32, egui::Color32) {
     let h = 0.45 + 0.55 * hue.rem_euclid(1.0);
     (t.lit(egui::ecolor::Hsva::new(h, 0.6, 0.55, 1.0).into()), t.lit(egui::ecolor::Hsva::new((h + 0.07) % 1.0, 0.7, 0.18, 1.0).into()))
-}
-
-/// A tape reel drawn in one thin line, as a pocket synth's screen shows it: its rim, its hub with
-/// a ring inside, three spokes turned by `angle`. `wound` (0..1) is how much tape is on it, a
-/// fainter circle between the hub and the rim.
-pub fn reel(painter: &Painter, center: Pos2, radius: f32, angle: f32, wound: f32, ink: egui::Color32, width: f32) {
-    painter.circle(center, radius, ink.gamma_multiply(0.07), Stroke::new(width, ink.gamma_multiply(0.6)));
-    painter.circle_filled(center, radius * (0.46 + 0.42 * wound.clamp(0.0, 1.0)), ink.gamma_multiply(0.18));
-    for spoke in 0..5 {
-        let d = Vec2::angled(angle + spoke as f32 * TAU / 5.0);
-        let p = center + d * radius * 0.64;
-        painter.circle_filled(p, radius * 0.16, ink.gamma_multiply(if spoke == 0 { 1.0 } else { 0.48 }));
-    }
-    painter.circle(center, radius * 0.23, ink.gamma_multiply(0.2), Stroke::new(width, ink));
 }
 
 /// A launch's countdown: a ring filling up to its boundary.

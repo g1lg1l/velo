@@ -33,7 +33,7 @@ pub const NODE_H: f32 = HEADER_H + VIEWER_H + FOOTER_H;
 /// A signal node's card is taller than a picture's: its line of words, its curve and its foot
 /// each need their room.
 const SCOPE_H: f32 = 124.0;
-/// An Audio In's tape deck, under its header.
+/// An Audio In's meter panel, under its header.
 const DECK_H: f32 = 84.0;
 /// A line of the jacks under a card's footer: a signal plugged into it.
 const JACK_H: f32 = 30.0;
@@ -394,8 +394,7 @@ pub struct State {
     /// A signal's cable taken off one card and dropped on another (that card, the source): once
     /// a value of the new card is picked, the old card's lose it.
     repick: Option<(String, String)>,
-    /// The Audio In's tape reels: their angle; the loudest its level was lately, falling.
-    reel: f32,
+    /// The recent audio peak, with a slow decay.
     peak: f32,
     /// The shared signals a Shared node's inspector may change from a scene (its Edit here),
     /// by their node's id: until the app closes, never saved.
@@ -494,7 +493,7 @@ fn node_w(kind: &str) -> f32 {
     if kind == velo_core::AUDIO { 2.0 * NODE_W } else { NODE_W }
 }
 
-/// How tall the tape deck under a card's header is (an Audio In's), on the plane.
+/// How tall the meter panel under a card's header is (an Audio In's), on the plane.
 fn deck_h(kind: &str) -> f32 {
     if kind == velo_core::AUDIO { DECK_H } else { 0.0 }
 }
@@ -852,7 +851,7 @@ fn plane_ends(scene: &Scene, key: &str, at: &dyn Fn(&velo_core::Node) -> [f32; 2
         let r = plane_rect(scene, n, at(n));
         Some(match rows(scene, n) {
             Some(list) => pos2(r.right(), row_y(r, 1.0, deck_h(&n.kind), list.iter().position(|&q| q == p).unwrap_or(0))),
-            None => port_pos(r, 1.0, node_kind(&n.kind).map_or(1, |k| k.outputs.len()), p, true),
+            None => port_pos(&n.kind, r, 1.0, node_kind(&n.kind).map_or(1, |k| k.outputs.len()), p, true),
         })
     };
     match key.split_once(' ') {
@@ -866,7 +865,7 @@ fn plane_ends(scene: &Scene, key: &str, at: &dyn Fn(&velo_core::Node) -> [f32; 2
         None => {
             let e = scene.edges.iter().find(|e| velo_core::Tie::wire(&e.to) == key)?;
             let n = scene.node(&e.to.0)?;
-            let to = port_pos(plane_rect(scene, n, at(n)), 1.0, velo_core::inputs_shown(scene, n), e.to.1, false);
+            let to = port_pos(&n.kind, plane_rect(scene, n, at(n)), 1.0, velo_core::inputs_shown(scene, n), e.to.1, false);
             Some((output(&e.from.0, e.from.1)?, to))
         }
     }
@@ -957,8 +956,11 @@ fn ports_span(count: usize) -> f32 {
 const PORT_GAP: f32 = 9.0;
 
 /// Inputs down the left edge, outputs down the right, spread along the viewer.
-fn port_pos(r: Rect, zoom: f32, count: usize, i: u8, output: bool) -> Pos2 {
+fn port_pos(kind: &str, r: Rect, zoom: f32, count: usize, i: u8, output: bool) -> Pos2 {
     let top = r.top() + HEADER_H * zoom;
+    if kind == velo_core::BEAT_KICK {
+        return if output { pos2(r.right(), top + 78. * zoom) } else { pos2(r.left(), kick_track(r, zoom, i as usize).center().y) };
+    }
     // along the card's own viewer: a taller card (a signal's, a Blend of sixteen) spreads them over all of it
     let span = (r.height() / zoom - HEADER_H - FOOTER_H).max(ports_span(count));
     let y = top + span * zoom * (f32::from(i) + 1.0) / (count as f32 + 1.0);
@@ -1380,21 +1382,30 @@ struct Look<'a> {
 fn paint_lfo(painter: &Painter, t: &Theme, r: Rect, zoom: f32, lfo: &velo_engine::signal::Lfo, beats: f64) {
     let viewer = viewer_rect(r, zoom);
     painter.rect_filled(viewer, 0, t.bg_field);
-    let area = viewer.shrink(8.0 * zoom);
+    let mut area = viewer.shrink(8.0 * zoom);
+    if zoom >= TEXT_ZOOM {
+        let center = area.top() + 6. * zoom;
+        painter.text(pos2(area.left(), center), Align2::LEFT_CENTER, tr!("{} beats", lfo.beats), font(11. * zoom), t.fg_muted);
+        painter.text(pos2(area.right(), center), Align2::RIGHT_CENTER, format!("{:.0}%", 100. * lfo.at(beats)), mono(12. * zoom), t.cat_signal);
+        area.min.y += 19. * zoom;
+    }
+    paint_grid(painter, t, area);
     // the curve against the cycle: x is the way through it, at the shape's value
     let cycle = f64::from(lfo.beats);
     let start = (beats / cycle).floor() * cycle - f64::from(lfo.phase) * cycle;
     let point = |x: f32| pos2(area.left() + x * area.width(), area.bottom() - lfo.at(start + f64::from(x) * cycle) * area.height());
     let points: Vec<Pos2> = (0..=64).map(|k| point(k as f32 / 64.0)).collect();
+    widgets::fill_under(painter, &points, area.bottom(), t.cat_signal.gamma_multiply(0.18), t.cat_signal.gamma_multiply(0.01));
     painter.add(Shape::line(points, Stroke::new(1.5 * zoom.sqrt(), t.cat_signal)));
     let now = ((beats - start) / cycle).rem_euclid(1.0) as f32;
+    painter.vline(point(now).x, area.y_range(), Stroke::new(1., t.cat_signal.gamma_multiply(0.6)));
     painter.circle_filled(point(now), 3.5 * zoom.sqrt(), t.fg_text);
 }
 
 /// What a small graph's curve is read against: the range it can take as lines at 0, a half and
 /// 1, as many upright lines as keep its cells near square (three columns at least, twelve at
-/// most), and (where words can be read) "1" and "0" at its top and bottom.
-fn paint_grid(painter: &Painter, t: &Theme, area: Rect, zoom: f32) {
+/// most).
+fn paint_grid(painter: &Painter, t: &Theme, area: Rect) {
     let (edge, inner) = (Stroke::new(1.0, t.line.gamma_multiply(0.42)), Stroke::new(1.0, t.line.gamma_multiply(0.48)));
     for level in [0.0, 0.5, 1.0] {
         painter.hline(area.x_range(), area.bottom() - level * area.height(), if level == 0.5 { inner } else { edge });
@@ -1403,11 +1414,6 @@ fn paint_grid(painter: &Painter, t: &Theme, area: Rect, zoom: f32) {
     let columns = ((2.0 * area.width() / area.height().max(1.0)).round() as usize).clamp(3, 12);
     for k in 1..columns {
         painter.vline(area.left() + area.width() * k as f32 / columns as f32, area.y_range(), inner);
-    }
-    if zoom >= TEXT_ZOOM {
-        let (font, color, x) = (mono(7.0 * zoom), t.fg_muted.gamma_multiply(0.75), area.right() - 7.0 * zoom);
-        painter.text(pos2(x, area.top() + 1.0 * zoom), Align2::RIGHT_TOP, "1", font.clone(), color);
-        painter.text(pos2(x, area.bottom() - 1.0 * zoom), Align2::RIGHT_BOTTOM, "0", font, color);
     }
 }
 
@@ -1456,27 +1462,30 @@ fn paint_rows(painter: &Painter, t: &Theme, r: Rect, zoom: f32, deck: f32, rows:
         if row.hit && v > 0.05 {
             painter.rect_filled(band, 0, t.cat_signal.gamma_multiply(0.18 * v));
         }
-        // the curve, oldest at the card's left edge, now at its right edge where the port is
-        // The socket mask is drawn last, so the trace can run right under its lip.
-        let area = band.shrink2(vec2(0., 3. * zoom));
+        // Map 0 and 1 to the row edges. The row clip keeps the stroke out of adjacent plots.
+        let mut area = band;
+        if zoom >= TEXT_ZOOM {
+            let width = if deck > 0. { 78. } else { 60. };
+            area.min.x += width * zoom;
+            painter.rect_filled(Rect::from_min_max(band.min, pos2(area.left(), band.bottom())), 0, t.bg_card.gamma_multiply(0.52));
+            painter.vline(area.left(), band.y_range(), Stroke::new(1., t.line));
+        }
         let plot = painter.with_clip_rect(band);
         let painter = &plot;
-        paint_grid(painter, t, area, zoom);
+        paint_grid(painter, t, area);
         if let Some(trail) = row.trail {
             paint_trail(painter, area, zoom, trail, t.cat_signal, true);
         }
         let radius = (1.5 + 2.5 * v) * zoom.sqrt();
         let now = pos2(area.right() - radius, area.bottom() - v * area.height());
         painter.circle_filled(now, radius, Theme::mix(t.cat_signal, t.fg_text, 0.6 * v));
-        // its name inside, at the top left
         if zoom >= TEXT_ZOOM {
-            // on a pill of the panel's color, readable over the curve
-            let galley = painter.layout_no_wrap(row.name.to_string(), font(10.5 * zoom), Theme::mix(t.fg_muted, t.fg_text, 0.4 + 0.6 * v));
-            let name = Rect::from_min_size(band.left_top() + vec2(8.0, 5.0) * zoom, galley.size());
-            painter.rect_filled(name.expand2(vec2(3.0, 1.0) * zoom), CornerRadius::same((3.0 * zoom) as u8), t.bg_field.gamma_multiply(0.85));
-            painter.galley(name.min, galley, t.fg_text);
+            let label = band.left_top() + vec2(9., 13.) * zoom;
+            let name_width = area.left() - label.x - 4. * zoom;
+            kit::fit_text(painter, label, Align2::LEFT_CENTER, row.name, font(11. * zoom), t.fg_text, name_width);
+            let value = painter.text(label + vec2(0., 17.) * zoom, Align2::LEFT_CENTER, format!("{:.0}%", 100. * v), mono(11. * zoom), Theme::mix(t.fg_muted, t.cat_signal, (v * 3.).min(1.)));
             if row.model {
-                let text = painter.text(pos2(name.right() + 4.0 * zoom, name.center().y), Align2::LEFT_CENTER, widgets::MODEL_BADGE, mono(7.0 * zoom), t.fg_muted);
+                let text = painter.text(pos2(area.left() - 7. * zoom, value.center().y), Align2::RIGHT_CENTER, widgets::MODEL_BADGE, mono(8.0 * zoom), t.fg_muted);
                 let badge = text.expand2(vec2(2.0, 1.0) * zoom);
                 painter.rect_stroke(badge, CornerRadius::same((2.0 * zoom) as u8), Stroke::new(1.0, t.line), StrokeKind::Inside);
                 badges.push(badge);
@@ -1485,12 +1494,12 @@ fn paint_rows(painter: &Painter, t: &Theme, r: Rect, zoom: f32, deck: f32, rows:
     }
     if let Some(time) = silence.filter(|_| zoom >= TEXT_ZOOM && !rows.is_empty()) {
         // under the names, over the flat curves: what's wrong and where to fix it
-        let width = panel.width() - 32.0 * zoom;
+        let width = panel.width() - 104.0 * zoom;
         let title = painter.layout(tr!("No audio input").to_string(), font(13.0 * zoom), t.fg_text, width);
-        let hint = painter.layout(tr!("Choose a source in the audio menu above.").to_string(), font(11.0 * zoom), t.fg_muted, width);
+        let hint = painter.layout(tr!("Choose an input in the node header.").to_string(), font(11.0 * zoom), t.fg_muted, width);
         let gap = 4.0 * zoom;
         let size = vec2(title.size().x.max(hint.size().x), title.size().y + gap + hint.size().y);
-        let block = Rect::from_center_size(panel.center() + vec2(0.0, 8.0 * zoom), size);
+        let block = Rect::from_center_size(panel.center() + vec2(39., 0.) * zoom, size);
         // A feathered veil drawn in one mesh. The opaque core keeps type legible even on a peak.
         let mut mesh = egui::Mesh::default();
         const N: u32 = 48;
@@ -1522,112 +1531,50 @@ fn paint_rows(painter: &Painter, t: &Theme, r: Rect, zoom: f32, deck: f32, rows:
     badges
 }
 
-/// What an Audio In's deck shows.
-struct Deck<'a> {
-    /// The reels' angle: they turn faster as it's louder.
-    reel: f32,
-    /// How far the tape has run from the left reel to the right one (0..1).
-    tape: f32,
-    level: f32,
-    /// The loudest lately, falling slowly.
-    peak: f32,
-    /// What it listens to, and the tempo with its beat's hit (0..1).
-    source: &'a str,
-    bpm: Option<(f32, f32)>,
+/// The same input as the top bar. Leave room for a custom node name and power.
+fn source_button(r: Rect, z: f32) -> Rect {
+    let right = power_button(r, z).left_center() - vec2(5. * z, 0.);
+    Rect::from_center_size(right - vec2(82. * z, 0.), vec2(164., 21.) * z)
 }
 
-/// An Audio In's tape deck under its header, on the card itself: a reel-to-reel drawn in one
-/// thin line on a dark screen, as a pocket synth shows its tape: two reels turning with the
-/// level, the tape wound on each as far as it has run, the tape off their feet over two rollers
-/// and past the head, trembling there with what it hears. Beside it what it listens to, the
-/// tempo pulsing on the beat, and the level as green bars with a peak that falls slowly.
-fn paint_deck(painter: &Painter, t: &Theme, room: Rect, zoom: f32, deck: &Deck) {
-    let (z, level) = (zoom, deck.level.clamp(0.0, 1.0));
-    // a grid of units over the cassette: its body runs from (3, 5) to (21, 16.5), about a real
-    // one's 100 by 63 mm
-    let u = 4.65 * z;
-    let origin = room.left_top() + vec2(12.0 * z - 3.0 * u, 15.0 * z - 5.0 * u);
-    let at = |x: f32, y: f32| origin + vec2(x, y) * u;
-    let body = Rect::from_min_max(at(3.0, 5.0), at(21.0, 16.5));
-    // its screen, dark as the canvas: everything on it is one thin line
-    painter.rect_filled(body.expand(3. * z), (2. * u) as u8, Theme::mix(t.bg_field, t.cat_signal, 0.02 + 0.07 * level));
-    let ink = t.fg_text.gamma_multiply(0.9);
-    let (line, thin) = (Stroke::new(1.1 * z, ink), Stroke::new(1.0 * z, t.fg_muted.gamma_multiply(0.7)));
-    // the reels, turning with the level, the tape on each as far as it has run
-    let (a, b, radius) = (at(7.3, 9.7), at(16.7, 9.7), 3.4 * u);
-    widgets::reel(painter, a, radius, deck.reel, 1.0 - deck.tape, Theme::mix(ink, t.cat_signal, 0.2 + 0.65 * level), 0.9 * z);
-    widgets::reel(painter, b, radius, deck.reel, deck.tape, Theme::mix(ink, t.cat_signal, 0.2 + 0.65 * level), 0.9 * z);
-    // between them, the loop it plays in
-    painter.rect_stroke(Rect::from_center_size(at(12.0, 9.7), vec2(1.7, 0.8) * u), CornerRadius::same((0.4 * u) as u8), thin, StrokeKind::Middle);
-    // the tape: off each reel's foot, over a roller, past the head in the middle, trembling
-    // there with what it hears
-    let (left, right) = (at(6.2, 15.1), at(17.8, 15.1));
-    let foot = |c: Pos2, side: f32| c + egui::Vec2::angled(std::f32::consts::FRAC_PI_2 + side * 0.75) * radius;
-    let mut tape = vec![foot(a, 1.0), at(4.5, 14.3), left];
-    tape.extend((1..24).map(|s| {
-        let k = s as f32 / 24.0;
-        pos2(left.x + (right.x - left.x) * k, left.y + (k * std::f32::consts::PI).sin() * (deck.reel * 3.0 + k * 20.0).sin() * level * 0.35 * u)
-    }));
-    tape.extend([right, at(19.5, 14.3), foot(b, -1.0)]);
-    painter.add(Shape::line(tape, line));
-    for roller in [left, right] {
-        painter.circle_filled(roller, 0.42 * u, t.bg_base);
-        painter.circle_stroke(roller, 0.42 * u, line);
+/// Keep the meter and tempo in independent columns so changes in digits never move them.
+fn paint_deck(p: &Painter, t: &Theme, room: Rect, z: f32, level: f32, peak: f32, clock: Option<[f32; 3]>) {
+    let level = level.clamp(0., 1.);
+    let at = |x, y| room.left_top() + vec2(x, y) * z;
+    let color = if level > 0.001 { t.cat_signal } else { t.fg_muted };
+    let bar = Rect::from_min_max(at(12., 56.), at(197., 70.));
+    let n = if z >= 0.7 { 36 } else { 16 };
+    let pitch = bar.width() / n as f32;
+    if z < TEXT_ZOOM {
+        let bar = room.shrink2(vec2(12., 32.) * z);
+        p.rect_filled(bar, 2, t.bg_field);
+        p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * level, bar.height())), 2, color);
+        return;
     }
-    let head = Rect::from_center_size(at(12.0, 14.9), vec2(0.9, 0.9) * u);
-    painter.rect_filled(head, 0.0, t.bg_base);
-    painter.rect_stroke(head, 0.0, line, StrokeKind::Middle);
-    painter.line_segment([at(12.0, 14.45), at(12.0, 13.8)], thin);
-    // beside it: the source and the tempo, the level, its figure
-    let (left, right) = (body.right() + 18.0 * z, room.right() - 14.0 * z);
-    if zoom >= TEXT_ZOOM {
-        let top = room.top() + 18.0 * z;
-        let value = format!("{:.0}%", level * 100.);
-        let readout = painter.text(pos2(right, top), Align2::RIGHT_CENTER, value, mono(14. * z), if level > 0.01 { t.cat_signal } else { t.fg_muted });
-        kit::fit_text(painter, pos2(left, top), Align2::LEFT_CENTER, deck.source, font(12.0 * z), t.fg_text, readout.left() - left - 8. * z);
-        let y = room.top() + 63.0 * z;
-        painter.text(pos2(left, y), Align2::LEFT_CENTER, format!("{}  {:.0}%", tr!("Peak"), deck.peak * 100.), mono(10. * z), t.fg_muted);
-        if let Some((bpm, hit)) = deck.bpm {
-            let at = painter.text(pos2(right, y), Align2::RIGHT_CENTER, format!("{bpm:.1} BPM"), mono(11.0 * z), t.fg_text);
-            let pulse = if !t.disable_effects && t.motion > 0.0 { hit.clamp(0.0, 1.0) } else { 0.0 };
-            let pos = at.left_center() - vec2(8.0 * z, 0.0);
-            painter.circle_filled(pos, (3.0 + 3.0 * pulse) * z, t.cat_signal.gamma_multiply(0.24 * pulse));
-            painter.circle_filled(pos, 2.4 * z, Theme::mix(t.fg_muted, t.cat_signal, 0.45 + 0.55 * pulse));
+    p.vline(at(210., 0.).x, at(0., 12.).y..=at(0., 71.).y, Stroke::new(1., t.line));
+    let label = font(11. * z);
+    p.text(at(12., 15.), Align2::LEFT_CENTER, tr!("Level"), label.clone(), t.fg_muted);
+    p.text(at(12., 36.), Align2::LEFT_CENTER, format!("{:.0}%", level * 100.), mono(22. * z), color);
+    p.text(at(197., 37.), Align2::RIGHT_CENTER, format!("{} {:.0}%", tr!("Peak"), peak * 100.), mono(11. * z), t.fg_text);
+    for i in 0..n {
+        let x = bar.left() + pitch * i as f32;
+        let segment = Rect::from_min_size(pos2(x, bar.top()), vec2(pitch - 1.5 * z, bar.height()));
+        let k = (i as f32 + 0.5) / n as f32;
+        let ink = if k <= level { Theme::mix(t.cat_signal, t.warn, ((k - 0.8) * 5.).max(0.)) } else { t.line };
+        p.rect_filled(segment, z, ink);
+    }
+    if peak > 0.01 {
+        p.vline(bar.left() + bar.width() * peak.clamp(0., 1.), bar.expand(2. * z).y_range(), Stroke::new(1.6 * z, t.fg_text));
+    }
+    if let Some([bpm, hit, phase]) = clock {
+        p.text(at(223., 15.), Align2::LEFT_CENTER, "BPM", label, t.fg_muted);
+        p.text(at(223., 36.), Align2::LEFT_CENTER, format!("{bpm:.1}"), mono(22. * z), t.fg_text);
+        for i in 0..4 {
+            let rect = Rect::from_min_size(at(223. + 22. * i as f32, 56.), vec2(18., 14.) * z);
+            let active = i == (phase.rem_euclid(1.) * 4.) as usize;
+            let pulse = if active && !t.disable_effects && t.motion > 0. { hit.clamp(0., 1.) } else { 0. };
+            p.rect_filled(rect, 3. * z, if active { Theme::mix(t.cat_signal, t.fg_text, 0.55 * pulse) } else { t.line });
         }
-    }
-    let meter = Rect::from_min_max(pos2(left, room.top() + 32.0 * z), pos2(right, room.top() + 48.0 * z));
-    // far out its twenty-eight bars are less than a pixel each: one bar that fills, and farther
-    // still a light that glows with the level
-    if zoom < 0.3 {
-        let c = pos2((left + right) / 2.0, room.center().y);
-        let r = (room.height() * 0.22).max(1.5);
-        painter.circle_filled(c, r * (1.0 + 0.8 * level), t.cat_signal.gamma_multiply(0.25 * level));
-        painter.circle_filled(c, r, Theme::mix(t.line, t.cat_signal, 0.25 + 0.75 * level));
-        return;
-    }
-    if zoom < 0.6 {
-        let bar = Rect::from_min_max(pos2(left, room.center().y - 3.0 * z.max(0.5)), pos2(right, room.center().y + 3.0 * z.max(0.5)));
-        let round = CornerRadius::same((bar.height() / 2.0) as u8);
-        painter.rect_filled(bar, round, t.line.gamma_multiply(0.8));
-        painter.rect_filled(Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * level, bar.bottom())), round, t.cat_signal);
-        return;
-    }
-    let (n, gap) = (36, 1.65 * z);
-    let w = ((meter.width() - gap * (n - 1) as f32) / n as f32).max(1.0);
-    let peak = ((deck.peak.clamp(0.0, 1.0) * n as f32).ceil() as usize).saturating_sub(1);
-    for s in 0..n {
-        let x = meter.left() + s as f32 * (w + gap);
-        let h = meter.height();
-        let bar = Rect::from_min_max(pos2(x, meter.bottom() - h), pos2(x + w, meter.bottom()));
-        let lit = (s as f32 + 0.5) / n as f32 <= level;
-        let color = if lit {
-            Theme::mix(t.cat_signal, t.warn, ((s as f32 / n as f32 - 0.8) * 5.).max(0.))
-        } else if s == peak && deck.peak > 0.02 {
-            t.fg_text
-        } else {
-            t.line.gamma_multiply(0.8)
-        };
-        painter.rect_filled(bar, CornerRadius::same((w / 2.0).min(2.0 * z) as u8), color);
     }
 }
 
@@ -1694,11 +1641,19 @@ struct Scope<'a> {
     inputs: Vec<Input<'a>>,
     out: f32,
     trail: Option<&'a VecDeque<f32>>,
+    /// Strength and trigger thresholds, aligned with the two live input meters.
+    kick: Option<[f32; 2]>,
     /// The level an input must cross for the node to act: a hit's threshold, what a Compare
     /// compares with.
     threshold: Option<f32>,
     /// A Sequencer's steps (each as high as it is set) or a Counter's places, and the one it's on.
     steps: Option<(Vec<f32>, usize)>,
+}
+
+/// One geometry for the port, the painted meter and the draggable threshold.
+fn kick_track(r: Rect, z: f32, i: usize) -> Rect {
+    let v = viewer_rect(r, z);
+    Rect::from_min_size(v.left_top() + vec2(15., 19. + 26. * i as f32) * z, vec2(v.width() - 24. * z, 4. * z))
 }
 
 /// A signal node's card, so that what happens inside it can be read: what it does in a line;
@@ -1712,15 +1667,21 @@ fn paint_signal(painter: &Painter, t: &Theme, r: Rect, zoom: f32, scope: &Scope)
     painter.rect_filled(viewer, 0, t.bg_field);
     let words = zoom >= TEXT_ZOOM;
     let pad = 8.0 * zoom;
-    let (head, foot) = if words { (36.0 * zoom, 22.0 * zoom) } else { (pad, pad) };
+    let (head, foot) = if !words {
+        (pad, pad)
+    } else if scope.kick.is_some() {
+        (56. * zoom, 24. * zoom)
+    } else {
+        (36. * zoom, 22. * zoom)
+    };
     let strip = scope.steps.as_ref().map(|_| 21.0 * zoom).unwrap_or(0.0);
     let area = Rect::from_min_max(pos2(viewer.left(), viewer.top() + head), pos2(viewer.right(), viewer.bottom() - foot - strip));
     let level = |v: f32| area.bottom() - v.clamp(0.0, 1.0) * area.height();
-    paint_grid(painter, t, area, zoom);
+    paint_grid(painter, t, area);
     if let Some(at) = scope.threshold {
         painter.extend(Shape::dashed_line(&[pos2(area.left(), level(at)), pos2(area.right(), level(at))], Stroke::new(1.0, t.fg_muted.gamma_multiply(0.6)), 4.0 * zoom, 3.0 * zoom));
     }
-    for trail in scope.inputs.iter().filter_map(|(_, input)| input.and_then(|(_, trail)| trail)) {
+    for trail in scope.inputs.iter().filter(|_| scope.kick.is_none()).filter_map(|(_, input)| input.and_then(|(_, trail)| trail)) {
         paint_trail(painter, area, zoom, trail, t.fg_muted.gamma_multiply(0.7), false);
     }
     if let Some(trail) = scope.trail {
@@ -1750,6 +1711,26 @@ fn paint_signal(painter: &Painter, t: &Theme, r: Rect, zoom: f32, scope: &Scope)
         }
     }
     if !words {
+        return;
+    }
+    if let Some(limits) = scope.kick {
+        for (i, ((name, input), limit)) in scope.inputs.iter().zip(limits).enumerate() {
+            let track = kick_track(r, zoom, i);
+            let origin = track.left_top() - vec2(0., 8. * zoom);
+            let value = input.map_or(0., |(v, _)| v.clamp(0., 1.));
+            let ink = if value >= limit { t.cat_signal } else { t.fg_muted };
+            let right = track.right();
+            let readout = painter.text(pos2(right, origin.y), Align2::RIGHT_CENTER, format!("{:.0}%", value * 100.), mono(11. * zoom), ink);
+            kit::fit_text(painter, origin, Align2::LEFT_CENTER, *name, font(11. * zoom), t.fg_text, readout.left() - origin.x - pad);
+
+            painter.rect_filled(track, 2. * zoom, t.line);
+            painter.rect_filled(Rect::from_min_size(track.min, vec2(value * track.width(), track.height())), 2. * zoom, ink);
+            let handle = Rect::from_center_size(pos2(track.left() + track.width() * limit, track.center().y), vec2(3., 10.) * zoom);
+            painter.rect_filled(handle, 1.5 * zoom, t.fg_text);
+        }
+        let y = viewer.bottom() - foot / 2.;
+        let out = painter.text(pos2(viewer.right() - pad, y), Align2::RIGHT_CENTER, format!("{:.0}%", 100. * v), mono(12. * zoom), t.cat_signal);
+        kit::fit_text(painter, pos2(viewer.left() + pad, y), Align2::LEFT_CENTER, &scope.caption, font(10.5 * zoom), t.fg_muted, out.left() - viewer.left() - 3. * pad);
         return;
     }
     // what it does, on two lines at most
@@ -1805,7 +1786,7 @@ impl Settings<'_> {
     /// The level an input must cross for the node to act, where it has one.
     fn threshold(&self) -> Option<f32> {
         match self.node.kind.as_str() {
-            velo_core::BEAT_KICK | velo_core::ENVELOPE | velo_core::COUNTER | velo_core::HOLD | velo_core::TOGGLE => Some(self.v("threshold")),
+            velo_core::ENVELOPE | velo_core::COUNTER | velo_core::HOLD | velo_core::TOGGLE => Some(self.v("threshold")),
             velo_core::RANDOM if self.wired(0) => Some(self.v("threshold")),
             velo_core::COMPARE if !self.wired(1) => Some(self.v("value")),
             _ => None,
@@ -1834,9 +1815,7 @@ impl Settings<'_> {
         let two = |x: f32| format!("{x:.2}");
         let b = if self.wired(1) { "b".to_string() } else { two(v("value")) };
         match self.node.kind.as_str() {
-            velo_core::BEAT_KICK => {
-                tr!("{} ≥ {} · {} · {}", if self.wired(0) { tr!("Input") } else { crate::source_label("bass") }, two(v("threshold")), if self.wired(1) { tr!("Trigger") } else { crate::source_label("beat") }, time(v("release_ms")))
-            }
+            velo_core::BEAT_KICK => format!("↗ {}   ↘ {}", time(v("attack_ms")), time(v("release_ms"))),
             velo_core::BAND => {
                 let hz = |f: f32| if f >= 1000.0 { format!("{:.1} kHz", f / 1000.0).replace(".0 ", " ") } else { format!("{f:.0} Hz") };
                 let (low, high) = (v("low_hz").min(v("high_hz")), v("low_hz").max(v("high_hz")));
@@ -2012,7 +1991,9 @@ fn paint_node(ui: &Ui, painter: &Painter, t: &Theme, r: Rect, zoom: f32, look: L
     }
     if zoom >= TEXT_ZOOM {
         let left = mark.x + if emoji || glyph.is_some() { 12.0 } else { 9.0 } * zoom;
-        let right = if look.on_air {
+        let right = if kind.is_some_and(|k| k.id == velo_core::AUDIO) {
+            source_button(r, zoom).left() - 5. * zoom
+        } else if look.on_air {
             painter.text(header.right_center() - vec2(8.0 * zoom, 0.0), Align2::RIGHT_CENTER, "LIVE", mono(t.text_xs * zoom), t.accent).left() - 4.0 * zoom
         } else if kind.is_some_and(|k| k.category == velo_core::Category::Output) {
             header.right() - 10.0 * zoom
@@ -2378,7 +2359,7 @@ impl App {
         let listed = |i: usize, p: u8, output: bool| !output || rows[i].as_ref().is_none_or(|l| l.contains(&p));
         let port = |i: usize, p: u8, output: bool| match (&rows[i], output) {
             (Some(list), true) => pos2(rects[i].right(), row_y(rects[i], cam.zoom, deck_h(&nodes[i].kind), list.iter().position(|&q| q == p).unwrap_or(0))),
-            _ => port_pos(rects[i], cam.zoom, count(i, output), p, output),
+            _ => port_pos(&nodes[i].kind, rects[i], cam.zoom, count(i, output), p, output),
         };
         // every cable's ends: a wire's by its input, a signal's line by the card it moves and its
         // source (as ties name them)
@@ -3344,11 +3325,9 @@ impl App {
         if !st.plug_ins.is_empty() {
             ui.ctx().request_repaint();
         }
-        // the Audio In's reels turn faster as it's louder
+        let mut audio_pick = (None, false);
+        let audio_state = self.live.as_ref().filter(|_| nodes.iter().any(|n| n.kind == velo_core::AUDIO)).and_then(|l| l.audio.state());
         let level = nodes.iter().find(|n| n.kind == velo_core::AUDIO && !n.off).and_then(|n| Some(read(&n.id, node_kind(&n.kind)?.outputs.iter().position(|o| *o == "level")? as u8))).unwrap_or(0.0);
-        if !t.disable_effects && t.motion > 0.0 && level > 0.001 {
-            st.reel = (st.reel + dt * (0.6 + 3.5 * level.clamp(0.0, 1.0))) % std::f32::consts::TAU;
-        }
         st.peak = level.max(st.peak - dt * 0.35).max(0.0);
         for (g, (j, i, out, source, curve)) in maps.iter().enumerate() {
             let n = &nodes[*j];
@@ -3483,7 +3462,7 @@ impl App {
                     .collect();
                 let deck = deck_h(&n.kind);
                 // whether sound comes in, as the audio chip knows it
-                let heard = (deck > 0.0).then(|| self.live.as_ref().and_then(|l| l.audio.state()).map(|s| s.hearing == crate::live::Hearing::Live)).flatten();
+                let heard = audio_state.as_ref().filter(|_| deck > 0.).map(|s| s.hearing == crate::live::Hearing::Live);
                 let silence = (heard == Some(false) && !n.off).then(|| {
                     if motion && cam.zoom >= TEXT_ZOOM {
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
@@ -3500,24 +3479,74 @@ impl App {
                     let at = |id: &str| k.outputs.iter().position(|o| *o == id).map_or(0.0, |p| read(&n.id, p as u8));
                     let room = Rect::from_min_max(pos2(r.left() + 1.0, r.top() + HEADER_H * cam.zoom + 0.5), pos2(r.right() - 1.0, r.top() + (HEADER_H + deck) * cam.zoom));
                     let level = if n.off { 0.0 } else { at("level") };
-                    // (the test loop's name carries its tempo: the deck shows that apart); while
-                    // nothing comes in, silence rather than a name that seems to play (the rows
-                    // under it say why and where to fix it)
-                    let source = match heard {
-                        Some(false) => tr!("Silence").to_string(),
-                        _ => self.live.as_ref().and_then(|l| l.audio.state()).map(|s| s.name.split(" · ").next().unwrap_or_default().to_string()).unwrap_or_default(),
-                    };
-                    let bpm = self.live.as_ref().map(|l| l.clock()).map(|c| (c[0], c[1]));
-                    let deck = Deck { reel: st.reel, tape: if !t.disable_effects && t.motion > 0.0 { ((now / 90.0).fract() as f32 * 2.0 - 1.0).abs() } else { 0.5 }, level, peak: st.peak, source: &source, bpm };
-                    paint_deck(&painter, &t, room, cam.zoom, &deck);
+                    let clock = self.live.as_ref().filter(|_| !n.off).map(|l| l.clock());
+                    paint_deck(&painter, &t, room, cam.zoom, level, if n.off { 0. } else { st.peak }, clock);
+                    if cam.zoom >= TEXT_ZOOM
+                        && let Some(l) = &self.live
+                    {
+                        let b = source_button(r, cam.zoom);
+                        let z = cam.zoom;
+                        let resp = ui.interact(b, ui.scope_id().with(("audio input", &n.id)), Sense::click());
+                        let state = audio_state.as_ref();
+                        let name = state.and_then(|s| s.name.split(" · ").next()).filter(|s| !s.is_empty()).unwrap_or(tr!("Default input"));
+                        let active = resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+                        painter.rect(b, 5. * z, if active { t.bg_control } else { t.bg_field }, Stroke::new(1., if active { t.accent } else { t.line }), StrokeKind::Inside);
+                        painter.circle_filled(b.left_center() + vec2(10. * z, 0.), 2.8 * z, if heard == Some(true) { t.cat_signal } else { t.warn });
+                        kit::fit_text(&painter, b.left_center() + vec2(18. * z, 0.), Align2::LEFT_CENTER, name, font(11. * z), t.fg_text, b.width() - 40. * z);
+                        kit::icon_at(&painter, b.right_center() - vec2(11. * z, 0.), icons::CARET_DOWN, 12. * z, t.fg_muted);
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr!("Audio source")));
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{name}\n{}", tr!("The same input as the audio chip's, in the top bar")));
+                        kit::menu(&t, &resp).show(|ui| {
+                            audio_pick = crate::shell::audio_menu(ui, &t, state.unwrap_or(&crate::live::AudioState::default()), l.audio.input.as_ref());
+                        });
+                    }
                 }
             } else if let (false, Some(k)) = (meters[i].0.is_empty(), kinds[i]) {
-                let (values, ins) = (&meters[i].0, meters[i].1);
+                let (samples, ins) = (&meters[i].0, meters[i].1);
                 let set = Settings { node: n, params: velo_engine::signal::params(&n.kind).unwrap_or_default(), wired: (0..ins as u8).map(|p| scene.wire_into(&n.id, p).is_some()).collect() };
-                let inputs = (0..ins).map(|p| (k.inputs.get(p).copied().unwrap_or_default(), set.wired(p).then(|| (values[p], st.trails.get(&(n.id.clone(), INPUT_TRAIL + p as u8)))))).collect();
-                let out = values.get(ins).copied().unwrap_or(0.0);
-                let scope = Scope { caption: set.caption(), inputs, out, trail: st.trails.get(&(n.id.clone(), 0)), threshold: set.threshold(), steps: set.steps(beats, out) };
+                let kick = (n.kind == velo_core::BEAT_KICK).then(|| [set.v("threshold"), set.v("trigger_level")]);
+                let inputs = (0..ins)
+                    .map(|p| {
+                        if kick.is_some() {
+                            let fallback = if p == 0 { "bass" } else { "beat" };
+                            let (name, value) = if set.wired(p) { (if p == 0 { tr!("Strength") } else { tr!("Trigger") }, samples[p]) } else { (crate::source_label(fallback), self.live.as_ref().map_or(0., |l| l.level(fallback))) };
+                            (name, Some((value, None)))
+                        } else {
+                            (k.inputs.get(p).copied().unwrap_or_default(), set.wired(p).then(|| (samples[p], st.trails.get(&(n.id.clone(), INPUT_TRAIL + p as u8)))))
+                        }
+                    })
+                    .collect();
+                let out = samples.get(ins).copied().unwrap_or(0.0);
+                let scope = Scope { kick, caption: set.caption(), inputs, out, trail: st.trails.get(&(n.id.clone(), 0)), threshold: set.threshold(), steps: set.steps(beats, out) };
                 paint_signal(&painter, &t, r, cam.zoom, &scope);
+                if let Some(limits) = kick
+                    && cam.zoom >= TEXT_ZOOM
+                    && !space
+                {
+                    for (j, (key, label)) in [("threshold", tr!("Minimum strength")), ("trigger_level", tr!("Trigger threshold"))].into_iter().enumerate() {
+                        let track = kick_track(r, cam.zoom, j);
+                        let target = track.expand2(vec2(0., 5.) * cam.zoom);
+                        let resp = ui.interact(target, ui.scope_id().with((&n.id, key)), Sense::click_and_drag());
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, label));
+                        if (resp.dragged() || resp.clicked())
+                            && let Some(p) = resp.interact_pointer_pos()
+                        {
+                            let next = ((p.x - track.left()) / track.width()).clamp(if j == 0 { 0. } else { 0.01 }, 1.);
+                            values.push((n.id.clone(), key.to_string(), next));
+                        }
+                        close_merge |= resp.drag_stopped() || resp.clicked();
+                        if resp.hovered() || resp.dragged() {
+                            let center = track.left_center() + vec2(track.width() * limits[j], 0.);
+                            painter.circle_filled(center, 4.5 * cam.zoom, t.fg_text);
+                            painter.circle_filled(center, 2. * cam.zoom, t.bg_field);
+                            let tip = format!("{label}  {:.0}%", limits[j] * 100.);
+                            let line = Rect::from_center_size(track.center() - vec2(0., 10. * cam.zoom), vec2(track.width() + 2., 14. * cam.zoom));
+                            painter.rect_filled(line, 0, t.bg_field);
+                            kit::fit_text(&painter, line.left_center(), Align2::LEFT_CENTER, &tip, font(10. * cam.zoom), t.fg_text, line.width());
+                            resp.on_hover_cursor(CursorIcon::ResizeHorizontal).on_hover_text(tip);
+                        }
+                    }
+                }
             }
             // the signals plugged in, a jack each in the card's foot, larger while its cable is
             // pointed at or chosen, a ring leaving one just plugged in
@@ -4299,6 +4328,9 @@ impl App {
             st.props = None;
         }
         let dropdown = st.props.as_ref().and_then(|p| index.get(p.as_str()).map(|&i| (p.clone(), rects[i])));
+        if audio_pick.0.is_some() || audio_pick.1 {
+            self.pick_audio(ui.ctx(), audio_pick);
+        }
         for (op, props, key) in ops {
             match key {
                 Some(key) => self.run_merge(op, props, key),
@@ -5613,7 +5645,7 @@ mod tests {
         fn port_at(&self, i: usize, port: u8, output: bool) -> Pos2 {
             let n = &self.scene().nodes[i];
             let count = if output { node_kind(&n.kind).unwrap().outputs.len() } else { velo_core::inputs_shown(self.scene(), n) };
-            port_pos(self.node_at(i), self.cam().zoom, count, port, output)
+            port_pos(&n.kind, self.node_at(i), self.cam().zoom, count, port, output)
         }
 
         fn wires(&self) -> Vec<(String, String, u8)> {
@@ -6694,6 +6726,30 @@ mod tests {
     }
 
     #[test]
+    fn audio_header_opens_input_menu_and_kick_meters_adjust_thresholds() {
+        let Some(engine) = super::test_engine() else { return };
+        let mut h = Harness::new();
+        h.app.run("node.add", json!({"kind":velo_core::AUDIO,"pos":[-190,-215]}));
+        h.app.run("node.add", json!({"kind":velo_core::BEAT_KICK,"pos":[40,-215]}));
+        let kick = h.scene().nodes.last().unwrap().id.clone();
+        h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
+        h.ctx.enable_accesskit();
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        h.click(h.widget("Audio source").unwrap().center());
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        h.key(Key::Escape, NONE);
+        h.frame(vec![]);
+        for (label, key) in [("Minimum strength", "threshold"), ("Trigger threshold", "trigger_level")] {
+            let b = h.widget(label).unwrap();
+            h.drag(b.center(), b.center() + vec2(b.width() * 0.25, 0.));
+            let n = h.scene().nodes.iter().find(|n| n.id == kick).unwrap();
+            assert!((n.params[key][0] - 0.75).abs() < 0.02);
+        }
+    }
+
+    #[test]
     fn live_pads_launch_without_editing_the_studio_scene() {
         let Some(engine) = super::test_engine() else { return };
         let mut h = Harness::new();
@@ -6711,6 +6767,18 @@ mod tests {
             h.frame(Vec::new());
         }
         assert!(h.app.live.as_ref().unwrap().program_monitor);
+        let start = std::time::Instant::now();
+        while !h.app.live.as_ref().unwrap().mix_ready() {
+            assert!(start.elapsed().as_secs() < 10, "waiting for cue");
+            h.frame(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.frame(Vec::new());
+        let fader = h.widget("Manual transition").unwrap();
+        h.drag(fader.left_center() + vec2(12., 0.), fader.center());
+        assert!((h.app.live.as_ref().unwrap().mix - 0.5).abs() < 0.03);
+        h.click(h.widget("Cancel").unwrap().center());
+        assert_eq!(h.app.live.as_ref().unwrap().mix, 0.);
         h.click(h.widget("Second pad").unwrap().center());
         until_scene(&mut h, "pad on air", &second, |h| &h.app, Harness::frame);
         assert_eq!(h.scene().id, first);
