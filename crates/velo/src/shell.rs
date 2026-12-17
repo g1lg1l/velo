@@ -2,7 +2,8 @@
 //! sheet, the command palette and the rename dialog.
 //! From Ravune (bd10814), trimmed for Velo.
 
-use std::f32::consts::{FRAC_PI_2, PI};
+use crate::dock::Pane;
+use std::f32::consts::FRAC_PI_2;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, CornerRadius, FontId, Id, Key, Modifiers, Popup, RichText, Sense, Stroke, Ui, pos2, vec2};
@@ -16,7 +17,7 @@ use crate::i18n::{self, Lang};
 use crate::keymap::{self, COMMANDS};
 use crate::live::{AudioState, Hearing, Input};
 use crate::theme::{THEME_EXTENSION, Theme};
-use crate::{App, Panels, icons, kit, midi, widgets};
+use crate::{App, Panels, Workspace, icons, kit, midi, widgets};
 use velo_engine::share::Share;
 
 /// What a toast is about: its badge, its title and their color (Sileo's states).
@@ -195,6 +196,24 @@ fn kbd(ui: &mut Ui, t: &Theme, keys: &str) {
     }
 }
 
+impl Workspace {
+    const ALL: [Self; 3] = [Self::Studio, Self::Chat, Self::Live];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Studio => "Studio",
+            Self::Chat => "Chat",
+            Self::Live => "Live",
+        }
+    }
+
+    fn picker(self, ui: &mut Ui, t: &Theme) -> Option<Self> {
+        let current = Self::ALL.iter().position(|v| *v == self).unwrap();
+        let icons = [icons::TREE_STRUCTURE, icons::CHATS, icons::BROADCAST];
+        kit::segmented_icons(ui, t, current, &Self::ALL.map(Self::name), &icons).map(|i| Self::ALL[i])
+    }
+}
+
 impl App {
     // ---- top bar ------------------------------------------------------------
 
@@ -211,11 +230,12 @@ impl App {
         kit::bar(ui, &t, |ui| {
             // the project: its name, plainly, and its menu
             let name = format!("{}{}  {}", self.file_name(), if self.dirty() { " •" } else { "" }, icons::CARET_DOWN);
-            let r = if top.width() < 950. { kit::icon_button(ui, &t, icons::FOLDER_OPEN, &name, false) } else { kit::ghost(ui, &t, None, &name) }.on_hover_text(tr!("The project: new, open, save, export"));
+            let name_width = ui.painter().layout_no_wrap(name.clone(), t.body(), t.fg_text).size().x;
+            let r = if name_width + 961.0 > top.width() { kit::icon_button(ui, &t, icons::FOLDER_OPEN, &name, false) } else { kit::ghost(ui, &t, None, &name) }.on_hover_text(tr!("The project: new, open, save, export"));
             kit::menu(&t, &r).show(|ui| self.file_menu(ui));
             kit::vsep(ui, &t);
-            if let Some(view) = kit::segmented(ui, &t, usize::from(self.performance), &["Studio", "Live"]) {
-                self.performance = view == 1;
+            if let Some(view) = self.workspace.picker(ui, &t) {
+                self.switch_workspace(view);
                 ui.ctx().request_repaint();
             }
             ui.add_space(t.pad);
@@ -255,91 +275,91 @@ impl App {
                     self.command("app.preferences");
                 }
                 kit::vsep(ui, &t);
-                if self.performance {
+                if self.workspace == Workspace::Live {
                     return;
                 }
-                self.chat_toggle(ui, &t);
-                // the panels around the canvas, each glyph turned to its edge; focus mode lights up
-                let open = self.settings.panels;
-                let toggles = [
-                    ("app.focus", icons::CORNERS_OUT, 0.0, tr!("Focus: hide or bring back every panel"), open == Panels::NONE),
-                    ("app.toggle_inspector", icons::SIDEBAR_SIMPLE, PI, tr!("Show or hide the inspector"), open.inspector),
-                    ("app.toggle_sources", icons::SIDEBAR_SIMPLE, -FRAC_PI_2, tr!("Show or hide the macros and sources"), open.sources),
-                    ("app.toggle_scenes", icons::SIDEBAR_SIMPLE, 0.0, tr!("Show or hide the scenes"), open.scenes),
-                ];
-                // by the room there is, not the window's width: the toggles show while they fit
-                // beside what's still to come (undo, redo, the search), and the search has its
-                // words while those fit too
-                let keys = self.settings.keymap.keys("app.palette").first().map(keymap::text).unwrap_or_default();
-                let search_label = tr!("Search commands   {}", keys);
                 let sp = ui.spacing().item_spacing.x;
                 let (button, sep) = (t.control_h + sp, 1.0 + 2.0 * t.gap + sp);
-                let rest = sep + 2.0 * button + sep + button;
-                let room = ui.available_width() - t.pad;
-                let folded = room < 5.0 * button + rest;
-                let words = ui.painter().layout_no_wrap(search_label.clone(), t.body(), t.fg_text).size().x + 20.0 + 2.0 * t.pad + sp;
-                let hud_w = if self.settings.hud { sep + 110.0 } else { 0.0 };
-                let wordy = !folded && room >= 5.0 * button + rest - button + words + hud_w;
-                if folded {
-                    // all of them, and the frame-time HUD, behind one button: each with the
-                    // glyph its own button has, turned to its edge
-                    let r = kit::icon_button(ui, &t, icons::LAYOUT, tr!("Panels and view"), false);
-                    let mut pick = None;
-                    kit::menu(&t, &r).show(|ui| {
-                        for (id, icon, angle, label, on) in toggles.iter().rev() {
-                            if kit::menu_icon_row(ui, icon, *angle, label, *on).clicked() {
-                                pick = Some(*id);
+                let studio = self.workspace == Workspace::Studio;
+                if studio {
+                    self.chat_toggle(ui, &t);
+                    // the panels around the canvas, each glyph turned to its edge; focus mode lights up
+                    let open = self.settings.panels;
+                    let toggles = [
+                        ("app.focus", icons::CORNERS_OUT, 0.0, tr!("Focus: hide or bring back every panel"), open == Panels::NONE),
+                        ("app.toggle_inspector", icons::SIDEBAR_SIMPLE, self.dock_edge(Pane::Inspector).angle(), tr!("Show or hide the inspector"), open.inspector),
+                        ("app.toggle_sources", icons::SIDEBAR_SIMPLE, self.dock_edge(Pane::Deck).angle(), tr!("Show or hide the macros and sources"), open.sources),
+                        ("app.toggle_scenes", icons::SIDEBAR_SIMPLE, self.dock_edge(Pane::Scenes).angle(), tr!("Show or hide the scenes"), open.scenes),
+                    ];
+                    // Leave room for Undo, Redo and command search.
+                    if ui.available_width() < 8.0 * button + 2.0 * sep + t.pad {
+                        // all of them, and the frame-time HUD, behind one button: each with the
+                        // glyph its own button has, turned to its edge
+                        let r = kit::icon_button(ui, &t, icons::LAYOUT, tr!("Panels and view"), false);
+                        let mut pick = None;
+                        kit::menu(&t, &r).show(|ui| {
+                            for (id, icon, angle, label, on) in toggles.iter().rev() {
+                                if kit::menu_icon_row(ui, icon, *angle, label, *on).clicked() {
+                                    pick = Some(*id);
+                                }
                             }
-                        }
-                        ui.separator();
-                        self.preview_choices(ui);
-                        ui.separator();
-                        if ui.selectable_label(self.settings.hud, format!("{}  {}", icons::SPEEDOMETER, tr!("Frame-time HUD"))).clicked() {
-                            self.settings.hud ^= true;
-                        }
-                    });
-                    if let Some(id) = pick {
-                        self.command(id);
-                    }
-                } else {
-                    for (id, icon, angle, label, on) in toggles {
-                        let tip = self.tip(label, id);
-                        let r = if id == "app.focus" { kit::icon_button(ui, &t, icon, &tip, on) } else { kit::panel_toggle(ui, &t, icon, angle, &tip, on) };
-                        if r.clicked() {
+                            ui.separator();
+                            self.preview_choices(ui);
+                            ui.separator();
+                            if ui.selectable_label(self.settings.hud, format!("{}  {}", icons::SPEEDOMETER, tr!("Frame-time HUD"))).clicked() {
+                                self.settings.hud ^= true;
+                            }
+                        });
+                        if let Some(id) = pick {
                             self.command(id);
                         }
-                    }
-                    // where the picture shows: a menu of its places
-                    let showing = self.preview_place() != Preview::Off;
-                    let r = kit::icon_button(ui, &t, icons::MONITOR_PLAY, tr!("Preview: in a window, behind the canvas, beside or under the nodes, or off"), showing);
-                    let hud = self.tip(tr!("Frame-time HUD"), "app.hud");
-                    kit::menu(&t, &r).show(|ui| {
-                        self.preview_choices(ui);
-                        ui.separator();
-                        if ui.selectable_label(self.settings.hud, hud).clicked() {
-                            self.settings.hud ^= true;
+                    } else {
+                        for (id, icon, angle, label, on) in toggles {
+                            let tip = self.tip(label, id);
+                            let r = if id == "app.focus" { kit::icon_button(ui, &t, icon, &tip, on) } else { kit::panel_toggle(ui, &t, icon, angle, &tip, on) };
+                            if r.clicked() {
+                                self.command(id);
+                            }
                         }
-                    });
+                        // where the picture shows: a menu of its places
+                        let showing = self.preview_place() != Preview::Off;
+                        let r = kit::icon_button(ui, &t, icons::MONITOR_PLAY, tr!("Preview: in a window, behind the canvas, beside or under the nodes, or off"), showing);
+                        let hud = self.tip(tr!("Frame-time HUD"), "app.hud");
+                        kit::menu(&t, &r).show(|ui| {
+                            self.preview_choices(ui);
+                            ui.separator();
+                            if ui.selectable_label(self.settings.hud, hud).clicked() {
+                                self.settings.hud ^= true;
+                            }
+                        });
+                    }
+                    kit::vsep(ui, &t);
                 }
-                kit::vsep(ui, &t);
-                if top.width() < 920. {
+                if ui.available_width() < button + t.pad {
                     return;
                 }
-                // undo and redo, with the other actions
-                for (id, icon, label) in [("edit.redo", icons::ARROW_U_UP_RIGHT, self.session.redo_label()), ("edit.undo", icons::ARROW_U_UP_LEFT, self.session.undo_label())] {
-                    let what = if id == "edit.undo" { tr!("Undo") } else { tr!("Redo") };
-                    let tip = self.tip(&format!("{what} {}", label.map_or(tr!("(nothing yet)"), i18n::t)), id);
-                    let r = ui.add_enabled_ui(label.is_some(), |ui| kit::icon_button(ui, &t, icon, &tip, false)).inner;
-                    if r.clicked() {
-                        self.run(id, json!({}));
+                // Keep search accessible even when there is no room for Undo and Redo.
+                if ui.available_width() >= 3.0 * button + sep + t.pad {
+                    for (id, icon, label) in [("edit.redo", icons::ARROW_U_UP_RIGHT, self.session.redo_label()), ("edit.undo", icons::ARROW_U_UP_LEFT, self.session.undo_label())] {
+                        let what = if id == "edit.undo" { tr!("Undo") } else { tr!("Redo") };
+                        let tip = self.tip(&format!("{what} {}", label.map_or(tr!("(nothing yet)"), i18n::t)), id);
+                        let r = ui.add_enabled_ui(label.is_some(), |ui| kit::icon_button(ui, &t, icon, &tip, false)).inner;
+                        if r.clicked() {
+                            self.run(id, json!({}));
+                        }
                     }
+                    kit::vsep(ui, &t);
                 }
-                kit::vsep(ui, &t);
+                let keys = self.settings.keymap.keys("app.palette").first().map(keymap::text).unwrap_or_default();
+                let search_label = tr!("Search commands   {}", keys);
+                let words = ui.painter().layout_no_wrap(search_label.clone(), t.body(), t.fg_text).size().x + 20.0 + 2.0 * t.pad + sp;
+                let hud_w = if studio && self.settings.hud { sep + 110.0 } else { 0.0 };
+                let wordy = ui.available_width() >= words + hud_w + t.pad;
                 let search = if wordy { kit::button(ui, &t, Some(icons::MAGNIFYING_GLASS), &search_label, false) } else { kit::icon_button(ui, &t, icons::MAGNIFYING_GLASS, &search_label, false) };
                 if search.clicked() {
                     self.open_palette();
                 }
-                if wordy && self.settings.hud {
+                if studio && wordy && self.settings.hud {
                     kit::vsep(ui, &t);
                     // the engine's rate, and frames that came late for the output's vsync (with the HUD)
                     let (fps, tip) = match &self.live {
@@ -374,7 +394,7 @@ impl App {
         let (current, level) = (live.audio.input.clone(), live.engine.features.load()[0]);
         let (text, tip) = audio_words(&state, current.as_ref());
         // a narrow bar shortens the name
-        let text = if ui.ctx().content_rect().width() < 810. {
+        let text = if ui.ctx().content_rect().width() < 920. {
             String::new()
         } else if tight && text.chars().count() > 16 {
             format!("{}…", text.chars().take(15).collect::<String>())
@@ -1408,6 +1428,7 @@ impl App {
             ctx.data_mut(|d| {
                 d.remove_temp::<Looked>(looked);
                 d.remove_temp::<String>(search);
+                d.remove_temp::<crate::waves::Waves>(looked.with("waves"));
             });
             return;
         }
@@ -1434,6 +1455,14 @@ impl App {
         egui::Area::new(Id::unique("start")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(true).show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter().rect_filled(rect, 0.0, t.bg_base);
+            // moving lines behind it all, pushed by the pointer, so the screen isn't bare
+            let (pointer, click, now) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten(), i.time));
+            let mut waves = ctx.data_mut(|d| d.get_temp::<crate::waves::Waves>(looked.with("waves"))).unwrap_or_default();
+            waves.paint(ui.painter(), rect, pointer, click, now, t.fg_muted.gamma_multiply(0.35), t.accent, self.settings.reduce_motion);
+            ctx.data_mut(|d| d.insert_temp(looked.with("waves"), waves));
+            if !self.settings.reduce_motion {
+                ctx.request_repaint();
+            }
             let width = (rect.width() - 48.0).min(784.0);
             let column = egui::Rect::from_min_size(pos2(rect.center().x - width / 2.0, rect.top() + (rect.height() * 0.12).max(24.0)), vec2(width, rect.height() * 0.88 - 24.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(column).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
@@ -1581,6 +1610,7 @@ impl App {
         }
         // a project loaded closes it (files.rs); so does leaving
         if leave {
+            self.switch_workspace(self.settings.project_view);
             self.start = false;
         }
         // left for another project with that work still unopened: let go (its file stays, and
@@ -1747,7 +1777,7 @@ impl App {
         // each page's name, and the words of its rows the search finds it by
         // shortcut: the words are listed by hand, so a new row needs its title here to be found
         let pages: [(&str, &str, Vec<&str>); 8] = [
-            (icons::GEAR_SIX, tr!("General"), vec![tr!("Language"), tr!("Editor for shader files"), tr!("UPDATES"), tr!("Check when Velo starts")]),
+            (icons::GEAR_SIX, tr!("General"), vec![tr!("Language"), tr!("Default project view"), tr!("Panel layout"), "Studio", "Chat", "Live", tr!("Editor for shader files"), tr!("UPDATES"), tr!("Check when Velo starts")]),
             (icons::PALETTE, tr!("Appearance"), vec![tr!("THEME"), tr!("Stage theme"), tr!("Accent color"), tr!("Interface scale"), tr!("Full node previews"), tr!("Circuit cables"), tr!("Minimap")]),
             (icons::GAUGE, tr!("Performance"), vec![tr!("Background effects"), tr!("Cable effects"), tr!("Interface effects"), tr!("Reduce motion"), tr!("Half-resolution Blur"), tr!("Adaptive node FPS")]),
             (icons::SPEAKER_HIGH, tr!("Audio"), vec![tr!("Follow the music's tempo"), tr!("Open System Settings")]),
@@ -1907,7 +1937,7 @@ impl App {
     }
 
     fn prefs_general(&mut self, ui: &mut Ui, t: &Theme) {
-        kit::page_title(ui, t, icons::GEAR_SIX, tr!("General"), tr!("Language, the shader editor and updates."));
+        kit::page_title(ui, t, icons::GEAR_SIX, tr!("General"), tr!("Language, project view, shader editor and updates."));
         kit::card(ui, t, "", |ui| {
             // each language under its own name, so it's found whatever the current one is
             let current = Lang::ALL.iter().position(|l| *l == self.settings.language).unwrap_or(0);
@@ -1922,6 +1952,14 @@ impl App {
             if let Some(i) = picked {
                 self.settings.language = Lang::ALL[i];
                 i18n::set(Lang::ALL[i]);
+            }
+            kit::divider(ui, t);
+            if let Some(view) = kit::setting(ui, t, tr!("Default project view"), tr!("When you create or open a project."), |ui| self.settings.project_view.picker(ui, t)) {
+                self.settings.project_view = view;
+            }
+            kit::divider(ui, t);
+            if kit::setting(ui, t, tr!("Panel layout"), tr!("Restore the original Studio and Chat panels for this project."), |ui| kit::button(ui, t, Some(icons::ARROWS_CLOCKWISE), tr!("Reset"), false).clicked()) {
+                self.reset_layout();
             }
             kit::divider(ui, t);
             self.prefs_code(ui, t);
@@ -2353,8 +2391,11 @@ impl App {
         let query = pal.query.to_lowercase();
         let fits = |text: &str| query.split_whitespace().all(|w| text.to_lowercase().contains(w));
         // the app's commands, then operators: (label, note, keys, ready, what it runs)
-        let mut matches: Vec<(&str, &str, String, bool, &'static str)> =
-            COMMANDS.iter().filter(|c| c.id.starts_with("app.") && c.id != "app.palette" && fits(&format!("{} {} {}", c.label, i18n::t(c.label), c.id))).map(|c| (i18n::t(c.label), i18n::t(c.group), map.label(c.id), true, c.id)).collect();
+        let mut matches: Vec<(&str, &str, String, bool, &'static str)> = COMMANDS
+            .iter()
+            .filter(|c| c.id.starts_with("app.") && c.id != "app.palette" && self.workspace.accepts(c.id) && fits(&format!("{} {} {}", c.label, i18n::t(c.label), c.id)))
+            .map(|c| (i18n::t(c.label), i18n::t(c.group), map.label(c.id), true, c.id))
+            .collect();
         matches.extend(OPERATORS.iter().filter(|o| fits(&format!("{} {} {}", o.label, i18n::t(o.label), o.id))).map(|o| {
             let note = if o.example == "{}" { i18n::t(o.description) } else { tr!("needs input: use the UI or a script") };
             (i18n::t(o.label), note, map.label(o.id), o.example == "{}" && (o.poll)(session), o.id)

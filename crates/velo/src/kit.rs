@@ -984,15 +984,26 @@ pub fn segmented(ui: &mut Ui, t: &Theme, current: usize, labels: &[&str]) -> Opt
 
 /// [`segmented`], and the whole control's response (for a right-click menu on it).
 pub fn segmented_with(ui: &mut Ui, t: &Theme, current: usize, labels: &[&str]) -> (Option<usize>, Response) {
+    segmented_impl(ui, t, current, labels, &[])
+}
+
+/// An icon replaces the selection dot, keeping each view recognizable when inactive.
+pub fn segmented_icons(ui: &mut Ui, t: &Theme, current: usize, labels: &[&str], icons: &[&str]) -> Option<usize> {
+    debug_assert_eq!(labels.len(), icons.len());
+    segmented_impl(ui, t, current, labels, icons).0
+}
+
+fn segmented_impl(ui: &mut Ui, t: &Theme, current: usize, labels: &[&str], icons: &[&str]) -> (Option<usize>, Response) {
     let mut picked = None;
     // Reserve the indicator in every segment so the text and dot share a center,
     // and changing the selection never moves the surrounding controls.
     let available = (ui.available_width() - 6.0).max(1.0);
     let measure = |font: &FontId, extra: f32| labels.iter().map(|l| ui.painter().layout_no_wrap(l.to_string(), font.clone(), t.fg_text).size().x + extra).collect::<Vec<f32>>();
-    let (mut font, mut widths, mut marker) = (t.body(), measure(&t.body(), 32.0), 12.0);
+    let mut marker = if icons.is_empty() { 12.0 } else { 19.0 };
+    let (mut font, mut widths) = (t.body(), measure(&t.body(), marker + 20.0));
     if widths.iter().sum::<f32>() > available {
         font = t.small();
-        widths = measure(&font, 24.0);
+        widths = measure(&font, marker + 12.0);
     }
     if widths.iter().sum::<f32>() > available {
         marker = 0.0;
@@ -1040,12 +1051,17 @@ pub fn segmented_with(ui: &mut Ui, t: &Theme, current: usize, labels: &[&str]) -
         let lit = ui.ctx().animate_bool_with_time(id.with(("on", i)), on, t.motion);
         let h = if on { 0.0 } else { hover(ui, t, resp) };
         let color = Theme::mix(Theme::mix(t.fg_muted, t.fg_text, 0.5 * h), t.fg_text, lit);
-        let (words, cut) = fit_text(painter, cell.center() + vec2(marker * 0.5 * lit, 0.0), Align2::CENTER_CENTER, *label, font.clone(), color, cell.width() - marker - 8.0);
+        let offset = if icons.is_empty() { marker * lit } else { marker };
+        let (words, cut) = fit_text(painter, cell.center() + vec2(offset * 0.5, 0.0), Align2::CENTER_CENTER, *label, font.clone(), color, cell.width() - marker - 8.0);
         if cut {
             resp.clone().on_hover_text(*label);
         }
-        if marker > 0.0 && lit > 0.0 {
-            painter.circle_filled(pos2(words.left() - 8.0, cell.center().y), 2.5 * lit, t.accent);
+        if marker > 0.0 {
+            if let Some(icon) = icons.get(i) {
+                icon_at(painter, pos2(words.left() - 12.0, cell.center().y), icon, 14.0, Theme::mix(color, t.accent, lit));
+            } else if lit > 0.0 {
+                painter.circle_filled(pos2(words.left() - 8.0, cell.center().y), 2.5 * lit, t.accent);
+            }
         }
         focus_ring(ui, t, resp, (cell.height() / 2.0) as u8);
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *label));

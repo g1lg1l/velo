@@ -1,5 +1,5 @@
-//! The AI panel (M5; Cmd+I): conversations like Claude's desktop app and Claude Code, on the
-//! right beside the inspector. The user describes a visual, with pictures as references if they
+//! The Chat workspace and Studio's AI panel (Cmd+I) share one conversation.
+//! The user describes a visual, with pictures as references if they
 //! like (attached, dropped on the panel or pasted), and the AI chosen under the box (ai.rs: Claude
 //! Code, Codex, a model behind an API, local or not; its model picked there too) builds it through
 //! Velo's tools: never on the live scene unless allowed, and each reply undoes in one step.
@@ -8,6 +8,10 @@
 //! (Conversation, Message, Tool rows, Suggestions, Prompt Input with attachments) and RareUI (AI
 //! Status's shimmering status, Web Search's typed-in text); its state is a Thinking Orb.
 //! Conversations are kept in Velo's data folder, their pictures beside them.
+
+mod scenes;
+
+use crate::dock::Pane;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,7 +28,7 @@ use crate::ai::{self, Event, Provider, Run, Tokens};
 use crate::orb::{self, State};
 use crate::shell::Tone;
 use crate::theme::Theme;
-use crate::{App, icons, kit, markdown};
+use crate::{App, Workspace, icons, kit, markdown, widgets};
 
 /// What the empty panel offers to try (and sends when clicked).
 const EXAMPLES: [&str; 3] = ["A purple tunnel that pulses on the kick", "Neon kaleidoscope rings for a techno drop", "A slow liquid gradient for a chill set"];
@@ -63,6 +67,8 @@ pub struct Message {
     text: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pictures: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scenes: Option<scenes::Scenes>,
 }
 
 #[derive(Deserialize)]
@@ -73,14 +79,16 @@ enum Sent {
         text: String,
         #[serde(default)]
         pictures: Vec<PathBuf>,
+        #[serde(default)]
+        scenes: Option<scenes::Scenes>,
     },
 }
 
 impl From<Sent> for Message {
     fn from(sent: Sent) -> Self {
         match sent {
-            Sent::Words(text) => Message { text, pictures: Vec::new() },
-            Sent::Message { text, pictures } => Message { text, pictures },
+            Sent::Words(text) => Message { text, ..Default::default() },
+            Sent::Message { text, pictures, scenes } => Message { text, pictures, scenes },
         }
     }
 }
@@ -136,6 +144,9 @@ pub struct Conversation {
     /// The project before the last reply, and after it while nothing else changed it.
     #[serde(skip)]
     before: Option<Project>,
+    /// Graphs changed by this reply, excluding concurrent edits in Studio.
+    #[serde(skip)]
+    edited: HashSet<String>,
     #[serde(skip)]
     after: Option<Project>,
 }
@@ -165,6 +176,9 @@ pub struct Chat {
     chats: Vec<Conversation>,
     current: usize,
     pub draft: String,
+    mentions: Vec<scenes::Link>,
+    scene_menu: scenes::SceneMenu,
+    pub scenes_hidden: bool,
     /// The pictures going with the next message.
     pub pictures: Vec<PathBuf>,
     /// Put the cursor in the box next frame (it was opened from the keyboard).
@@ -214,6 +228,16 @@ pub struct Chat {
 }
 
 impl Chat {
+    #[cfg(test)]
+    pub fn panel_rect(&self) -> Rect {
+        self.rect.unwrap()
+    }
+
+    #[cfg(test)]
+    pub fn offline(provider: Provider) -> Self {
+        Self { loaded: true, checks: vec![(provider, Ok(String::new()))], codex_models: vec![("test".into(), "Test".into())], ..Default::default() }
+    }
+
     fn check(&self, provider: Provider) -> Option<&Result<String, String>> {
         self.checks.iter().find(|c| c.0 == provider).map(|c| &c.1)
     }
@@ -485,7 +509,7 @@ impl App {
         self.chat.focus = true;
     }
 
-    fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.chat.chats.iter().any(|c| c.run.is_some())
     }
 
@@ -503,13 +527,27 @@ impl App {
         }
     }
 
-    /// Sends `text` and its `pictures` with the AI chosen under the box. The agents' server
-    /// comes on if it was off: every AI goes through it.
-    fn chat_send(&mut self, ctx: &egui::Context, text: String, pictures: Vec<PathBuf>) {
-        let text = text.trim().to_string();
-        if text.is_empty() || self.busy() {
-            return;
+    /// Keep a snapshot on the message so Retry cannot pick up a different selection.
+    fn send_draft(&mut self, ctx: &egui::Context) {
+        let scenes = scenes::Scenes::capture(&self.session, self.chat.draft.trim(), &self.chat.mentions);
+        let message = Message { text: self.chat.draft.trim().to_owned(), pictures: self.chat.pictures.clone(), scenes: Some(scenes) };
+        if self.chat_send(ctx, message) {
+            self.chat.draft.clear();
+            self.chat.pictures.clear();
+            self.chat.mentions.clear();
         }
+    }
+
+    fn chat_send(&mut self, ctx: &egui::Context, mut message: Message) -> bool {
+        if message.text.is_empty() || self.busy() {
+            return false;
+        }
+        let scenes = message.scenes.get_or_insert_with(|| scenes::Scenes::capture(&self.session, &message.text, &[]));
+        if let Some(name) = scenes.missing(&self.session.project) {
+            self.say(Tone::Error, tr!("Scene no longer available: {}. Remove the mention or choose another scene.", name));
+            return false;
+        }
+        let prompt = scenes.prompt(&message.text);
         self.load_chats();
         self.settings.agent.enabled = true;
         let prefs = self.settings.ai.clone();
@@ -522,9 +560,10 @@ impl App {
         }
         c.provider = prefs.provider;
         if c.title.is_empty() {
-            c.title = text.chars().take(48).collect();
+            c.title = message.text.chars().take(48).collect();
         }
-        c.items.push(Item::User(Message { text: text.clone(), pictures: pictures.clone() }));
+        let pictures = message.pictures.clone();
+        c.items.push(Item::User(message));
         // a model that doesn't look at pictures gets the words alone
         let pictures = if pictures.is_empty() || prefs.provider.sees_images(&prefs) {
             pictures
@@ -533,8 +572,9 @@ impl App {
             Vec::new()
         };
         c.updated = now();
-        match ai::start(&prefs, prefs.provider, &text, &pictures, c.session.as_deref(), c.history.clone(), ctx.clone()) {
+        match ai::start(&prefs, prefs.provider, &prompt, &pictures, c.session.as_deref(), c.history.clone(), ctx.clone()) {
             Ok(run) => {
+                c.edited.clear();
                 c.run = Some(run);
                 c.started = Some(Instant::now());
                 (c.before, c.after) = (Some(project), None);
@@ -554,6 +594,19 @@ impl App {
         self.chat.guide = false;
         self.chat.jump = true;
         self.save_chats();
+        true
+    }
+
+    /// Compare each panel call separately to exclude references, selections,
+    /// other clients and manual edits made while the AI was thinking.
+    pub(crate) fn track_reply_edits(&mut self, before: &Project) {
+        let Some(reply) = self.chat.chats.iter_mut().find(|c| c.run.is_some()) else { return };
+        let original: HashMap<_, _> = before.graphs().map(|scene| (&scene.id, scene)).collect();
+        for scene in self.session.project.graphs() {
+            if !original.get(&scene.id).is_some_and(|&old| std::ptr::eq(old, scene) || old == scene) {
+                reply.edited.insert(scene.id.clone());
+            }
+        }
     }
 
     /// Takes in what the reply on its way said (every frame, the panel open or not).
@@ -561,6 +614,16 @@ impl App {
         let Some(i) = self.chat.chats.iter().position(|c| c.run.is_some()) else { return };
         if !self.chat.chats[i].take() {
             return;
+        }
+        // The layout is part of the edit, before recording the undo snapshot.
+        let edited = std::mem::take(&mut self.chat.chats[i].edited);
+        for id in edited {
+            if let Some(scene) = self.session.project.scene(&id)
+                && !scene.nodes.is_empty()
+                && self.chat.chats[i].before.as_ref().is_some_and(|p| p.scene(&id) != Some(scene))
+            {
+                self.arrange_after_reply(&id);
+            }
         }
         let project = self.session.project.clone();
         let c = &mut self.chat.chats[i];
@@ -630,7 +693,8 @@ impl App {
     /// Files dropped on the window: the pictures dropped on the open AI panel go with the next
     /// message; the rest is for the canvas.
     pub fn chat_take_drop(&mut self, ctx: &egui::Context, dropped: Vec<PathBuf>) -> Vec<PathBuf> {
-        if dropped.is_empty() || !self.settings.panels.chat || !self.chat.rect.zip(pointer(ctx)).is_some_and(|(r, p)| r.contains(p)) {
+        let visible = self.workspace == Workspace::Chat || (self.workspace == Workspace::Studio && self.settings.panels.chat);
+        if dropped.is_empty() || !visible || !self.chat.rect.zip(pointer(ctx)).is_some_and(|(r, p)| r.contains(p)) {
             return dropped;
         }
         let (pictures, rest): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| is_picture(p) || is_video(p));
@@ -736,6 +800,43 @@ impl App {
         }
     }
 
+    pub(crate) fn chat_monitor(&mut self, ui: &mut Ui, t: &Theme) {
+        kit::region(ui);
+        kit::bar(ui, t, |ui| self.chat_monitor_bar(ui, t));
+        self.preview_overrides(ui, t);
+        self.paint_preview(ui, t, ui.available_rect_before_wrap());
+    }
+
+    /// Selecting a scene to preview leaves the one on air playing until Launch.
+    fn chat_monitor_bar(&mut self, ui: &mut Ui, t: &Theme) {
+        let live = self.live.as_ref().and_then(|l| l.live_scene());
+        let shown = self.session.active().filter(|s| s.id != velo_core::SHARED).or_else(|| live.and_then(|id| self.session.project.scene(id)));
+        let on_air = shown.is_some_and(|s| Some(s.id.as_str()) == live);
+        let (what, color) = if on_air { (tr!("LIVE"), t.accent) } else { (tr!("PREVIEW"), t.fg_muted) };
+        let title = ui.max_rect().with_max_x(ui.max_rect().right() - 84.0);
+        Pane::Output.handle(ui, title);
+        ui.add(Label::new(RichText::new(what).font(Theme::mono(t.text_xs)).color(color)).selectable(false));
+        let Some(scene) = shown else { return };
+        let width = (ui.available_width() - 84.0).max(1.0);
+        ui.add_sized(vec2(width, t.control_h), Label::new(RichText::new(&scene.name).color(t.fg_text)).selectable(false).truncate());
+        let launch = !on_air && scene.layer == velo_core::Layer::Scene;
+        let armed = self.live.as_ref().and_then(|l| l.armed(&scene.id));
+        kit::right(ui, |ui| {
+            if launch {
+                let r = kit::icon_button(ui, t, icons::PLAY, &self.tip(tr!("Launch"), "stage.launch"), armed.is_some());
+                if !self.learnable(ui, &r, &velo_core::Target::LaunchSelected) && r.clicked() {
+                    self.command("stage.launch");
+                }
+                if let Some(progress) = armed {
+                    widgets::countdown(ui, t, progress);
+                }
+            } else {
+                let c = self.session.project.canvas;
+                ui.label(RichText::new(format!("{}×{}", c.width, c.height)).font(Theme::mono(t.text_xs)).color(t.fg_muted));
+            }
+        });
+    }
+
     /// The panel: the conversation, scrolling under a floating prompt bar.
     pub fn chat_panel(&mut self, ui: &mut Ui) {
         self.chat_undo_delete();
@@ -752,10 +853,22 @@ impl App {
         let title = self.conversation().title.clone();
         kit::region(ui);
         kit::bar(ui, &t, |ui| {
+            if self.workspace == Workspace::Chat
+                && self.chat.scenes_hidden
+                && ui.ctx().content_rect().width() >= 820.0
+                && kit::panel_toggle(ui, &t, icons::SIDEBAR_SIMPLE, 0.0, &self.tip(tr!("Show or hide the scenes"), "app.toggle_scenes"), false).clicked()
+            {
+                self.command("app.toggle_scenes");
+            }
+            let title_area = ui.available_rect_before_wrap();
             let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
             orb::paint(ui.painter(), rect.center(), 24.0, state, seconds(), t.accent);
             kit::right(ui, |ui| {
-                if kit::icon_button(ui, &t, icons::CARET_RIGHT, &self.tip(tr!("Hide the AI"), "app.chat"), false).clicked() {
+                let side = self.dock_edge(Pane::Chat);
+                if let Some(edge) = side.picker(ui, &t) {
+                    self.dock_chat(edge);
+                }
+                if self.workspace == Workspace::Studio && kit::icon_button(ui, &t, side.caret(), &self.tip(tr!("Hide the AI"), "app.chat"), false).clicked() {
                     self.settings.panels.chat = false;
                 }
                 if kit::icon_button(ui, &t, icons::PLUS, tr!("New chat"), false).clicked() {
@@ -764,26 +877,50 @@ impl App {
                 let history = kit::icon_button(ui, &t, icons::CHATS, tr!("Chats"), false);
                 kit::menu(&t, &history).width(300.0).show(|ui| self.chats_menu(ui, &t));
                 let name = if title.is_empty() { tr!("New chat").to_string() } else { title.clone() };
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(name).color(t.fg_text)).truncate()));
+                let handle = title_area.with_max_x(ui.available_rect_before_wrap().right());
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(Label::new(RichText::new(name).color(t.fg_text)).selectable(false).truncate()));
+                Pane::Chat.handle(ui, handle);
             });
         });
         let area = ui.available_rect_before_wrap();
+        // Keep messages and the composer on the same readable column, even on a wide display.
+        let wide = area.width() >= 440.0;
+        let short = area.height() <= 360.0;
+        let bottom = if wide && !short { 20.0 } else { t.pad };
+        let inset = if wide { ((area.width() - 820.0) * 0.5).max((area.width() * 0.04).min(32.0)) } else { t.pad };
+
         let bar_h = if self.chat.bar_h > 0.0 { self.chat.bar_h } else { 96.0 };
-        let bar_top = area.bottom() - t.pad - bar_h;
+        let bar_top = area.bottom() - bottom - bar_h;
         // the conversation, under the prompt bar
         // a conversation follows its newest message; a new chat reads from the top
         let empty = self.conversation().items.is_empty();
         let scroll = egui::ScrollArea::vertical().id_salt(("chat", self.chat.current)).auto_shrink(false).stick_to_bottom(!empty);
         let jump = std::mem::take(&mut self.chat.jump);
-        let mut actions = Actions { send: std::mem::take(&mut self.chat.send_now).then(|| (std::mem::take(&mut self.chat.draft), std::mem::take(&mut self.chat.pictures))), ..Default::default() };
+        let mut actions = Actions::default();
+        if std::mem::take(&mut self.chat.send_now) {
+            self.send_draft(ui.ctx());
+        }
         let out = ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+            // Scroll the full panel, inset only the message column.
+            ui.spacing_mut().scroll.floating = true;
             scroll.show(ui, |ui| {
-                let side = t.pad as i8 + 4;
-                Frame::new().inner_margin(egui::Margin { left: side, right: side, top: t.pad as i8, bottom: 0 }).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                ui.add_space(if wide { 20.0 } else { 12.0 });
+                let column = ui.available_rect_before_wrap().shrink2(vec2(inset, 0.0));
+                ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
+                    ui.set_width(column.width());
                     ui.spacing_mut().item_spacing.y = 10.0;
                     self.conversation_ui(ui, &t, state, &mut actions);
-                    ui.add_space(bar_h + t.pad * 3.0);
+                    ui.add_space(
+                        bar_h
+                            + bottom
+                            + if short {
+                                8.0
+                            } else if wide {
+                                22.0
+                            } else {
+                                16.0
+                            },
+                    );
                     // the end of the conversation, to scroll to
                     let end = ui.allocate_response(vec2(1.0, 1.0), Sense::hover());
                     if jump {
@@ -795,8 +932,8 @@ impl App {
         let scrolled = out.inner;
         let at_bottom = scrolled.state.clamped_offset().y + scrolled.inner_rect.height() >= scrolled.content_size.y - 4.0;
         // the fade: the conversation melts into the panel's color above the box
-        let painter = ui.painter_at(area);
-        let fade = Rect::from_min_max(pos2(area.left(), bar_top - 36.0), pos2(area.right(), bar_top));
+        let painter = ui.painter_at(area.shrink2(vec2(inset, 0.0)));
+        let fade = Rect::from_min_max(pos2(area.left(), bar_top - if short { 16.0 } else { 26.0 }), pos2(area.right(), bar_top));
         let mut mesh = egui::Mesh::default();
         for (p, c) in [(fade.left_top(), Color32::TRANSPARENT), (fade.right_top(), Color32::TRANSPARENT), (fade.right_bottom(), t.bg_panel), (fade.left_bottom(), t.bg_panel)] {
             mesh.colored_vertex(p, c);
@@ -817,10 +954,13 @@ impl App {
             }
         }
         // the prompt bar, floating at the bottom
-        let bar = Rect::from_min_max(pos2(area.left() + t.pad, bar_top), pos2(area.right() - t.pad, area.bottom() - t.pad));
+        let bar = Rect::from_min_max(pos2(area.left() + inset, bar_top), pos2(area.right() - inset, area.bottom() - bottom));
         let mut child = ui.new_child(UiBuilder::new().max_rect(bar).layout(Layout::top_down(Align::Min)));
         self.prompt_bar(&mut child, &t);
         self.chat.bar_h = child.min_rect().height();
+        if (self.chat.bar_h - bar_h).abs() > 0.5 {
+            ui.ctx().request_discard("chat prompt height changed");
+        }
         // pictures dragged in from another app: the panel says it takes them
         let panel = ui.max_rect();
         if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) && pointer(ui.ctx()).is_some_and(|p| panel.contains(p)) {
@@ -843,14 +983,19 @@ impl App {
             orb::paint(ui.painter(), rect.center(), 52.0, state, seconds(), t.fg_text);
             ui.add_space(t.gap);
             ui.label(RichText::new(tr!("Describe a visual")).size(t.text_lg).color(t.fg_text));
-            ui.label(small(t, tr!("The AI builds it in a new scene that moves with the music, from Velo's own nodes. Attach pictures as references. Each reply undoes in one step.")).color(t.fg_muted));
+            let hint = if self.workspace == Workspace::Chat {
+                tr!("Start a new scene or tell the AI what to change in this one. Attach a reference image or try a prompt below.")
+            } else {
+                tr!("The AI builds it in a new scene that moves with the music, from Velo's own nodes. Attach pictures as references. Each reply undoes in one step.")
+            };
+            ui.label(small(t, hint).color(t.fg_muted));
         });
         ui.add_space(t.pad);
         ui.spacing_mut().item_spacing.y = 6.0;
         for example in EXAMPLES {
             let text = crate::i18n::t(example);
             if suggestion(ui, t, text).clicked() {
-                actions.send = Some((text.to_string(), std::mem::take(&mut self.chat.pictures)));
+                actions.send = Some(Message { text: text.to_string(), pictures: std::mem::take(&mut self.chat.pictures), scenes: None });
             }
         }
         ui.add_space(t.pad);
@@ -923,8 +1068,9 @@ impl App {
             }
             match item {
                 Item::User(message) => {
-                    // a new exchange: room above it (AI Elements' Message, py-4)
-                    ui.add_space(if n == 0 { 4.0 } else { 18.0 });
+                    if n > 0 {
+                        ui.add_space(16.0);
+                    }
                     if !message.pictures.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Min).with_main_wrap(true), |ui| {
                             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -933,14 +1079,8 @@ impl App {
                             }
                         });
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        Frame::new().fill(t.bg_control).corner_radius(CornerRadius::same(t.radius_md + 6)).inner_margin(egui::Margin::symmetric(14, 9)).show(ui, |ui| {
-                            ui.set_max_width(width * 0.85);
-                            // the bubble sits on the right, its text reads from the left
-                            ui.with_layout(Layout::top_down(Align::Min), |ui| prose(ui, t, &message.text, t.fg_text, true));
-                        });
-                    });
-                    ui.add_space(4.0);
+                    user_bubble(ui, t, message);
+                    ui.add_space(8.0);
                 }
                 Item::Text { text, shown } => {
                     let total = text.chars().count();
@@ -986,7 +1126,7 @@ impl App {
                     let last = last_message.is_some_and(|m| n > m);
                     let card = problem_card(ui, t, provider, text, retry.is_some() && last);
                     if card.retry {
-                        actions.send = retry.as_ref().map(|m| (m.text.clone(), m.pictures.clone()));
+                        actions.send = retry.clone();
                     }
                     actions.terminal |= card.terminal;
                     if card.copy {
@@ -1016,7 +1156,7 @@ impl App {
                             if let Some(m) = retry.as_ref().filter(|_| Some(n) == last_end && !retry_on_card)
                                 && quiet(ui, t, Some(icons::ARROW_CLOCKWISE), tr!("Retry")).on_hover_text(tr!("Send the same message again")).clicked()
                             {
-                                actions.send = Some((m.text.clone(), m.pictures.clone()));
+                                actions.send = Some(m.clone());
                             }
                             if Some(n) == last_end && changed && quiet(ui, t, Some(icons::ARROW_U_UP_LEFT), tr!("Undo")).on_hover_text(tr!("Take back everything this reply changed")).clicked() {
                                 actions.undo = Some(current);
@@ -1046,7 +1186,6 @@ impl App {
         if c.run.is_some() && !matches!(c.items.last(), Some(Item::Steps(_))) {
             let elapsed = c.started.map_or(0, |s| s.elapsed().as_secs());
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-            ui.painter().rect_filled(rect, t.radius_md, Theme::mix(t.bg_panel, t.accent, 0.045));
             paint_state(ui, t, rect.left_center() + vec2(16.0, 0.0), StepState::Running);
             let right = clock_label(ui, t, rect.right_center() - vec2(12.0, 0.0), elapsed);
             shimmer(ui, t, rect.left_center() + vec2(32.0, 0.0), right, tr!("Thinking"));
@@ -1251,8 +1390,8 @@ impl App {
     }
 
     fn apply(&mut self, ctx: &egui::Context, actions: Actions) {
-        if let Some((text, pictures)) = actions.send {
-            self.chat_send(ctx, text, pictures);
+        if let Some(message) = actions.send {
+            self.chat_send(ctx, message);
         }
         if let Some(i) = actions.undo {
             self.undo_reply(i);
@@ -1281,8 +1420,7 @@ impl App {
         }
     }
 
-    /// The prompt bar (AI Elements' Prompt Input): a rounded field that lights up while you
-    /// type and grows with the text, the pictures going with it above, then a button to attach
+    /// The prompt bar (AI Elements' Prompt Input): a rounded field that grows with the text, the pictures going with it above, then a button to attach
     /// more, which AI answers, and one round button that sends or stops. Enter sends,
     /// Shift+Enter starts a new line; a picture, or pictures and videos copied as files, pasted
     /// into it are attached.
@@ -1290,8 +1428,7 @@ impl App {
         let running = self.busy();
         let id = egui::Id::unique("chat-prompt");
         let focused = ui.ctx().memory(|m| m.has_focus(id));
-        let glow = ui.ctx().animate_bool_with_time(id.with("glow"), focused, t.motion);
-        let stroke = Stroke::new(1.0, Theme::mix(Theme::mix(t.line, t.fg_muted, 0.2), t.accent, glow * 0.78));
+        let stroke = Stroke::new(1.0, Theme::mix(t.line, t.fg_muted, 0.15));
         let pasted: Vec<std::sync::Arc<egui::ColorImage>> = if focused { ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::PasteImage(p) = e { Some(p.clone()) } else { None }).collect()) } else { Vec::new() };
         // egui-winit pastes only text or a picture and keeps the key press, so a V let go of with
         // no press seen was a paste: files copied in a file manager are read here
@@ -1318,65 +1455,64 @@ impl App {
             (self.chat.chats[self.chat.current].context, limits)
         });
         let (mut clicked, mut enter, mut attach, mut remove) = (false, false, false, None);
-        let frame = Frame::new().fill(t.bg_card).stroke(stroke).corner_radius(t.radius_md).inner_margin(egui::Margin { left: 5, right: 7, top: 13, bottom: 5 }).show(ui, |ui| {
+        let wide = ui.available_width() >= 400.0;
+        let radius = if wide { t.radius_md + 6 } else { t.radius_md };
+        let mut margin = if wide { egui::Margin { top: 14, left: 12, right: 10, bottom: 8 } } else { egui::Margin::same(8) };
+        // Include the thumbnail close buttons in the scrollable area.
+        if !thumbs.is_empty() {
+            margin.top -= 7;
+        }
+        let frame = Frame::new().fill(t.bg_card).stroke(stroke).corner_radius(radius).inner_margin(margin).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if !thumbs.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    for (i, tex) in thumbs.iter().enumerate() {
-                        let r = picture(ui, t, tex.as_ref(), 52.0);
-                        // its × in the corner
-                        let x = Rect::from_center_size(r.rect.right_top() + vec2(-9.0, 9.0), vec2(16.0, 16.0));
-                        let xr = ui.interact(x, r.id.with("remove"), Sense::click()).on_hover_text(tr!("Remove"));
-                        let k = (kit::hover(ui, t, &xr) * 0.5 + if r.hovered() || xr.hovered() { 0.5 } else { 0.25 }).min(1.0);
-                        ui.painter().circle_filled(x.center(), 8.0, t.bg_base.gamma_multiply(0.6 + 0.4 * k));
-                        kit::icon_at(ui.painter(), x.center(), icons::X, 10.0, t.fg_text.gamma_multiply(0.5 + 0.5 * k));
-                        if xr.clicked() {
-                            remove = Some(i);
+            ui.spacing_mut().item_spacing.y = if wide { 14.0 } else { 8.0 };
+            // A caret scroll request can briefly shade the entire line in a short editor.
+            ui.spacing_mut().scroll.fade.strength = 0.0;
+            // In a short bottom dock even a long draft leaves the title and controls accessible.
+            let body_height = self.chat.rect.map_or(200.0, |rect| (rect.height() - t.bar_h - 146.0).clamp(36.0, if thumbs.is_empty() { 200.0 } else { 300.0 }));
+            egui::ScrollArea::vertical().id_salt("chat-draft").animated(false).min_scrolled_height(32.0).max_height(body_height).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
+                if !thumbs.is_empty() {
+                    ui.add_space(7.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+                        for (i, tex) in thumbs.iter().enumerate() {
+                            let r = picture(ui, t, tex.as_ref(), if wide { 64.0 } else { 52.0 });
+                            let x = Rect::from_center_size(r.rect.right_top() + vec2(-3.0, 3.0), vec2(20.0, 20.0));
+                            let xr = ui.interact(x, r.id.with("remove"), Sense::click()).on_hover_text(tr!("Remove"));
+                            let k = (kit::hover(ui, t, &xr) * 0.5 + if r.hovered() || xr.hovered() { 0.5 } else { 0.25 }).min(1.0);
+                            ui.painter().circle(x.center(), 9.5, Theme::mix(t.bg_card, t.bg_control, k), Stroke::new(1.0, t.line));
+                            kit::icon_at(ui.painter(), x.center(), icons::X, 12.0, Theme::mix(t.fg_muted, t.fg_text, k));
+                            if xr.clicked() {
+                                remove = Some(i);
+                            }
                         }
+                    });
+                    if !sees {
+                        ui.add(Label::new(small(t, tr!("{} doesn't look at pictures: they won't be sent. Pick a model that does in the menu below.", who(&self.settings.ai, &[]))).color(t.warn)).wrap());
                     }
-                });
-                if !sees {
-                    ui.add(Label::new(small(t, tr!("{} doesn't look at pictures: they won't be sent. Pick a model that does in the menu below.", who(&self.settings.ai, &[]))).color(t.warn)).wrap());
                 }
-                ui.add_space(4.0);
-            }
-            // as tall as its text, up to a point, then it scrolls
-            let edit = egui::TextEdit::multiline(&mut self.chat.draft)
-                .id(id)
-                .frame(Frame::NONE)
-                .margin(egui::Margin::symmetric(14, 2))
-                .hint_text(RichText::new(tr!("Describe a visual…")).color(t.fg_muted))
-                .desired_rows(2)
-                .desired_width(f32::INFINITY)
-                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
-            let r = egui::ScrollArea::vertical().id_salt("chat-draft").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| ui.add(edit)).inner;
-            if std::mem::take(&mut self.chat.focus) {
-                r.request_focus();
-            }
-            enter = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
-            ui.add_space(8.0);
+                let indent = if wide { 5 } else { 2 };
+                enter = Frame::new().inner_margin(egui::Margin::symmetric(indent, 0)).show(ui, |ui| self.chat_editor(ui, t, id, wide)).inner;
+            });
             let effort = (provider != Provider::Local).then(|| effort_name(&self.settings.ai.effort));
             let effort_w = effort.map_or(0.0, |e| bar_width(ui, t, e, true, false) + 4.0);
             // Give account limits a separate line when they'd squeeze the model picker.
             let mut gauge_w = gauge.as_ref().map_or(0.0, |(context, limits)| gauge_width(ui, t, *context, limits));
-            if gauge_w > 0.0 && ui.available_width() < 194.0 + effort_w + gauge_w {
+            let show_scene = !self.session.project.scenes.is_empty();
+            let min_controls = if show_scene { 270.0 } else { 194.0 };
+            if gauge_w > 0.0 && ui.available_width() < min_controls + effort_w + gauge_w {
                 if let Some((context, limits)) = &gauge {
                     ui.horizontal(|ui| usage_gauge(ui, t, *context, limits));
                 }
                 gauge_w = 0.0;
-                ui.add_space(t.gap);
             }
+            // Centre the smaller attachment and model controls on the send button.
+            ui.spacing_mut().interact_size.y = 28.0;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let (add, button) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                let hover = kit::hover(ui, t, &button);
-                ui.painter().rect_filled(add, t.radius_sm, t.bg_control.gamma_multiply(hover));
-                kit::icon_at(ui.painter(), add.center(), icons::PLUS, 14.0, Theme::mix(t.fg_muted, t.fg_text, hover));
-                attach = button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("Attach pictures (or drop or paste them)")).clicked();
-                self.provider_menu(ui, t, effort_w + gauge_w);
-                if let Some(effort) = effort {
-                    self.effort_menu(ui, t, effort);
+                ui.spacing_mut().item_spacing.x = if wide { 4.0 } else { 2.0 };
+                attach = prompt_action(ui, t, icons::PLUS, tr!("Attach pictures (or drop or paste them)")).clicked();
+                if show_scene {
+                    let room = ui.available_width() - 166.0 - effort_w - gauge_w;
+                    self.chat_scene_picker(ui, t, id, room);
                 }
                 kit::right(ui, |ui| {
                     // one round button: an arrow to send, a square to stop
@@ -1399,32 +1535,14 @@ impl App {
                         usage_gauge(ui, t, *context, limits);
                         ui.add_space(6.0);
                     }
+                    if let Some(effort) = effort {
+                        self.effort_menu(ui, t, effort);
+                    }
+                    self.provider_menu(ui, t);
                 });
             });
         });
-        // the beam rides the border, and follows the pointer over the box; it goes while typing
-        let box_rect = frame.response.rect;
-        self.chat.composer = Some(box_rect);
-        let pointer = ui.ctx().pointer_hover_pos().filter(|p| box_rect.contains(*p));
-        let lit = ui.ctx().animate_bool_with_time(id.with("beam"), pointer.is_some(), t.motion * 2.0);
-        let off = ui.ctx().animate_bool_with_time(id.with("beam-off"), focused, t.motion);
-        let strength = if t.motion > 0.0 { 0.65 * lit * (1.0 - off) } else { 0.0 };
-        if strength > 0.0 {
-            let (dt, key) = (ui.input(|i| i.stable_dt).min(0.1), id.with("beam-turn"));
-            let was: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
-            let turn = match pointer {
-                // its light (0.68 of a turn past where the gradient starts) eases to the pointer
-                Some(p) => {
-                    let to = p - box_rect.center();
-                    let aim = to.x.atan2(-to.y) - 0.68 * std::f32::consts::TAU;
-                    was + ((aim - was + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI) * (dt * 10.0).min(1.0)
-                }
-                None => was + dt * std::f32::consts::TAU / 1.96,
-            };
-            ui.data_mut(|d| d.insert_temp(key, turn));
-            beam(ui.painter(), box_rect, f32::from(t.radius_md), strength, turn);
-            kit::animate(ui.ctx());
-        }
+        self.chat.composer = Some(frame.response.rect);
         if let Some(i) = remove {
             self.chat.pictures.remove(i);
         }
@@ -1450,22 +1568,19 @@ impl App {
             self.session.close_merge();
             self.save_chats();
         } else if !running && (clicked || enter) && !self.chat.draft.trim().is_empty() {
-            let (text, pictures) = (std::mem::take(&mut self.chat.draft), std::mem::take(&mut self.chat.pictures));
-            self.chat_send(ui.ctx(), text, pictures);
+            self.send_draft(ui.ctx());
             ui.ctx().memory_mut(|m| m.request_focus(id));
         }
     }
 
-    /// Which AI answers and with which model: a button under the box, as wide as the row leaves
-    /// it (`beside`: the effort's button after it). Its menu tries each provider, lists its
-    /// models, connects a service in a click and tests it.
-    fn provider_menu(&mut self, ui: &mut Ui, t: &Theme, beside: f32) {
+    /// Which AI answers and with which model, in the space left by the other controls.
+    fn provider_menu(&mut self, ui: &mut Ui, t: &Theme) {
         let ready = match self.chat.check(self.settings.ai.provider) {
             Some(Ok(_)) => Theme::TONE_DONE,
             Some(Err(_)) => t.error,
             None => t.fg_muted,
         };
-        let room = ui.available_width() - beside - t.control_h - 2.0 * t.gap;
+        let room = ui.available_width();
         // the model when one is picked, else who answers with its own
         let provider = self.settings.ai.provider;
         let shown = match provider.model(&mut self.settings.ai).trim() {
@@ -1502,7 +1617,9 @@ impl App {
     /// How long the model thinks: a button under the box, and over it a slider from faster to
     /// smarter with a stop per effort, as Claude's apps have it.
     fn effort_menu(&mut self, ui: &mut Ui, t: &Theme, name: &str) {
-        let r = bar_button(ui, t, Some(icons::SPARKLE), None, name, false, f32::INFINITY).on_hover_text(tr!("Effort: how long the model thinks before it acts"));
+        // Preserve room for the model when the toolbar is narrow.
+        let label = if ui.available_width() < bar_width(ui, t, name, true, false) + 82.0 { "" } else { name };
+        let r = bar_button(ui, t, Some(icons::SPARKLE), None, label, false, f32::INFINITY).on_hover_text(format!("{name} · {}", tr!("Effort: how long the model thinks before it acts")));
         let at = ai::EFFORTS.iter().position(|e| *e == self.settings.ai.effort).unwrap_or(2);
         let mut picked = None;
         // over the box, from its left edge, as it sits at the bottom of the panel
@@ -1712,7 +1829,7 @@ impl App {
 /// What the conversation asked for while drawing (applied after it).
 #[derive(Default)]
 struct Actions {
-    send: Option<(String, Vec<PathBuf>)>,
+    send: Option<Message>,
     undo: Option<usize>,
     copy: Option<(usize, usize)>,
     /// Something was copied: the toast says so.
@@ -1723,6 +1840,24 @@ struct Actions {
 
 /// Where "Open the Terminal" opens one: Terminal on macOS, PowerShell on Windows.
 const TERMINAL: bool = cfg!(any(target_os = "macos", windows));
+
+/// Keep the text left-aligned inside a right-aligned bubble sized to its contents.
+fn user_bubble(ui: &mut Ui, t: &Theme, message: &Message) -> Rect {
+    let mentions = message.scenes.as_ref().map_or(&[][..], |s| s.mentions.as_slice());
+    let size = t.text_md + 1.0;
+    let format = TextFormat { font_id: FontId::proportional(size), color: t.fg_text, line_height: Some((size * 1.55).round()), ..Default::default() };
+    let mut job = scenes::highlighted(&message.text, mentions, format, t);
+    let margin = egui::Margin::symmetric(14, 8);
+    job.wrap.max_width = (ui.available_width() * 0.85 - margin.sum().x).max(1.0);
+    let text = ui.painter().layout_job(job);
+    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+        let bubble = Frame::new().fill(t.bg_control).corner_radius(CornerRadius::same(t.radius_md + 6)).inner_margin(margin);
+        let result = bubble.show(ui, |ui| ui.add(Label::new(text.clone()).selectable(true)));
+        scenes::mention_icons(ui, t, &text, result.inner.rect.min, mentions, None);
+        result.response.rect
+    })
+    .inner
+}
 
 /// Readable plain text (AI Elements' Response): 14 px on a 22-px line, paragraphs apart.
 fn prose(ui: &mut Ui, t: &Theme, text: &str, color: Color32, selectable: bool) {
@@ -1781,96 +1916,6 @@ fn picture(ui: &mut Ui, t: &Theme, tex: Option<&TextureHandle>, size: f32) -> eg
     }
 }
 
-/// Border Beam (libraries.dev/beam, its "colorful" look), redone for egui: colors that sit along
-/// the border (green on the left, orange on top, pink and violet on the right, indigo below), a
-/// light that rides it and shows them, a soft glow inside. Beam's own numbers, its blurs as rings
-/// that fade. `strength` 0..1; `turn`: where its conic gradients start, in radians clockwise
-/// from the top (Beam turns it once every 1.96 s).
-fn beam(painter: &egui::Painter, rect: Rect, radius: f32, strength: f32, turn: f32) {
-    use egui::Vec2;
-    use std::f32::consts::{FRAC_PI_2, PI, TAU};
-    // where each color sits (a fraction of the box), how far it reaches (px), its color, and its
-    // alpha in the glow; the first one on top
-    const SPOTS: [(f32, f32, f32, f32, [f32; 3], f32); 8] = [
-        (0.02, 0.68, 9.0, 18.0, [50.0, 200.0, 80.0], 0.5),
-        (0.02, 0.68, 4.0, 8.0, [30.0, 185.0, 170.0], 0.45),
-        (0.72, -0.03, 59.0, 9.0, [255.0, 120.0, 40.0], 0.35),
-        (0.74, 1.0, 42.0, 7.0, [100.0, 70.0, 255.0], 0.35),
-        (1.0, 0.27, 10.0, 17.0, [240.0, 50.0, 180.0], 0.3),
-        (1.0, 0.27, 10.0, 18.0, [180.0, 40.0, 240.0], 0.4),
-        (1.0, 0.27, 5.0, 10.0, [40.0, 140.0, 255.0], 0.3),
-        (1.0, 0.27, 11.0, 12.0, [255.0, 50.0, 100.0], 0.3),
-    ];
-    // the conic gradients that turn: the light on the line, the glow's window, the bloom
-    const LINE: [(f32, f32); 11] = [(0.0, 0.0), (0.54, 0.0), (0.57, 0.1), (0.6, 0.3), (0.63, 0.6), (0.66, 0.75), (0.69, 0.6), (0.72, 0.3), (0.75, 0.1), (0.78, 0.0), (1.0, 0.0)];
-    const GLOW: [(f32, f32); 10] = [(0.0, 0.0), (0.22, 0.0), (0.28, 0.12), (0.36, 0.4), (0.46, 1.0), (0.82, 1.0), (0.88, 0.4), (0.94, 0.12), (0.97, 0.0), (1.0, 0.0)];
-    const BLOOM: [(f32, f32); 14] = [(0.0, 0.0), (0.58, 0.0), (0.62, 0.03), (0.65, 0.08), (0.67, 0.2), (0.69, 0.45), (0.7, 0.85), (0.705, 0.85), (0.715, 0.45), (0.73, 0.2), (0.75, 0.08), (0.78, 0.03), (0.82, 0.0), (1.0, 0.0)];
-    if strength <= 0.0 || rect.width() < 1.0 {
-        return;
-    }
-    let ramp = |stops: &[(f32, f32)], f: f32| stops.windows(2).find(|w| f <= w[1].0).map_or(0.0, |w| w[0].1 + (w[1].1 - w[0].1) * (f - w[0].0) / (w[1].0 - w[0].0).max(1e-6));
-    // premultiplied, 0..1; `glow`: the spots as the glow has them, else at full alpha
-    let spots = |p: Pos2, glow: bool| {
-        SPOTS.iter().rev().fold([0.0f32; 4], |under, (x, y, rx, ry, rgb, alpha)| {
-            let d = vec2((p.x - rect.left() - x * rect.width()) / rx, (p.y - rect.top() - y * rect.height()) / ry).length();
-            let a = (1.0 - d).max(0.0) * if glow { *alpha } else { 1.0 };
-            [rgb[0] / 255.0 * a + under[0] * (1.0 - a), rgb[1] / 255.0 * a + under[1] * (1.0 - a), rgb[2] / 255.0 * a + under[2] * (1.0 - a), a + under[3] * (1.0 - a)]
-        })
-    };
-    let color = |c: [f32; 4], k: f32| {
-        let k = (k * strength).clamp(0.0, 1.0);
-        let to = |v: f32| (v * k * 255.0).round().clamp(0.0, 255.0) as u8;
-        Color32::from_rgba_premultiplied(to(c[0] * 1.25), to(c[1] * 1.25), to(c[2] * 1.25), to(c[3]))
-    };
-    // the border, a point every few pixels, each with the way in, clockwise from the top right
-    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
-    let corners = [(rect.right_top() + vec2(-r, r), -FRAC_PI_2), (rect.right_bottom() + vec2(-r, -r), 0.0), (rect.left_bottom() + vec2(r, -r), FRAC_PI_2), (rect.left_top() + vec2(r, r), PI)];
-    let mut ring: Vec<(Pos2, Vec2)> = Vec::new();
-    for (i, (c, start)) in corners.iter().enumerate() {
-        for k in 0..=8 {
-            let d = Vec2::angled(start + FRAC_PI_2 * k as f32 / 8.0);
-            ring.push((*c + d * r, -d));
-        }
-        let (out, (next, next_start)) = (Vec2::angled(start + FRAC_PI_2), corners[(i + 1) % 4]);
-        let (from, to) = (*c + out * r, next + Vec2::angled(next_start) * r);
-        let n = ((to - from).length() / 4.0) as usize;
-        ring.extend((1..n).map(|k| (from + (to - from) * k as f32 / n as f32, -out)));
-    }
-    let mut mesh = egui::Mesh::default();
-    // a band along the border, from `near` to `far` px in, its color at each end
-    let mut band = |near: f32, far: f32, paint: &dyn Fn(Pos2, f32) -> (Color32, Color32)| {
-        let base = mesh.vertices.len() as u32;
-        for (p, inward) in &ring {
-            let to = *p - rect.center();
-            let f = ((to.x.atan2(-to.y) - turn) / TAU).rem_euclid(1.0); // clockwise from the top, as CSS turns
-            let (a, b) = paint(*p, f);
-            mesh.colored_vertex(*p + *inward * near, a);
-            mesh.colored_vertex(*p + *inward * far, b);
-        }
-        let n = ring.len() as u32;
-        for i in 0..n {
-            let (a, b) = (base + 2 * i, base + 2 * ((i + 1) % n));
-            mesh.add_triangle(a, a + 1, b);
-            mesh.add_triangle(b, a + 1, b + 1);
-        }
-    };
-    // the glow inside: the colors and a faint white, through the turning window
-    band(0.5, 12.0, &|p, f| {
-        let [r, g, b, a] = spots(p, true);
-        (color([r + 0.3 * (1.0 - a), g + 0.3 * (1.0 - a), b + 0.3 * (1.0 - a), a + 0.3 * (1.0 - a)], 0.24 * ramp(&GLOW, f)), Color32::TRANSPARENT)
-    });
-    // the line: the light over the colors
-    band(0.0, 1.2, &|p, f| {
-        let w = ramp(&LINE, f);
-        let [r, g, b, a] = spots(p, false);
-        let c = color([w + r * (1.0 - w), w + g * (1.0 - w), w + b * (1.0 - w), w + a * (1.0 - w)], 0.46);
-        (c, c)
-    });
-    // the bloom: the light, blurred
-    band(0.5, 9.0, &|_, f| (color([1.0; 4], 0.38 * ramp(&BLOOM, f)), Color32::TRANSPARENT));
-    painter.add(mesh);
-}
-
 /// An effort as the box names it. Its words have lines of their own in the catalog ("effort:
 /// High"): the audio's High is another word in Italian.
 fn effort_name(effort: &str) -> &'static str {
@@ -1896,6 +1941,16 @@ fn composer_menu(r: &egui::Response, t: &Theme, bar: Rect, body: impl FnOnce(&mu
 
 fn bar_width(ui: &Ui, t: &Theme, text: &str, icon: bool, caret: bool) -> f32 {
     ui.painter().layout_no_wrap(text.to_string(), t.small(), t.fg_text).size().x + if icon { 23.0 } else { 16.0 } + if caret { 20.0 } else { 7.0 }
+}
+
+/// Keep the attach and mention glyphs on the same baseline as the scene thumbnail.
+fn prompt_action(ui: &mut Ui, t: &Theme, glyph: &str, tip: &str) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+    let hover = kit::hover(ui, t, &r);
+    ui.painter().rect_filled(rect, t.radius_sm, t.bg_control.gamma_multiply(hover));
+    kit::icon_at(ui.painter(), rect.center(), glyph, 16.0, Theme::mix(t.fg_muted, t.fg_text, 0.65 + hover * 0.35));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
 }
 
 /// A button of the row under the box (who answers, the effort): an icon, or a dot when Velo
@@ -2190,7 +2245,6 @@ fn strip(ui: &mut Ui, t: &Theme, parts: &[(Option<&str>, String, String, String)
     }
     let (rect, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same((height / 2.0) as u8), Theme::mix(t.bg_panel, t.fg_text, 0.035));
     let mut x = rect.left();
     for (i, g) in galleys.iter().take(shown).enumerate() {
         let part = Rect::from_min_size(pos2(x, rect.top()), vec2(g.size().x + 2.0 * PAD, height));
@@ -2244,8 +2298,6 @@ fn steps_row(ui: &mut Ui, t: &Theme, steps: &[Step], progress: f32, project: &Pr
     let k = kit::hover(ui, t, &resp);
     let painter = ui.painter();
     let live = elapsed.is_some();
-    let tint = if live { t.accent } else { t.fg_text };
-    painter.rect_filled(rect, t.radius_md, Theme::mix(t.bg_panel, tint, 0.045 + 0.045 * k));
     let y = rect.center().y;
     paint_state(ui, t, pos2(rect.left() + 16.0, y), if live && failed == 0 { StepState::Running } else { state });
     let count = if steps.len() == 1 { tr!("1 step").to_string() } else { tr!("{} steps", steps.len()) };
@@ -2415,7 +2467,119 @@ mod tests {
     use super::*;
 
     fn said(text: &str) -> Item {
-        Item::User(Message { text: text.into(), pictures: Vec::new() })
+        Item::User(Message { text: text.into(), ..Default::default() })
+    }
+
+    #[test]
+    fn each_prompt_captures_the_current_scene_even_for_identical_names() {
+        let mut app = App::for_tests();
+        let text = "Make it blue";
+        let context = |app: &App| {
+            let prompt = scenes::Scenes::capture(&app.session, text, &[]).prompt(text);
+            let (prefix, words) = prompt.split_once("\n\n").unwrap();
+            assert_eq!(words, text);
+            let data: Value = serde_json::from_str(prefix.split_once(": ").unwrap().1).unwrap();
+            data["scene"].clone()
+        };
+        assert_eq!(context(&app), Value::Null);
+        let name = "Intro \"1\"";
+        app.run("scene.add", json!({"name": name}));
+        let first = context(&app);
+        assert_eq!(first, json!({"id": app.session.active_scene, "name": name}));
+        app.run("scene.add", json!({"name": name}));
+        assert_ne!(context(&app)["id"], first["id"]);
+        app.run("scene.select", json!({"scene": first["id"]}));
+        assert_eq!(context(&app), first);
+    }
+
+    #[test]
+    fn chat_bubbles_fit_short_messages_and_keep_line_spacing_with_mentions() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut app = App::for_tests();
+        app.run("scene.add", json!({"name":"Intro"}));
+        let t = &app.theme;
+        t.apply(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(460.0);
+            let right = ui.max_rect().right();
+            let mut msg = Message { text: "Ok".into(), ..Default::default() };
+            let short = user_bubble(ui, t, &msg);
+            assert!(short.width() < 80.0 && (short.right() - right).abs() < 1.0, "{short:?}");
+            msg.text = "Use @Intro\nas a reference".into();
+            let plain = user_bubble(ui, t, &msg);
+            msg.scenes = Some(scenes::Scenes::capture(&app.session, &msg.text, &[]));
+            let marked = user_bubble(ui, t, &msg);
+            assert_eq!(plain.height(), marked.height());
+            assert!(marked.height() >= short.height() + 20.0);
+            msg.text = "Copy the colors from @Intro. ".repeat(10);
+            let long = user_bubble(ui, t, &msg);
+            assert!(long.width() <= 460.0 * 0.85 + 1.0 && long.height() > marked.height());
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn prompt_text_stays_put_between_keystrokes() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut app = App::for_tests();
+        app.run("scene.add", json!({"name":"Intro"}));
+        app.switch_workspace(Workspace::Chat);
+        app.chat = Chat::offline(Provider::Local);
+        app.settings.ai.provider = Provider::Local;
+        app.chat.focus = true;
+        app.theme.apply(&ctx);
+        let mut origin = None;
+        for ch in ["", "", "H", "", "e", "", "l", "", "l", "o", "", " ", "@", "I", "n", "t", "r", "o", ""] {
+            let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 620.0))), ..Default::default() };
+            if !ch.is_empty() {
+                input.events.push(egui::Event::Text(ch.into()));
+            }
+            let out = ctx.run_ui(input, |ui| app.chat_panel(ui));
+            if !app.chat.draft.is_empty() {
+                let text = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(text) if text.galley.text() == app.chat.draft => Some(text),
+                        _ => None,
+                    })
+                    .expect("the edited draft should be visible in the same frame");
+                assert_eq!(*origin.get_or_insert(text.pos), text.pos);
+                assert_eq!(text.galley.job.sections[0].format.color, app.theme.fg_text);
+            }
+            out.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn prompt_grows_by_one_line_at_a_time() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut app = App::for_tests();
+        app.run("scene.add", json!({"name":"Intro"}));
+        app.switch_workspace(Workspace::Chat);
+        app.chat = Chat::offline(Provider::Local);
+        app.settings.ai.provider = Provider::Local;
+        let theme = app.theme.clone();
+        theme.apply(&ctx);
+        let mut height = |draft: &str| {
+            app.chat.draft = draft.into();
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                kit::region(ui);
+                ui.set_width(600.0);
+                app.prompt_bar(ui, &theme);
+            })
+            .drop_without_applying_deltas();
+            app.chat.composer.unwrap().height()
+        };
+        let empty = height("");
+        let one = height("Make it blue");
+        let two = height("Make it blue\nKeep the motion");
+        assert!((empty - one).abs() <= 2.0, "{empty} vs {one}");
+        assert!((20.0..=24.0).contains(&(two - one)), "{one} vs {two}");
+        assert_eq!(height("Short"), one);
     }
 
     #[test]
@@ -2428,15 +2592,81 @@ mod tests {
         app.conversation().context = Context { used: Some(55000), window: Some(100000) };
         app.settings.ai.provider = Provider::Codex;
         Provider::Codex.model(&mut app.settings.ai).push_str("long-model-name-for-a-small-panel");
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(264.0, 320.0))), ..Default::default() };
-        ctx.run_ui(input, |ui| {
-            kit::region(ui);
-            let width = ui.available_width();
-            app.prompt_bar(ui, &theme);
-            let bar = app.chat.composer.unwrap();
-            assert!(bar.width() <= width + 1.0, "{bar:?} in {width}");
-        })
-        .drop_without_applying_deltas();
+        app.settings.ai.effort = "xhigh".into();
+        app.run("scene.add", json!({"name":"A long scene name that needs to be truncated"}));
+        for mode in [Workspace::Studio, Workspace::Chat] {
+            app.switch_workspace(mode);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(264.0, 320.0))), ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                kit::region(ui);
+                let width = ui.available_width();
+                app.prompt_bar(ui, &theme);
+                let bar = app.chat.composer.unwrap();
+                assert!(bar.width() <= width + 1.0, "{bar:?} in {width}");
+            })
+            .drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn chat_arranges_only_edited_scenes_before_closing_undo() {
+        let mut app = App::for_tests();
+        app.settings.agent.edit = true;
+        app.switch_workspace(Workspace::Chat);
+        let mut ids = Vec::new();
+        for name in ["Intro", "Verse", "Reference"] {
+            app.run("scene.add", json!({ "name": name }));
+            app.run("node.add", json!({ "kind": "velo.noise", "pos": [0, 0] }));
+            app.run("node.add", json!({ "kind": "velo.output", "pos": [0, 0] }));
+            ids.push(app.session.active_scene.clone().unwrap());
+        }
+        let before = app.session.project.clone();
+        let (tx, events) = channel();
+        let c = app.conversation();
+        c.before = Some(before.clone());
+        c.run = Some(Run::for_test(events));
+        for id in &ids[..2] {
+            let node = &before.scene(id).unwrap().nodes[0];
+            app.agent_call("run_operator", &json!({ "id": "node.rename", "props": { "scene": id, "node": node.id, "name": "Clouds" } }), true).unwrap();
+        }
+        app.agent_call("query_project", &json!({"what": "scene", "scene": ids[2]}), true).unwrap();
+        app.chat_poll();
+        assert!(!crate::canvas::arrange(app.session.project.scene(&ids[0]).unwrap()).0.is_empty());
+        tx.send(Event::Text("Done".into())).unwrap();
+        drop(tx);
+        app.chat_poll();
+        for id in &ids[..2] {
+            assert!(crate::canvas::arrange(app.session.project.scene(id).unwrap()).0.is_empty());
+        }
+        assert_eq!(app.session.active_scene.as_ref(), Some(&ids[2]));
+        assert_eq!(app.session.active(), before.scene(&ids[2]));
+        assert_eq!(app.chat.chats[0].after.as_ref(), Some(&app.session.project));
+        app.session.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.project, before);
+    }
+
+    #[test]
+    fn chat_arranges_recipes_and_skips_concurrent_studio_edits() {
+        let mut app = App::for_tests();
+        app.settings.agent.edit = true;
+        app.run("scene.add", json!({}));
+        let manual = app.session.active_scene.clone().unwrap();
+        let before = app.session.project.clone();
+        let (tx, events) = channel();
+        let c = app.conversation();
+        c.before = Some(before);
+        c.run = Some(Run::for_test(events));
+        for kind in ["velo.noise", "velo.output"] {
+            app.run("node.add", json!({ "kind": kind, "pos": [0, 0] }));
+        }
+        let manual_scene = app.session.active().unwrap().clone();
+        let recipe = crate::templates::TEMPLATES[0].name;
+        app.agent_call("use_recipe", &json!({ "name": recipe }), true).unwrap();
+        assert!(app.chat.chats[0].edited.contains(&app.session.active().unwrap().id));
+        drop(tx);
+        app.chat_poll();
+        assert_eq!(app.session.project.scene(&manual), Some(&manual_scene));
+        assert!(crate::canvas::arrange(app.session.active().unwrap()).0.is_empty());
     }
 
     #[test]
@@ -2540,7 +2770,7 @@ mod tests {
 
     #[test]
     fn conversations_are_kept_without_their_run() {
-        let rings = Item::User(Message { text: "rings like this".into(), pictures: vec![PathBuf::from("a.jpg")] });
+        let rings = Item::User(Message { text: "rings like this".into(), pictures: vec![PathBuf::from("a.jpg")], scenes: None });
         let c = Conversation { title: "Rings".into(), items: vec![rings, Item::Text { text: "Done.".into(), shown: 2 }, Item::End { seconds: 3, steps: 1, tokens: None }], ..Default::default() };
         let back: Vec<Conversation> = serde_json::from_str(&serde_json::to_string(&vec![c]).unwrap()).unwrap();
         assert_eq!(back[0].title, "Rings");

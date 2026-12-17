@@ -15,6 +15,7 @@ mod ai;
 mod canvas;
 mod chat;
 mod code;
+mod dock;
 mod ffmpeg;
 mod files;
 mod host;
@@ -38,6 +39,7 @@ mod templates;
 mod theme;
 mod update;
 mod usage;
+mod waves;
 mod widgets;
 
 use shell::Tone;
@@ -266,6 +268,11 @@ struct Settings {
     ui_percent: Option<u16>,
     keymap: keymap::Keymap,
     language: i18n::Lang,
+    project_view: Workspace,
+    chat_docks: dock::ChatDocks,
+    layouts: dock::Layouts,
+    #[serde(skip)]
+    trees: dock::Trees,
     panels: Panels,
     /// What focus mode (Cmd+\) hid, to bring back.
     panels_before_focus: Option<Panels>,
@@ -482,6 +489,26 @@ fn clock(seconds: u32) -> String {
     }
 }
 
+/// The current view is temporary. Only the choice in Preferences follows us into another project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum Workspace {
+    #[default]
+    Studio,
+    Chat,
+    Live,
+}
+
+impl Workspace {
+    /// Shortcuts and the command palette must leave the hidden Studio layout alone.
+    fn accepts(self, id: &str) -> bool {
+        match id {
+            "app.toggle_scenes" | "app.chat" => self != Self::Live,
+            "app.toggle_inspector" | "app.toggle_sources" | "app.focus" | "app.split" | "app.float_inspector" | "app.hud" | "stage.preview" => self == Self::Studio,
+            _ => self == Self::Studio || !id.starts_with("canvas."),
+        }
+    }
+}
+
 /// Which panels around the canvas are open.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -547,7 +574,7 @@ struct App {
     /// The center between the panels, as it was last frame (the split canvas' parts come from it).
     center_rect: Option<egui::Rect>,
     palette: Option<Palette>,
-    performance: bool,
+    workspace: Workspace,
     show_settings: bool,
     show_help: bool,
     rename: Option<shell::Renaming>,
@@ -636,7 +663,7 @@ struct App {
 
 impl App {
     fn base(settings: Settings, theme: Theme, midi: impl FnOnce() -> midi::Midi, live: Option<live::Live>) -> Self {
-        Self {
+        let mut app = Self {
             session: Session::default(),
             settings,
             theme,
@@ -644,7 +671,7 @@ impl App {
             canvas: canvas::State::default(),
             center_rect: None,
             palette: None,
-            performance: false,
+            workspace: Workspace::Studio,
             show_settings: false,
             show_help: false,
             rename: None,
@@ -695,7 +722,9 @@ impl App {
             ffmpeg: ffmpeg::Fetch::default(),
             hidden_pass: None,
             outputs_seen: Vec::new(),
-        }
+        };
+        app.restore_layout(None);
+        app
     }
 
     fn new(cc: &eframe::CreationContext<'_>, live: Option<live::Live>) -> Self {
@@ -719,7 +748,6 @@ impl App {
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         cc.egui_ctx.set_zoom_factor(settings.ui_percent.unwrap_or(100).clamp(80, 150) as f32 / 100.);
         let mut app = Self::base(settings, theme, || midi::Midi::start(&cc.egui_ctx), live);
-        app.performance = std::env::var_os("VELO_DEMO_LIVE").is_some();
         app.specimen = specimen::Specimen::from_env();
         app.splash = (std::env::var_os("VELO_CAPTURE_TO").is_none() || std::env::var_os("VELO_DEMO_SPLASH").is_some()).then_some(None);
         app.recovery = files::take_recovery();
@@ -740,6 +768,9 @@ impl App {
         if !app.settings.demo_seen && std::env::args_os().nth(1).is_none() && app.recovery.is_none() && std::env::var_os("VELO_DEMO_GRAPH").is_none() {
             app.settings.demo_seen = true;
             app.request(files::Pending::Demo);
+        }
+        if std::env::var_os("VELO_DEMO_LIVE").is_some() {
+            app.workspace = Workspace::Live;
         }
         // VELO_DEMO_SCENE=n: scene n selected, so it's the one that goes live; past the demo's one
         // scene, template n added (selected) for it
@@ -1064,6 +1095,13 @@ impl App {
         app
     }
 
+    fn switch_workspace(&mut self, view: Workspace) {
+        self.workspace = view;
+        self.canvas.menu = None;
+        self.canvas.open_menu = false;
+        self.chat.focus = view == Workspace::Chat;
+    }
+
     // ---- operators ----------------------------------------------------------
 
     fn run(&mut self, id: &str, props: Value) {
@@ -1142,9 +1180,11 @@ impl App {
                     self.rename = Some(shell::Renaming::new(&scene.id, &scene.name));
                 }
             }
+            "app.toggle_scenes" if self.workspace == Workspace::Chat => self.chat.scenes_hidden ^= true,
             "app.toggle_scenes" => self.settings.panels.scenes ^= true,
             "app.toggle_inspector" => self.settings.panels.inspector ^= true,
             "app.toggle_sources" => self.settings.panels.sources ^= true,
+            "app.chat" if self.workspace == Workspace::Chat => self.chat.focus = true,
             "app.chat" => {
                 self.settings.panels.chat ^= true;
                 self.chat.focus = self.settings.panels.chat;
@@ -1330,7 +1370,7 @@ impl App {
         const TAP: f64 = 0.35;
         let (now, pressing) = ctx.input(|i| (i.time, i.pointer.any_down()));
         let mut space = self.space.map(|(at, used)| (at, used || pressing));
-        let ours = |id: &str, k: &egui::KeyboardShortcut| !id.starts_with("canvas.") || (!self.performance && (canvas || (shown && !k.modifiers.is_none())));
+        let ours = |id: &str, k: &egui::KeyboardShortcut| self.workspace.accepts(id) && (!id.starts_with("canvas.") || canvas || (shown && !k.modifiers.is_none()));
         ctx.input_mut(|i| {
             i.events.retain(|e| match e {
                 Event::Key { key, physical_key, pressed, repeat: false, modifiers } => {
@@ -1390,19 +1430,23 @@ impl App {
     /// launch them.
     fn scenes_rail(&mut self, ui: &mut egui::Ui) {
         let t = self.theme.clone();
+        let chat = self.workspace == Workspace::Chat;
         kit::region(ui);
         kit::bar(ui, &t, |ui| {
+            let title = ui.max_rect();
             kit::heading(ui, &t, icons::STACK, tr!("SCENES"));
             kit::right(ui, |ui| {
-                if kit::icon_button(ui, &t, icons::CARET_LEFT, &self.tip(tr!("Hide scenes"), "app.toggle_scenes"), false).clicked() {
-                    self.settings.panels.scenes = false;
+                if kit::icon_button(ui, &t, self.dock_edge(dock::Pane::Scenes).caret(), &self.tip(tr!("Hide scenes"), "app.toggle_scenes"), false).clicked() {
+                    self.command("app.toggle_scenes");
                 }
-                self.autopilot_button(ui, &t);
-                // cards with their pictures large, or slim rows: more of them in view
-                let compact = self.settings.scenes_compact;
-                let (icon, tip) = if compact { (icons::SQUARES_FOUR, tr!("Show the scenes as cards")) } else { (icons::LIST_BULLETS, tr!("Show the scenes as a compact list")) };
-                if kit::icon_button(ui, &t, icon, tip, false).clicked() {
-                    self.settings.scenes_compact = !compact;
+                if !chat {
+                    self.autopilot_button(ui, &t);
+                    // cards with their pictures large, or slim rows: more of them in view
+                    let compact = self.settings.scenes_compact;
+                    let (icon, tip) = if compact { (icons::SQUARES_FOUR, tr!("Show the scenes as cards")) } else { (icons::LIST_BULLETS, tr!("Show the scenes as a compact list")) };
+                    if kit::icon_button(ui, &t, icon, tip, false).clicked() {
+                        self.settings.scenes_compact = !compact;
+                    }
                 }
                 // a new scene: empty, or from a template
                 let plus = kit::icon_button(ui, &t, icons::PLUS, &self.tip(tr!("New scene"), "scene.add"), false);
@@ -1422,12 +1466,18 @@ impl App {
                         }
                     }
                 });
+                dock::Pane::Scenes.handle(ui, title.with_max_x(ui.available_rect_before_wrap().right()));
             });
         });
         let scenes = self.session.project.scenes.clone();
         let active = self.session.active_scene.clone();
         // none yet: a hand of ghost cards, what a scene is, and the button to make one
         if scenes.is_empty() {
+            if chat {
+                ui.add_space(t.pad);
+                ui.vertical_centered(|ui| kit::hint(ui, &t, tr!("No scenes yet")));
+                return;
+            }
             let area = ui.available_rect_before_wrap().shrink2(egui::vec2(t.pad * 1.5, 0.0));
             let spread = ui.rect_contains_pointer(ui.max_rect());
             ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
@@ -1445,14 +1495,16 @@ impl App {
             return;
         }
         kit::scroll(ui, &t, "scenes", true, t.bg_panel, |ui| {
-            ui.spacing_mut().item_spacing.y = if self.settings.scenes_compact { 2.0 } else { t.gap * 1.5 };
-            // the shared signals first: not a scene (never launched, layered or in the autopilot),
-            // their canvas the place for what every scene reads of the music
-            let signals = self.session.project.shared.nodes.iter().filter(|n| velo_core::shareable(&n.kind)).count();
-            let r = widgets::shared_row(ui, &t, active.as_deref() == Some(velo_core::SHARED), signals);
-            self.hint(&r, tr!("Signal nodes that run once for the whole show: every scene can map their outputs (the deck's sources). Click to edit them"));
-            if r.clicked() {
-                self.run("scene.select", json!({ "scene": velo_core::SHARED }));
+            ui.spacing_mut().item_spacing.y = if chat || self.settings.scenes_compact { 2.0 } else { t.gap * 1.5 };
+            if !chat {
+                // the shared signals first: not a scene (never launched, layered or in the autopilot),
+                // their canvas the place for what every scene reads of the music
+                let signals = self.session.project.shared.nodes.iter().filter(|n| velo_core::shareable(&n.kind)).count();
+                let r = widgets::shared_row(ui, &t, active.as_deref() == Some(velo_core::SHARED), signals);
+                self.hint(&r, tr!("Signal nodes that run once for the whole show: every scene can map their outputs (the deck's sources). Click to edit them"));
+                if r.clicked() {
+                    self.run("scene.select", json!({ "scene": velo_core::SHARED }));
+                }
             }
             let cards: Vec<egui::Rect> = scenes.iter().enumerate().map(|(i, scene)| self.scene_card(ui, &t, i, scene, active.as_ref() == Some(&scene.id), scenes.len())).collect();
             self.scene_drop(ui, &t, &scenes, &cards);
@@ -1499,11 +1551,12 @@ impl App {
             None => widgets::CardState { selected: active, layer, heavy: cost.is_some(), ..Default::default() },
         };
         // the card itself drags (a drag-only widget over it would eat its clicks)
-        let draw = if self.settings.scenes_compact { widgets::scene_row } else { widgets::scene_card };
+        let compact = self.workspace == Workspace::Chat || self.settings.scenes_compact;
+        let draw = if compact { widgets::scene_row } else { widgets::scene_card };
         let resp = draw(ui, t, i, &scene.name, &scene.icon, widgets::hue_of(&scene.id), state).interact(egui::Sense::drag());
         // Toggle a layer without selecting it or interrupting the live scene.
         if let Some((_, on)) = layer {
-            let at = resp.rect.right_center() - egui::vec2(17., if self.settings.scenes_compact { 0. } else { resp.rect.height() * 0.5 - 18. });
+            let at = resp.rect.right_center() - egui::vec2(17., if compact { 0. } else { resp.rect.height() * 0.5 - 18. });
             let eye = egui::Rect::from_center_size(at, egui::Vec2::splat(25.));
             let toggle = ui.interact(eye, resp.id.with("layer visibility"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if on { tr!("Turn off") } else { tr!("Turn on") });
             let ink = if on || toggle.hovered() { t.fg_text } else { t.fg_muted };
@@ -1541,6 +1594,7 @@ impl App {
         }
         if resp.clicked() && !active {
             self.run("scene.select", json!({ "scene": scene.id }));
+            self.chat.focus = self.workspace == Workspace::Chat;
         }
         if resp.double_clicked() {
             self.rename = Some(shell::Renaming::new(&scene.id, &scene.name));
@@ -1666,7 +1720,12 @@ impl App {
             self.settings.split = Split::Off;
             self.settings.hide_preview = true;
         }
-        let area = egui::Rect::from_min_max(egui::pos2(pane.left(), bar.bottom()), pane.max).shrink(t.pad);
+        self.paint_preview(ui, t, egui::Rect::from_min_max(egui::pos2(pane.left(), bar.bottom()), pane.max));
+    }
+
+    fn paint_preview(&self, ui: &egui::Ui, t: &Theme, pane: egui::Rect) {
+        let painter = ui.painter_at(pane);
+        let area = pane.shrink(t.pad);
         let c = self.session.project.canvas;
         let aspect = c.width.max(1) as f32 / c.height.max(1) as f32;
         let size = if area.width() / area.height().max(1.0) > aspect { egui::vec2(area.height() * aspect, area.height()) } else { egui::vec2(area.width(), area.width() / aspect) };
@@ -1689,7 +1748,7 @@ impl App {
         if let Some((nodes, picture)) = self.split_panes() {
             self.picture_pane(ui, &t, picture);
             view = nodes;
-            if self.settings.panels.inspector && !self.settings.inspector_floating {
+            if self.inspector_inside_split() {
                 let column = egui::Rect::from_min_max(egui::pos2(view.right() - 268.0, view.top()), view.max);
                 ui.painter().rect_filled(column, 0, t.bg_panel);
                 ui.painter().vline(column.left(), column.y_range(), egui::Stroke::new(1.0, t.line));
@@ -1708,13 +1767,24 @@ impl App {
             return;
         };
         self.canvas.covered = None;
-        if !self.settings.hide_preview && self.settings.split == Split::Off {
+        // a canvas squeezed between the panels keeps room to work: the card (184 wide at least)
+        // would cover all of it
+        if !self.settings.hide_preview && self.settings.split == Split::Off && view.width() >= 300.0 {
             self.preview_card(ui.ctx(), &t, view);
         }
-        // centered, or at the left when the nodes' part is narrow (the zoom sits at the right)
+        // A side chat and both rails can leave less than a full toolbar's width.
+        let compact = view.width() < 254.0;
+        let mut t = t;
+        if compact {
+            t.control_h = ((view.width() - 2.0 * t.pad - 2.0 * t.gap - 2.0) / 7.0).clamp(18.0, t.control_h);
+        }
         let (at, align) = if view.width() < 820.0 { (view.left_bottom() + egui::vec2(t.pad, -t.pad), egui::Align2::LEFT_BOTTOM) } else { (view.center_bottom() - egui::vec2(0.0, t.pad), egui::Align2::CENTER_BOTTOM) };
         kit::pill(ui.ctx(), &t, "toolbar", at, align, |ui| {
-            ui.add_space(t.pad - t.gap);
+            if compact {
+                ui.spacing_mut().item_spacing.x = 0.0;
+            } else {
+                ui.add_space(t.pad - t.gap);
+            }
             let max_name = (view.width() - 645.0).clamp(0.0, 130.0);
             if max_name > 26.0 {
                 let w = ui.painter().layout_no_wrap(name.clone(), t.body(), t.fg_text).size().x.min(max_name);
@@ -1817,15 +1887,19 @@ impl App {
         let t = self.theme.clone();
         kit::region(ui);
         kit::bar(ui, &t, |ui| {
+            let title = ui.max_rect();
             kit::heading(ui, &t, icons::SLIDERS, tr!("INSPECTOR"));
             kit::right(ui, |ui| {
-                let (icon, close) = if self.settings.inspector_floating { (icons::X, tr!("Hide inspector")) } else { (icons::CARET_RIGHT, tr!("Hide inspector")) };
+                let (icon, close) = if self.settings.inspector_floating { (icons::X, tr!("Hide inspector")) } else { (self.dock_edge(dock::Pane::Inspector).caret(), tr!("Hide inspector")) };
                 if kit::icon_button(ui, &t, icon, &self.tip(close, "app.toggle_inspector"), false).clicked() {
                     self.settings.panels.inspector = false;
                 }
                 let (icon, tip) = if self.settings.inspector_floating { (icons::SIDEBAR_SIMPLE, tr!("Dock the inspector")) } else { (icons::ARROW_SQUARE_OUT, tr!("Inspector in a window of its own")) };
                 if kit::icon_button(ui, &t, icon, &self.tip(tip, "app.float_inspector"), false).clicked() {
                     self.command("app.float_inspector");
+                }
+                if !self.settings.inspector_floating {
+                    dock::Pane::Inspector.handle(ui, title.with_max_x(ui.available_rect_before_wrap().right()));
                 }
             });
         });
@@ -2305,15 +2379,47 @@ impl App {
     /// so all eight macro knobs fit without squeezing the live source meters.
     fn deck(&mut self, ui: &mut egui::Ui) {
         let t = self.theme.clone();
-        let Some(scene) = self.session.active() else { return };
+        let dock = ui.max_rect();
+        let header = dock.with_max_y(dock.top() + t.control_h + 2.0 * t.gap);
+        dock::Pane::Deck.handle(ui, header);
+        let Some(scene) = self.session.active() else {
+            kit::bar(ui, &t, |ui| kit::heading(ui, &t, icons::GAUGE, tr!("MACROS")));
+            return;
+        };
         let shared = scene.id == velo_core::SHARED;
         let count = scene.nodes.iter().map(|n| n.mappings.len()).sum::<usize>();
         if self.assigning.as_ref().is_some_and(|(at, _)| shared || *at != scene.id) {
             self.assigning = None;
         }
+        // A side dock stacks the deck blocks and wraps the knobs. Keep a
+        // fixed handle and the mode switch in reach even with a short stack.
+        if dock.width() < 660.0 || dock.height() < 130.0 {
+            kit::region(ui);
+            kit::bar(ui, &t, |ui| {
+                let (spot, _) = ui.allocate_exact_size(egui::vec2(20.0, t.control_h), egui::Sense::hover());
+                kit::icon_at(ui.painter(), spot.center(), icons::DOTS_NINE, 16.0, t.fg_muted);
+                if shared {
+                    kit::caps(ui, &t, tr!("SOURCES"));
+                } else {
+                    kit::right(ui, |ui| self.deck_tabs(ui, &t, count));
+                }
+            });
+            kit::scroll(ui, &t, "stacked deck", true, t.bg_panel, |ui| {
+                if shared {
+                    self.sources_block(ui, &t, None);
+                } else if self.settings.deck_modulations {
+                    self.modulation_lanes(ui, &t, count, true);
+                } else if let Some(scene) = self.session.active() {
+                    let (id, macros, variations) = (scene.id.clone(), scene.macros.clone(), scene.variations.clone());
+                    self.variations_block(ui, &t, &id, &macros, &variations);
+                    kit::divider(ui, &t);
+                    self.macros_block(ui, &t, &id, &macros, None);
+                }
+            });
+            return;
+        }
         // its lines run edge to edge: one under the blocks' titles the dock's width, one between
         // two blocks its height
-        let dock = ui.max_rect();
         let mut split = None;
         egui::Frame::new().inner_margin(egui::Margin::symmetric(t.pad as i8, t.gap as i8)).show(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -2321,7 +2427,7 @@ impl App {
                 if shared {
                     ui.vertical(|ui| self.sources_block(ui, &t, None));
                 } else if self.settings.deck_modulations {
-                    split = Some(self.modulation_lanes(ui, &t, count));
+                    split = Some(self.modulation_lanes(ui, &t, count, false));
                 } else if let Some(scene) = self.session.active() {
                     let (id, macros, variations) = (scene.id.clone(), scene.macros.clone(), scene.variations.clone());
                     ui.vertical(|ui| {
@@ -2329,7 +2435,7 @@ impl App {
                         self.variations_block(ui, &t, &id, &macros, &variations);
                     });
                     split = Some(Self::deck_split(ui));
-                    ui.vertical(|ui| self.macros_block(ui, &t, &id, &macros, count));
+                    ui.vertical(|ui| self.macros_block(ui, &t, &id, &macros, Some(count)));
                 }
             });
         });
@@ -2365,7 +2471,7 @@ impl App {
     /// The deck's Modulations: a lane a source, the ones that move something first. A lane's
     /// head is the source moving live (dragged onto a slider, it maps it; its + picks a
     /// parameter for it); under it, a bar for each parameter it moves, as long as the amount.
-    fn modulation_lanes(&mut self, ui: &mut egui::Ui, t: &Theme, count: usize) -> f32 {
+    fn modulation_lanes(&mut self, ui: &mut egui::Ui, t: &Theme, count: usize, stacked: bool) -> f32 {
         let Some(scene) = self.session.active() else { return 0.0 };
         // what's on show, taken out of the scene first: the lanes change it as they're drawn
         struct Route {
@@ -2397,7 +2503,7 @@ impl App {
         let (active, idle): (Vec<_>, Vec<_>) = lanes.iter().partition(|(_, routes)| !routes.is_empty());
         // the block of the ones in use: as wide as they are, up to a little over half the dock
         let wide: f32 = active.iter().map(|(_, routes)| routes.len().div_ceil(2) as f32 * (ROUTE_W + gap) + 2.0 * inset).sum();
-        let width = wide.clamp(260.0, (ui.available_width() * 0.56).max(260.0));
+        let width = if stacked { ui.available_width() } else { wide.clamp(260.0, (ui.available_width() * 0.56).max(260.0)) };
         ui.vertical(|ui| {
             ui.set_width(width);
             Self::deck_head(ui, t, icons::PATH, tr!("MODULATIONS"), tr!("What the music moves: drag a source onto any slider, or use + on a source"), |ui| {
@@ -2449,10 +2555,19 @@ impl App {
                 }
             });
         });
-        let split = Self::deck_split(ui);
+        let split = if stacked {
+            kit::divider(ui, t);
+            0.0
+        } else {
+            Self::deck_split(ui)
+        };
         // every other source there is to use, two rows of them: they only need their heads
         ui.vertical(|ui| {
-            Self::deck_head(ui, t, icons::WAVEFORM, tr!("SOURCES"), tr!("What moves with the music: drag one onto any slider and the music moves it"), |ui| self.deck_tabs(ui, t, count));
+            Self::deck_head(ui, t, icons::WAVEFORM, tr!("SOURCES"), tr!("What moves with the music: drag one onto any slider and the music moves it"), |ui| {
+                if !stacked {
+                    self.deck_tabs(ui, t, count);
+                }
+            });
             kit::hscroll(ui, "idle sources", |ui| {
                 let between = 14.0;
                 ui.spacing_mut().item_spacing.x = t.pad;
@@ -2556,19 +2671,35 @@ impl App {
     }
 
     /// The scene's eight macros: knobs, an empty one a slot to give a value to.
-    fn macros_block(&mut self, ui: &mut egui::Ui, t: &Theme, id: &str, macros: &[velo_core::Macro], count: usize) {
+    fn macros_block(&mut self, ui: &mut egui::Ui, t: &Theme, id: &str, macros: &[velo_core::Macro], count: Option<usize>) {
         // what each macro drives, for its tooltip
         let drives: Vec<String> = macros.iter().map(|m| m.targets.iter().map(|x| self.target_name(&Target::Param { node: x.node.clone(), param: x.param.clone() })).collect::<Vec<_>>().join(", ")).collect();
         if let Some((_, i)) = self.assigning {
             self.info_next = tr!("Touch any value in the inspector and {} drives it · Esc cancels", midi::macro_name(&macros[i], i));
         }
         Self::deck_head(ui, t, icons::GAUGE, tr!("MACROS"), tr!("This scene's eight knobs: click an empty one, then touch any value for it to drive; right-click one to rename it or learn MIDI"), |ui| {
-            self.deck_tabs(ui, t, count);
+            if let Some(count) = count {
+                self.deck_tabs(ui, t, count);
+            }
             if ui.available_width() > 105.0 {
                 let used = macros.iter().filter(|m| !m.targets.is_empty()).count();
                 ui.label(RichText::new(tr!("{} of 8 assigned", used)).small().color(t.fg_muted));
             }
         });
+        if count.is_none() {
+            let columns = ((ui.available_width() / MACRO_SLOT) as usize).clamp(1, 4);
+            let slot = ui.available_width() / columns as f32;
+            for (row, group) in macros.chunks(columns).enumerate() {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (col, m) in group.iter().enumerate() {
+                        let i = row * columns + col;
+                        ui.allocate_ui_with_layout(egui::vec2(slot, MACROS_H + t.text_xs + 4.0), egui::Layout::top_down(egui::Align::Center), |ui| self.macro_knob(ui, t, id, i, m, &drives[i]));
+                    }
+                });
+            }
+            return;
+        }
         // spread over the block, a knob a slot; scrolling once they don't fit
         let slot = (ui.available_width() / macros.len().max(1) as f32).max(MACRO_SLOT);
         kit::hscroll(ui, "macros", |ui| {
@@ -2915,9 +3046,9 @@ impl App {
         self.autopilot(ctx.input(|i| i.stable_dt).min(0.1), ctx.input(|i| i.time));
         self.measure_step(ctx);
         self.usage.sample(self.live.as_ref().map(|l| l.fps));
-        let wanted = self.performance || self.preview_wanted();
+        let wanted = self.preview_wanted();
         let Some(live) = &mut self.live else { return };
-        live.program_monitor = self.performance;
+        live.program_monitor = self.workspace == Workspace::Live;
         live.budget = self.usage.vram_budget;
         #[cfg(target_os = "macos")]
         {
@@ -3083,6 +3214,9 @@ impl App {
     /// canvas' picture (it hides the card: without it here, the picture beside or under the nodes
     /// froze while an output window kept going), or an Output node's viewer.
     fn preview_wanted(&self) -> bool {
+        if self.workspace != Workspace::Studio {
+            return true;
+        }
         let output_node = self.session.active().is_some_and(|s| s.nodes.iter().any(|n| node_kind(&n.kind).is_some_and(|k| k.category == Category::Output)));
         !self.settings.hide_preview || self.settings.preview_background || self.settings.split != Split::Off || output_node
     }
@@ -3144,6 +3278,22 @@ impl App {
         });
     }
 
+    fn preview_overrides(&self, ui: &mut egui::Ui, t: &Theme) {
+        use egui::{Align2, Sense, vec2};
+        let w = ui.available_width();
+        let (blackout, frozen, pattern) = self.live.as_ref().map_or((false, false, false), |l| (l.blackout, l.frozen, l.pattern));
+        // adjusting the projection, the preview shows it landing on the output
+        let adjusting = self.live.as_ref().is_some_and(|l| l.shared.borrow().adjust.is_some());
+        // Output overrides stay visible even when the scene name is long.
+        for (on, what, color) in [(blackout, tr!("BLACKOUT"), t.warn), (frozen, tr!("FROZEN"), t.accent), (pattern, tr!("TEST PATTERN"), t.warn), (adjusting, tr!("PROJECTION"), t.accent)] {
+            if on {
+                let (strip, _) = ui.allocate_exact_size(vec2(w, 19.0), Sense::hover());
+                ui.painter().rect_filled(strip, 0, color.gamma_multiply(0.10));
+                kit::fit_text(ui.painter(), strip.center(), Align2::CENTER_CENTER, what, Theme::mono(t.text_xs), color, w - t.pad);
+            }
+        }
+    }
+
     /// The floating monitor keeps the output unobstructed. Drag its lower left corner
     /// to resize around the top right pivot, or double click the grip for automatic sizing.
     fn preview_card(&mut self, ctx: &egui::Context, t: &Theme, view: egui::Rect) {
@@ -3155,9 +3305,6 @@ impl App {
         let w = self.canvas.preview_width.unwrap_or((view.width() * 0.32).min(304.0)).clamp(184.0, max_w);
         let h = (w / aspect).clamp(60.0, max_h);
         let picture = self.live.as_ref().and_then(live::Live::picture);
-        let (blackout, frozen, pattern) = self.live.as_ref().map_or((false, false, false), |l| (l.blackout, l.frozen, l.pattern));
-        // adjusting the projection, the preview shows it landing on the output
-        let adjusting = self.live.as_ref().is_some_and(|l| l.shared.borrow().adjust.is_some());
         let tip = self.tip(tr!("Hide the preview"), "stage.preview");
         // the program while the selected scene is the live one, else that scene alone, with
         // its Launch button (or its countdown, once launched)
@@ -3212,14 +3359,7 @@ impl App {
                         ui.interact(bar, ui.scope_id().with("scene"), Sense::hover()).on_hover_text(format!("{what} · {name}"));
                     }
                 });
-                // Output overrides stay visible even when the scene name is long.
-                for (on, what, color) in [(blackout, tr!("BLACKOUT"), t.warn), (frozen, tr!("FROZEN"), t.accent), (pattern, tr!("TEST PATTERN"), t.warn), (adjusting, tr!("PROJECTION"), t.accent)] {
-                    if on {
-                        let (strip, _) = ui.allocate_exact_size(vec2(w, 19.0), Sense::hover());
-                        ui.painter().rect_filled(strip, 0, color.gamma_multiply(0.10));
-                        kit::fit_text(ui.painter(), strip.center(), Align2::CENTER_CENTER, what, Theme::mono(t.text_xs), color, w - t.pad);
-                    }
-                }
+                self.preview_overrides(ui, t);
                 let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                 let corners = CornerRadius { sw: t.radius_md, se: t.radius_md, ..CornerRadius::ZERO };
                 let painter = ui.painter();
@@ -5097,7 +5237,6 @@ impl App {
     /// The editing workspace keeps its own panels and canvas camera.
     fn studio_ui(&mut self, ui: &mut egui::Ui, t: &Theme) {
         let ctx = ui.ctx().clone();
-        let fill = |c| Frame::new().fill(c);
         let full = ui.available_rect_before_wrap();
         ui.painter().rect_filled(full, 0, t.bg_base);
         // the picture as the canvas' backdrop, whole (letterboxed), under the grid and the nodes
@@ -5125,38 +5264,23 @@ impl App {
         if self.session.active().is_some() {
             self.node_canvas(&mut ui.new_child(egui::UiBuilder::new().max_rect(nodes)), backdrop);
         }
-        // the panels slide in and out (the top bar's toggles, Cmd+B, Cmd+Alt+B, Cmd+J, Cmd+\
-        // for all of them); dragging an edge past its minimum closes one too. They're docked,
-        // edge to edge: egui's 1-px separator is the one divider between a panel and the canvas.
-        // the deck before the side panels: under everything, the window's width
-        let (before, mut open) = (self.settings.panels, self.settings.panels);
-        egui::Panel::bottom("deck").frame(fill(t.bg_panel)).exact_size(t.control_h + MACROS_H + t.text_xs + 4.0 + 2.0 * t.pad).show_collapsible(ui, &mut open.sources, |ui| kit::docked(ui, |ui| self.deck(ui)));
-        egui::Panel::left("scenes").frame(fill(t.bg_panel)).resizable(true).default_size(228.0).size_range(188.0..=368.0).show_collapsible(ui, &mut open.scenes, |ui| kit::docked(ui, |ui| self.scenes_rail(ui)));
-        // the AI outermost on the right, beside the inspector
-        egui::Panel::right("chat").frame(fill(t.bg_panel)).resizable(true).default_size(340.0).size_range(280.0..=560.0).show_collapsible(ui, &mut open.chat, |ui| kit::docked(ui, |ui| self.chat_panel(ui)));
-        // docked on the right, unless it floats or the split canvas holds it beside the nodes
-        let mut docked = open.inspector && !self.settings.inspector_floating && self.settings.split == Split::Off;
-        egui::Panel::right("inspector").frame(fill(t.bg_panel)).resizable(true).default_size(268.0).size_range(228.0..=428.0).show_collapsible(ui, &mut docked, |ui| kit::docked(ui, |ui| self.inspector(ui)));
-        if !self.settings.inspector_floating && self.settings.split == Split::Off {
-            open.inspector = docked;
-        }
-        // a panel can close itself while it draws (its chevron): that wins over what egui saw
-        let now = self.settings.panels;
-        let pick = |b: bool, n: bool, o: bool| if n != b { n } else { o };
-        self.settings.panels = Panels {
-            scenes: pick(before.scenes, now.scenes, open.scenes),
-            inspector: pick(before.inspector, now.inspector, open.inspector),
-            sources: pick(before.sources, now.sources, open.sources),
-            chat: pick(before.chat, now.chat, open.chat),
-        };
-        egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| self.center(ui));
+        self.dock_ui(ui, t);
         // the inspector in a window of its own: drag it by its bar, size it by its edges; the
         // margin keeps its square bar inside the window's rounded corners
         if self.settings.inspector_floating && self.settings.panels.inspector {
             let frame = kit::window_frame(&ctx, t).fill(t.bg_panel).inner_margin(3);
             // first under the preview card, at the right
             let at = self.center_rect.map_or(egui::pos2(900.0, 80.0), |r| r.right_top() + egui::vec2(-300.0 - t.pad, 240.0));
-            egui::Window::new("inspector").title_bar(false).frame(frame).default_pos(at).default_size([300.0, 520.0]).min_size([240.0, 200.0]).resizable(true).constrain(true).show(&ctx, |ui| self.inspector(ui));
+            egui::Window::new("inspector")
+                .id(Id::unique(("inspector", &self.file)))
+                .title_bar(false)
+                .frame(frame)
+                .default_pos(at)
+                .default_size([300.0, 520.0])
+                .min_size([240.0, 200.0])
+                .resizable(true)
+                .constrain(true)
+                .show(&ctx, |ui| self.inspector(ui));
         }
     }
 
@@ -5201,16 +5325,18 @@ impl App {
         let fill = |c| Frame::new().fill(c);
         egui::Panel::top("top").frame(fill(t.bg_panel)).exact_size(t.bar_h).show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").frame(fill(t.bg_panel)).exact_size(24.0).show(ui, |ui| self.status_bar(ui));
-        if self.performance {
-            // Live's deck where Studio's is, as tall: the macros stay under the same hand
-            egui::Panel::bottom("live deck").frame(fill(t.bg_panel)).exact_size(t.control_h + MACROS_H + t.text_xs + 4.0 + 2.0 * t.pad).show(ui, |ui| kit::docked(ui, |ui| self.live_deck(ui)));
-            egui::CentralPanel::default().frame(fill(t.bg_panel)).show(ui, |ui| self.performance_ui(ui, &t));
-        } else {
-            self.studio_ui(ui, &t);
+        match self.workspace {
+            Workspace::Studio => self.studio_ui(ui, &t),
+            Workspace::Chat => self.dock_ui(ui, &t),
+            Workspace::Live => {
+                // Live's deck where Studio's is, as tall: the macros stay under the same hand
+                egui::Panel::bottom("live deck").frame(fill(t.bg_panel)).exact_size(t.control_h + MACROS_H + t.text_xs + 4.0 + 2.0 * t.pad).show(ui, |ui| kit::docked(ui, |ui| self.live_deck(ui)));
+                egui::CentralPanel::default().frame(fill(t.bg_panel)).show(ui, |ui| self.performance_ui(ui, &t));
+            }
         }
         self.output_setup(&ctx);
         self.start_ui(&ctx);
-        if !self.performance {
+        if self.workspace == Workspace::Studio {
             self.node_menu(&ctx);
         }
         self.preferences(&ctx);
@@ -5732,6 +5858,7 @@ impl eframe::App for App {
             SAID.call_once(|| eprintln!("velo: a VELO_DEMO_ run, the preferences aren't saved"));
             return;
         }
+        self.remember_layout();
         eframe::set_value(storage, "settings", &self.settings);
     }
 

@@ -680,6 +680,58 @@ fn layered(sizes: &[Vec2], links: &[(usize, usize)], pinned: &[bool], ys: &[f32]
     (placed, lanes, starts)
 }
 
+/// Shared by the toolbar and the last step of a chat reply. Explicit scene ids
+/// let the latter run with the canvas closed, without changing the selection.
+fn arrange_ops(scene: &Scene, curved: bool, mut animation: Option<(&mut State, f64)>) -> Vec<(&'static str, Value)> {
+    let (moves, mut ties) = arrange(scene);
+    let mut ops = Vec::new();
+    for (node, to) in &moves {
+        if let Some((st, now)) = &mut animation
+            && let Some(n) = scene.node(node)
+        {
+            st.glides.insert(node.clone(), (n.pos, *now));
+        }
+        ops.push(("node.move", json!({ "scene": scene.id, "node": node, "pos": to })));
+    }
+    // A lane holds cables clear of the cards. Curves also get bundles where
+    // they leave an output or meet an input, as if the old ties were gone.
+    if curved {
+        let moves: HashMap<_, _> = moves.into_iter().collect();
+        let bare = Scene { ties: Vec::new(), ..scene.clone() };
+        for (at, cables) in bundles(&bare, &|n| moves.get(&n.id).copied().unwrap_or(n.pos)) {
+            ties.push(([at.x, at.y], cables));
+            if let Some((st, now)) = &mut animation {
+                st.cinch.push(([at.x, at.y], *now));
+            }
+        }
+    }
+    // Keep existing tie ids when the routing is already right.
+    if !scene.ties.iter().map(|t| (t.pos, &t.cables)).eq(ties.iter().map(|(pos, cables)| (*pos, cables))) {
+        for tie in &scene.ties {
+            ops.push(("tie.remove", json!({ "scene": scene.id, "tie": tie.id })));
+        }
+        for (at, cables) in ties {
+            ops.push(("tie.add", json!({ "scene": scene.id, "pos": at, "cables": cables })));
+        }
+    }
+    ops
+}
+
+impl App {
+    pub(crate) fn arrange_after_reply(&mut self, scene_id: &str) {
+        let Some(scene) = self.session.project.scene(scene_id) else { return };
+        let ops = arrange_ops(scene, !self.settings.circuit_cables, None);
+        if !ops.is_empty() {
+            // Fit only this graph when it is next drawn, even if another scene
+            // has been selected since the request.
+            self.canvas.cameras.remove(scene_id);
+            for (op, props) in ops {
+                self.run_merge(op, props, crate::agent::MERGE);
+            }
+        }
+    }
+}
+
 /// Where each node goes for the graph to read left to right ([`layered`]: a signal before what
 /// it moves, the Output last), the whole centered where it was. A group is one box among the
 /// others, its nodes arranged the same way inside it: they stay together, and nothing else lands
@@ -2610,30 +2662,7 @@ impl App {
         }
         // arranged: every node to its place in one undo step, sliding there, the view following
         if std::mem::take(&mut st.arrange) {
-            let (moves, lanes) = arrange(scene);
-            let moves: HashMap<String, [f32; 2]> = moves.into_iter().collect();
-            for (node, to) in &moves {
-                if let Some(n) = scene.node(node) {
-                    st.glides.insert(node.clone(), (n.pos, now));
-                }
-                ops.push(("node.move", json!({ "node": node, "pos": to }), Some("arrange")));
-            }
-            // the cables laid out again with the nodes: the ties that were there go (where the
-            // nodes went they'd hold nothing in place), then a lane's ties for each cable that
-            // would cross a column of cards
-            for tie in &scene.ties {
-                ops.push(("tie.remove", json!({ "tie": tie.id }), Some("arrange")));
-            }
-            for (at, cables) in lanes {
-                ops.push(("tie.add", json!({ "pos": at, "cables": cables }), Some("arrange")));
-            }
-            // and, for curves, bundles where they help: an output's cables just past it, a
-            // node's just before it (traces run together by themselves)
-            let bare = Scene { ties: Vec::new(), ..scene.clone() };
-            for (at, cables) in bundles(&bare, &|n| moves.get(&n.id).copied().unwrap_or(n.pos)).into_iter().filter(|_| curved) {
-                ops.push(("tie.add", json!({ "pos": [at.x, at.y], "cables": cables }), Some("arrange")));
-                st.cinch.push(([at.x, at.y], now));
-            }
+            ops.extend(arrange_ops(scene, curved, Some((st, now))).into_iter().map(|(op, props)| (op, props, Some("arrange"))));
             close_merge = true;
             st.zoom_to = Some(ZoomTo::Fit);
         }
@@ -5576,7 +5605,8 @@ mod tests {
 
         /// Where the widget named `label` was last frame.
         fn widget(&self, label: &str) -> Option<Rect> {
-            let (_, node) = self.access.as_ref()?.nodes.iter().find(|(_, n)| n.label() == Some(label))?;
+            // a plain label's text is its value, not its name
+            let (_, node) = self.access.as_ref()?.nodes.iter().find(|(_, n)| n.label() == Some(label) || (n.role() == egui::Role::Label && n.value() == Some(label)))?;
             let b = node.bounds()?;
             Some(Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
         }
@@ -5670,11 +5700,12 @@ mod tests {
             let (ctx, app) = (&h.ctx, &mut h.app);
             ctx.run_ui(input, |ui| app.draw(ui)).drop_without_applying_deltas();
         }
-        // every node inside the canvas of a window that size
-        let shown = |h: &Harness, screen: Vec2| {
-            let canvas = Rect::from_min_max(pos2(0.0, Theme::dark().bar_h), pos2(screen.x, screen.y - 24.0));
-            h.scene().nodes.iter().all(|n| canvas.contains_rect(node_rect(&h.cam(), canvas.center(), n.pos)))
+        // every node inside the canvas between the panels (`_screen`: the window it was drawn in)
+        let shown_with = |h: &Harness, cam: &Camera| {
+            let canvas = h.app.center_rect.expect("the canvas was drawn");
+            h.scene().nodes.iter().all(|n| canvas.contains_rect(node_rect(cam, canvas.center(), n.pos)))
         };
+        let shown = |h: &Harness, _screen: Vec2| shown_with(h, &h.cam());
         let small = vec2(560.0, 400.0);
         // a scene just opened has no view of its own: it's fitted
         h.app.canvas.cameras.remove(&scene);
@@ -5688,18 +5719,18 @@ mod tests {
             frame(&mut h, small, Vec::new());
         }
         assert!(h.cam() != wide && shown(&h, small), "fitted to the smaller canvas");
-        assert!(!{
-            let canvas = Rect::from_min_max(pos2(0.0, Theme::dark().bar_h), pos2(small.x, small.y - 24.0));
-            h.scene().nodes.iter().all(|n| canvas.contains_rect(node_rect(&wide, canvas.center(), n.pos)))
-        });
+        assert!(!shown_with(&h, &wide));
         // moving a node is no reason to: the view stays under the hand
         let fitted = h.cam();
         let id = h.id(0);
-        h.app.run("node.move", json!({ "node": id, "pos": [-900.0, -100.0] }));
+        // far enough to be off however far out a narrow canvas between the panels is fitted
+        h.app.run("node.move", json!({ "node": id, "pos": [-4000.0, -100.0] }));
         frame(&mut h, small, Vec::new());
-        assert!(h.cam() == fitted && !shown(&h, small));
+        assert!(h.cam() == fitted, "the view stays");
+        assert!(!shown(&h, small), "the moved node off it");
         // panned, the view is the user's: the window growing back leaves it alone
-        let at = Rect::from_min_size(Pos2::ZERO, small).center();
+        // the canvas' middle: its bottom has the toolbar, its corner the preview
+        let at = h.app.center_rect.expect("the canvas was drawn").center();
         frame(&mut h, small, vec![Event::PointerMoved(at)]);
         frame(&mut h, small, vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -40.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Trackpad, modifiers: NONE }]);
         for _ in 0..30 {
@@ -5716,7 +5747,8 @@ mod tests {
     #[test]
     fn a_signal_dragged_onto_a_card_opens_a_jack_and_plugs_in() {
         let mut h = Harness::new();
-        h.app.run("node.add", json!({ "kind": velo_core::LFO, "pos": [-340.0, 120.0] }));
+        // clear of the toolbar along the canvas' foot
+        h.app.run("node.add", json!({ "kind": velo_core::LFO, "pos": [-340.0, 60.0] }));
         h.frame(Vec::new());
         let (lfo, noise) = (h.scene().nodes.len() - 1, h.id(0));
         let (from, to) = (h.port_at(lfo, 0, true), h.node_at(0).center());
@@ -6199,7 +6231,7 @@ mod tests {
         let mut h = Harness::new();
         let (noise, blur, out) = (h.id(0), h.id(1), h.id(2));
         // the blur out of the way, then the noise straight into the output, past it
-        h.drag(h.node_at(1).center(), h.node_at(1).center() + vec2(0.0, 260.0));
+        h.drag(h.node_at(1).center(), h.node_at(1).center() + vec2(0.0, 200.0)); // clear of the toolbar
         h.drag(h.port_at(0, 0, true), h.port_at(2, 0, false));
         assert_eq!(h.wires(), [(noise.clone(), out.clone(), 0)]);
         // a lone node dropped on the wire goes into it, its move and wires one undo step
@@ -6386,16 +6418,275 @@ mod tests {
     }
 
     #[test]
+    fn project_view_preference_applies_on_open_not_during_editing() {
+        use crate::Workspace;
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.show_settings = true;
+        for _ in 0..5 {
+            h.frame(Vec::new());
+        }
+        let chat = h.access.as_ref().unwrap().nodes.iter().filter(|(_, n)| n.label() == Some("Chat")).filter_map(|(_, n)| n.bounds()).find(|b| b.y0 > 50.).expect("Chat in General");
+        h.click(pos2((chat.x0 + chat.x1) as f32 * 0.5, (chat.y0 + chat.y1) as f32 * 0.5));
+        assert_eq!(h.app.workspace, Workspace::Studio);
+        let settings: crate::Settings = ron::from_str(&ron::to_string(&h.app.settings).unwrap()).unwrap();
+        assert_eq!(settings.project_view, Workspace::Chat);
+        let mut app = App::for_tests();
+        app.settings = settings;
+        app.settings.hide_preview = true;
+        assert!(!app.preview_wanted());
+        app.request(crate::files::Pending::New);
+        assert_eq!(app.workspace, Workspace::Chat);
+        assert!(app.preview_wanted());
+        app.switch_workspace(Workspace::Live);
+        app.request(crate::files::Pending::Demo);
+        assert_eq!(app.workspace, Workspace::Chat);
+        app.settings.project_view = Workspace::Live;
+        app.request(crate::files::Pending::New);
+        assert_eq!(app.workspace, Workspace::Live);
+        assert_eq!(ron::from_str::<crate::Settings>("(hide_preview:true)").unwrap().project_view, Workspace::Studio);
+    }
+
+    #[test]
+    fn chat_scene_list_changes_context_without_losing_the_draft() {
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        let first = h.scene().name.clone();
+        h.app.run("scene.add", json!({"name":"Second look"}));
+        h.app.chat = crate::chat::Chat::offline(h.app.settings.ai.provider);
+        h.app.switch_workspace(crate::Workspace::Chat);
+        h.frame(Vec::new());
+        h.text("Make it blue");
+        let row = h.widget(&first).expect("First scene in the list");
+        assert!(row.right() <= h.app.chat.panel_rect().left());
+        h.click(row.center());
+        assert_eq!(h.scene().name, first);
+        assert_eq!(h.app.chat.draft, "Make it blue");
+        h.app.command("app.toggle_scenes");
+        h.frame(Vec::new());
+        let picker = h.widget(&first).expect("Selected scene in the composer");
+        assert!(picker.center().y > SCREEN.y * 0.6);
+        h.click(picker.center());
+        assert!(egui::Popup::is_any_open(&h.ctx));
+    }
+
+    #[test]
+    fn chat_mentions_complete_and_remove_without_selecting_or_sending() {
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.run("scene.add", json!({"name":"Blue Moon"}));
+        h.app.run("scene.add", json!({"name":"Red"}));
+        h.app.settings.ai.provider = crate::ai::Provider::Local;
+        h.app.chat = crate::chat::Chat::offline(h.app.settings.ai.provider);
+        h.app.switch_workspace(crate::Workspace::Chat);
+        h.frame(Vec::new());
+        h.text("Prendi i colori di @blu");
+        h.key(Key::Enter, NONE);
+        assert_eq!(h.app.chat.draft, "Prendi i colori di @Blue Moon ");
+        h.text("per @red");
+        h.key(Key::Tab, NONE);
+        assert_eq!(h.app.chat.draft, "Prendi i colori di @Blue Moon per @Red ");
+        assert_eq!(h.scene().name, "Red");
+        h.frame(Vec::new());
+        h.click(h.widget("Remove @Blue Moon").expect("Inline scene reference").center());
+        assert_eq!(h.app.chat.draft, "Prendi i colori di per @Red ");
+        h.frame(Vec::new());
+        h.click(h.widget("Mention a scene").expect("Mention button").center());
+        h.text("blu");
+        h.key(Key::Tab, NONE);
+        assert!(h.app.chat.draft.ends_with("@Red @Blue Moon "), "{}", h.app.chat.draft);
+        h.frame(Vec::new());
+        h.click(h.widget("Remove @Red").expect("Remove mention from the selected scene").center());
+        assert!(h.app.chat.draft.ends_with("per @Blue Moon "));
+        h.frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT }]);
+        assert!(h.app.chat.draft.ends_with("@Blue Moon \n"));
+        assert_eq!(h.scene().name, "Red");
+    }
+
+    #[test]
+    fn chat_suggestions_follow_the_keyboard_and_mouse_above_the_draft() {
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.run("scene.add", json!({"name":"Night Sky"}));
+        h.app.run("scene.add", json!({"name":"Night Lights"}));
+        h.app.settings.ai.provider = crate::ai::Provider::Local;
+        h.app.chat = crate::chat::Chat::offline(h.app.settings.ai.provider);
+        h.app.switch_workspace(crate::Workspace::Chat);
+        h.frame(Vec::new());
+        h.text("Use @nig");
+        h.frame(Vec::new());
+        h.key(Key::ArrowDown, NONE);
+        h.key(Key::Enter, NONE);
+        assert_eq!(h.app.chat.draft, "Use @Night Lights ");
+        h.text("and @");
+        h.frame(Vec::new());
+        h.key(Key::Escape, NONE);
+        assert!(h.widget("@Night Sky").is_none());
+        h.text("sky");
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let target = h.widget("@Night Sky").expect("Filtered scene");
+        assert!(target.bottom() < h.widget("Mention a scene").unwrap().top());
+        h.click(target.center());
+        assert_eq!(h.app.chat.draft, "Use @Night Lights and @Night Sky ");
+        h.text("together");
+        assert!(h.app.chat.draft.ends_with("@Night Sky together"));
+    }
+
+    #[test]
+    fn panel_headers_move_stack_resize_and_swap() {
+        use crate::dock::{Dock, Pane};
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.frame(Vec::new());
+        let title = |h: &Harness, name| h.widget(name).unwrap_or_else(|| panic!("no {name}")).center();
+        let start = title(&h, "Scenes");
+        h.drag(start, pos2(SCREEN.x - 24.0, 330.0));
+        assert_eq!(h.app.dock_edge(Pane::Scenes), Dock::Right);
+        let scenes = title(&h, "Scenes");
+        assert!(scenes.x > 1000.0);
+        h.drag(title(&h, "Inspector"), pos2(SCREEN.x - 128.0, 130.0));
+        assert_eq!(h.app.dock_edge(Pane::Inspector), Dock::Top);
+        let inspector = title(&h, "Inspector");
+        let scenes = title(&h, "Scenes");
+        assert!(scenes.y > inspector.y + 150.0 && (scenes.x - inspector.x).abs() < 45.0);
+        let divider = pos2(scenes.x, scenes.y - h.app.theme.bar_h / 2.0 - 1.0);
+        h.drag(divider, divider + vec2(0.0, 38.0));
+        assert!((title(&h, "Scenes").y - scenes.y - 38.0).abs() < 3.0);
+        h.drag(title(&h, "Scenes"), pos2(SCREEN.x - 134.0, 200.0));
+        assert!(title(&h, "Scenes").y < title(&h, "Inspector").y);
+        // a deck this narrow stacks its blocks: its handle is the bar above them
+        let deck = pos2(title(&h, "Variations").x, h.app.center_rect.unwrap().bottom() + 14.0);
+        h.drag(deck, pos2(30.0, 280.0));
+        assert_eq!(h.app.dock_edge(Pane::Deck), Dock::Left);
+        assert!(title(&h, "Macros").y > title(&h, "Variations").y);
+        h.app.switch_workspace(crate::Workspace::Chat);
+        h.app.chat = crate::chat::Chat::offline(h.app.settings.ai.provider);
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        h.drag(title(&h, "Scenes"), pos2(SCREEN.x / 2.0, 62.0));
+        assert_eq!(h.app.dock_edge(Pane::Scenes), Dock::Top);
+        assert!(h.app.chat.panel_rect().top() > 200.0);
+        h.app.switch_workspace(crate::Workspace::Studio);
+        assert_eq!(h.app.dock_edge(Pane::Deck), Dock::Left);
+    }
+
+    #[test]
+    fn chat_title_drag_previews_then_docks_and_escape_cancels() {
+        use crate::{
+            chat::Chat,
+            dock::{Dock, Pane},
+        };
+        let mut h = Harness::new();
+        h.app.chat = Chat::offline(h.app.settings.ai.provider);
+        h.app.command("app.chat");
+        for _ in 0..15 {
+            h.frame(Vec::new());
+        }
+        h.app.chat.draft = "Try @Intro".into();
+        let title = |h: &Harness| h.app.chat.panel_rect().min + vec2(64.0, 18.0);
+        let left = pos2(32.0, SCREEN.y / 2.0);
+        let bottom = pos2(SCREEN.x / 2.0, SCREEN.y - 48.0);
+        let right = pos2(SCREEN.x - 32.0, SCREEN.y / 2.0);
+        h.button(title(&h), true, NONE);
+        h.move_to(left);
+        assert!(egui::DragAndDrop::has_payload_of_type::<Pane>(&h.ctx));
+        assert_eq!(h.app.settings.chat_docks.studio, Dock::Right);
+        h.key(Key::Escape, NONE);
+        h.button(left, false, NONE);
+        assert_eq!(h.app.settings.chat_docks.studio, Dock::Right);
+        h.drag(title(&h), left);
+        assert_eq!(h.app.settings.chat_docks.studio, Dock::Left);
+        h.drag(title(&h), bottom);
+        assert_eq!(h.app.settings.chat_docks.studio, Dock::Bottom);
+        h.app.switch_workspace(crate::Workspace::Chat);
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        h.drag(title(&h), right);
+        assert_eq!(h.app.settings.chat_docks.chat, Dock::Right);
+        let monitor = h.app.chat.panel_rect().left_top() + vec2(-140.0, 18.0);
+        h.drag(monitor, pos2(SCREEN.x * 0.6, 62.0));
+        assert_eq!(h.app.settings.chat_docks.chat, Dock::Bottom);
+        h.drag(title(&h), SCREEN.to_pos2() * 0.5);
+        assert_eq!(h.app.settings.chat_docks.chat, Dock::Bottom);
+        assert_eq!(h.app.chat.draft, "Try @Intro");
+    }
+
+    #[test]
+    fn chat_docks_keep_the_draft_and_remember_each_workspace() {
+        use crate::{Workspace, chat::Chat, dock::Dock};
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.chat = Chat::offline(h.app.settings.ai.provider);
+        h.app.command("app.chat");
+        let settle = |h: &mut Harness| {
+            for _ in 0..15 {
+                h.frame(Vec::new());
+            }
+        };
+        let choose = |h: &mut Harness, name: &str| {
+            h.click(h.widget("Chat position").expect("dock menu button").center());
+            for _ in 0..4 {
+                h.frame(Vec::new());
+            }
+            let row = h.widget(&format!("{}  {name}", crate::icons::SIDEBAR_SIMPLE)).expect("dock menu row");
+            h.click(row.center());
+            settle(h);
+        };
+        settle(&mut h);
+        h.app.chat.draft = "Try @Intro".into();
+        assert_eq!(h.app.settings.chat_docks.studio, Dock::Right);
+        assert!(h.app.chat.panel_rect().left() >= h.app.center_rect.unwrap().right());
+        choose(&mut h, "Left");
+        assert_eq!(h.app.settings.chat_docks.studio, Dock::Left);
+        assert!(h.app.chat.panel_rect().right() <= h.app.center_rect.unwrap().left());
+        choose(&mut h, "Bottom");
+        assert_eq!(h.app.settings.chat_docks.studio, Dock::Bottom);
+        assert!(h.app.chat.panel_rect().top() >= h.app.center_rect.unwrap().bottom());
+        h.app.switch_workspace(Workspace::Chat);
+        settle(&mut h);
+        assert_eq!(h.app.settings.chat_docks.chat, Dock::Left);
+        choose(&mut h, "Bottom");
+        assert!(h.app.chat.panel_rect().top() > SCREEN.y * 0.4);
+        choose(&mut h, "Right");
+        assert!((h.app.chat.panel_rect().right() - SCREEN.x).abs() <= 1.0);
+        h.app.switch_workspace(Workspace::Studio);
+        settle(&mut h);
+        assert!(h.app.chat.panel_rect().top() >= h.app.center_rect.unwrap().bottom());
+        assert_eq!(h.app.chat.draft, "Try @Intro");
+        let saved: crate::Settings = ron::from_str(&ron::to_string(&h.app.settings).unwrap()).unwrap();
+        assert_eq!(saved.chat_docks.studio, Dock::Bottom);
+        assert_eq!(saved.chat_docks.chat, Dock::Right);
+    }
+
+    #[test]
     fn switching_workspaces_preserves_studio_selection() {
         let mut h = Harness::new();
         h.ctx.enable_accesskit();
         h.app.canvas.selected = vec![h.id(0)];
         let before = h.app.session.revision();
         h.frame(Vec::new());
+        h.app.chat = crate::chat::Chat::offline(h.app.settings.ai.provider);
+        let panels = h.app.settings.panels;
+        h.click(h.widget("Chat").expect("Chat layout").center());
+        assert_eq!(h.app.workspace, crate::Workspace::Chat);
+        h.frame(Vec::new());
+        let chat = h.app.chat.panel_rect();
+        assert!((chat.width() / SCREEN.x - 0.54).abs() < 0.01, "{chat:?}");
+        assert!(h.widget("Autopilot: off").is_none());
+        h.text("Make it blue");
+        assert_eq!(h.app.chat.draft, "Make it blue");
+        h.key(Key::Escape, NONE);
+        h.key(Key::B, Modifiers::COMMAND);
+        assert!(h.app.chat.panel_rect().width() > chat.width() + 180.0);
+        h.key(Key::D, Modifiers::COMMAND);
+        assert!(h.app.settings.panels == panels);
         h.click(h.widget("Live").expect("Live layout").center());
-        assert!(h.app.performance);
+        assert_eq!(h.app.workspace, crate::Workspace::Live);
         h.click(h.widget("Studio").expect("Studio layout").center());
-        assert!(!h.app.performance);
+        assert_eq!(h.app.workspace, crate::Workspace::Studio);
+        assert_eq!(h.app.chat.draft, "Make it blue");
+        assert!(h.app.settings.panels == panels);
         assert!(!h.app.settings.framed_cards);
         assert_eq!(h.app.canvas.selected, [h.id(0)]);
         assert_eq!(before, h.app.session.revision());

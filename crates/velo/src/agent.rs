@@ -31,7 +31,7 @@ pub const PORT: u16 = 7318;
 pub const CONNECTION_FILE: &str = "agent.json";
 const LOG_LINES: usize = 200;
 /// Every agent edit until a checkpoint merges under this key: one undo step.
-const MERGE: &str = "agent";
+pub(crate) const MERGE: &str = "agent";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -312,7 +312,7 @@ impl App {
         let Some(server) = &self.agent.server else { return };
         let clients = server.clients.load(Relaxed);
         let calls: Vec<Call> = server.calls.try_iter().collect();
-        if clients == 0 && self.agent.clients > 0 {
+        if clients == 0 && self.agent.clients > 0 && !self.busy() {
             self.session.close_merge(); // it left: its edits are done
         }
         self.agent.clients = clients;
@@ -361,6 +361,16 @@ impl App {
     }
 
     pub(crate) fn agent_call(&mut self, method: &str, p: &Value, panel: bool) -> Result<Value, String> {
+        let track = panel && self.busy() && matches!(method, "run_operator" | "use_recipe" | "generate_image");
+        let before = track.then(|| self.session.project.clone());
+        let result = self.execute_agent_call(method, p, panel);
+        if let Some(before) = before {
+            self.track_reply_edits(&before);
+        }
+        result
+    }
+
+    fn execute_agent_call(&mut self, method: &str, p: &Value, panel: bool) -> Result<Value, String> {
         let prefs = self.settings.agent.clone();
         let read_only = || tr!("This agent may only read: the user can allow edits in Preferences → AI and agents").to_string();
         match method {

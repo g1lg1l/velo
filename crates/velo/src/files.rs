@@ -573,8 +573,11 @@ impl App {
     }
 
     fn load_project(&mut self, project: Project, file: Option<PathBuf>, saved: Project) {
+        self.remember_layout();
+        self.restore_layout(file.as_deref());
         // a project is open: the start screen has done its part
         self.start = false;
+        self.switch_workspace(self.settings.project_view);
         self.session = Session::with_project(project);
         if let Some(live) = &mut self.live {
             live.restart();
@@ -654,6 +657,7 @@ impl App {
             Pending::Quit => self.quitting = Some(false),
             Pending::Start => {
                 self.load_project(Project::default(), None, Project::default());
+                self.switch_workspace(crate::Workspace::Studio);
                 self.start = true;
             }
             Pending::Demo => {
@@ -732,7 +736,11 @@ impl App {
                 }
                 self.autosaved = self.saved.clone();
                 self.remember(&path);
+                if self.file.is_some() && self.file.as_ref() != Some(&path) {
+                    self.remember_layout();
+                }
                 self.file = Some(path);
+                self.remember_layout();
                 self.watch.seen.clear();
                 self.toast = Some(crate::shell::Toast::file(tr!("Saved {}", self.file_name()), self.file.as_deref().unwrap()));
                 true

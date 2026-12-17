@@ -76,6 +76,16 @@ Targets, measured on the reference machines.
 
 ### 7.1 Layout
 
+The top bar switches between **Studio**, **Chat** and **Live**. Choose **Preferences → General → Default project view** to set the view for new and opened projects. It starts on Studio. Switching views while working leaves this preference alone.
+
+In **Studio**, open the AI panel with Cmd+I (Ctrl+I on Windows). In **Chat**, the conversation starts between a compact scene list and the preview. Drag the conversation header to a highlighted edge to dock the chat on the left, right or bottom. Press Esc to cancel. You can also use **Chat position** in the header. In **Chat**, drag the preview header to place it on the left, right or top. Drag the divider to resize it. Studio and Chat remember their positions independently.
+
+The scene picker in the message box works even with the list hidden. Each message includes the selected scene's name and ID so the AI can look up its current contents. Selecting a scene changes the preview. Use Launch to put it on air. Edits to a scene already on air are visible immediately. Chat shares the conversation, draft and attachments with Studio's AI panel. At the end of a reply Velo runs **Arrange** on each scene the AI edited, including when the canvas is hidden. Undo includes the layout changes.
+
+Type **@** in a message to search scenes by name. Pick one with a click, Enter or Tab. Repeat to include more scenes. For example, “Take the colors from @Tunnel and apply them to @Intro.” Mentions appear in blue within the message. Hover over the scene icon to preview it and click the × to remove that occurrence. The thumbnail below the draft opens the scene picker. Mentions leave the preview and live output alone. Velo sends their scene IDs along with the text, so the AI can inspect both scenes even if they have the same name.
+
+**Live** shows the performance controls. **Studio** keeps the canvas and its panels as you left them.
+
 ```
 +--------------------------------------------------------------------------------------------+
 | Show.velo v | Computer audio  128.0 BPM | MIDI  Output  Freeze  Blackout |  search  undo  AI |

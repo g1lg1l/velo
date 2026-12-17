@@ -19,6 +19,7 @@ pub const ARROW_U_UP_RIGHT: &str = "\u{E08C}";
 pub const BROADCAST: &str = "\u{E0F2}";
 pub const CARET_DOWN: &str = "\u{E136}";
 pub const CARET_LEFT: &str = "\u{E138}";
+pub const CARET_UP: &str = "\u{E13C}";
 pub const CARET_RIGHT: &str = "\u{E13A}";
 pub const CHART_BAR: &str = "\u{E150}";
 pub const CHART_LINE_UP: &str = "\u{E156}";
