@@ -204,8 +204,8 @@ impl App {
     pub fn top_bar(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
         let top = ui.max_rect();
-        // narrower windows fold the less used controls away: first the panel toggles, the
-        // frame rate and the search's label, then the chips' words
+        // narrower windows fold the less used controls away: the chips' words by the window's
+        // width; the panel toggles, the frame rate and the search's label by the room left
         let compact = top.width() < 1520.0;
         let tight = top.width() < 1240.0;
         kit::bar(ui, &t, |ui| {
@@ -267,20 +267,34 @@ impl App {
                     ("app.toggle_sources", icons::SIDEBAR_SIMPLE, -FRAC_PI_2, tr!("Show or hide the macros and sources"), open.sources),
                     ("app.toggle_scenes", icons::SIDEBAR_SIMPLE, 0.0, tr!("Show or hide the scenes"), open.scenes),
                 ];
-                if compact {
-                    // all of them, and the frame-time HUD, behind one button
+                // by the room there is, not the window's width: the toggles show while they fit
+                // beside what's still to come (undo, redo, the search), and the search has its
+                // words while those fit too
+                let keys = self.settings.keymap.keys("app.palette").first().map(keymap::text).unwrap_or_default();
+                let search_label = tr!("Search commands   {}", keys);
+                let sp = ui.spacing().item_spacing.x;
+                let (button, sep) = (t.control_h + sp, 1.0 + 2.0 * t.gap + sp);
+                let rest = sep + 2.0 * button + sep + button;
+                let room = ui.available_width() - t.pad;
+                let folded = room < 5.0 * button + rest;
+                let words = ui.painter().layout_no_wrap(search_label.clone(), t.body(), t.fg_text).size().x + 20.0 + 2.0 * t.pad + sp;
+                let hud_w = if self.settings.hud { sep + 110.0 } else { 0.0 };
+                let wordy = !folded && room >= 5.0 * button + rest - button + words + hud_w;
+                if folded {
+                    // all of them, and the frame-time HUD, behind one button: each with the
+                    // glyph its own button has, turned to its edge
                     let r = kit::icon_button(ui, &t, icons::LAYOUT, tr!("Panels and view"), false);
                     let mut pick = None;
                     kit::menu(&t, &r).show(|ui| {
-                        for (id, _, _, label, on) in toggles.iter().rev() {
-                            if ui.selectable_label(*on, *label).clicked() {
+                        for (id, icon, angle, label, on) in toggles.iter().rev() {
+                            if kit::menu_icon_row(ui, icon, *angle, label, *on).clicked() {
                                 pick = Some(*id);
                             }
                         }
                         ui.separator();
                         self.preview_choices(ui);
                         ui.separator();
-                        if ui.selectable_label(self.settings.hud, tr!("Frame-time HUD")).clicked() {
+                        if ui.selectable_label(self.settings.hud, format!("{}  {}", icons::SPEEDOMETER, tr!("Frame-time HUD"))).clicked() {
                             self.settings.hud ^= true;
                         }
                     });
@@ -321,12 +335,11 @@ impl App {
                     }
                 }
                 kit::vsep(ui, &t);
-                let keys = self.settings.keymap.keys("app.palette").first().map(keymap::text).unwrap_or_default();
-                let search = if compact { kit::icon_button(ui, &t, icons::MAGNIFYING_GLASS, &tr!("Search commands   {}", keys), false) } else { kit::button(ui, &t, Some(icons::MAGNIFYING_GLASS), &tr!("Search commands   {}", keys), false) };
+                let search = if wordy { kit::button(ui, &t, Some(icons::MAGNIFYING_GLASS), &search_label, false) } else { kit::icon_button(ui, &t, icons::MAGNIFYING_GLASS, &search_label, false) };
                 if search.clicked() {
                     self.open_palette();
                 }
-                if !compact && self.settings.hud {
+                if wordy && self.settings.hud {
                     kit::vsep(ui, &t);
                     // the engine's rate, and frames that came late for the output's vsync (with the HUD)
                     let (fps, tip) = match &self.live {

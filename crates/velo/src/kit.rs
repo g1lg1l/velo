@@ -616,6 +616,21 @@ pub fn icon_button_turned(ui: &mut Ui, t: &Theme, icon: &str, angle: f32, label:
     icon_button_with(ui, t, icon, angle, label, on, None)
 }
 
+/// A menu's line with a glyph turned as its button turns it (text can't turn one): `on` lights
+/// the line as a selected one.
+pub fn menu_icon_row(ui: &mut Ui, icon: &str, angle: f32, label: &str, on: bool) -> Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    // the glyph laid out unseen, so the words start where every other line's do
+    let mut job = egui::text::LayoutJob::default();
+    job.append(icon, 0.0, egui::TextFormat::simple(font.clone(), Color32::TRANSPARENT));
+    job.append(&format!("  {label}"), 0.0, egui::TextFormat::simple(font.clone(), Color32::PLACEHOLDER));
+    let wide = ui.painter().layout_no_wrap(icon.to_string(), font.clone(), Color32::TRANSPARENT).size().x;
+    let resp = ui.selectable_label(on, job);
+    let color = if on || resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+    icon_turned(ui.painter(), pos2(resp.rect.left() + ui.spacing().button_padding.x + wide / 2.0, resp.rect.center().y), icon, font.size, color, angle);
+    resp
+}
+
 /// A panel's show / hide toggle: quieter than a lit button (several sit together and are
 /// usually on), its glyph bright while the panel shows and dim while it's hidden.
 pub fn panel_toggle(ui: &mut Ui, t: &Theme, icon: &str, angle: f32, label: &str, open: bool) -> Response {

@@ -757,6 +757,10 @@ impl App {
         app.reel = reel::Reel::from_env();
         // VELO_DEMO_ARRANGE: the first scene shown arranged, as the toolbar's button does (screenshots)
         app.canvas.arrange = std::env::var_os("VELO_DEMO_ARRANGE").is_some();
+        // VELO_DEMO_DECK=modulations: the deck on its Modulations tab (screenshots)
+        if std::env::var("VELO_DEMO_DECK").as_deref() == Ok("modulations") {
+            app.settings.deck_modulations = true;
+        }
         // VELO_DEMO_FIND=words: the canvas' search open with them typed (screenshots)
         if let Ok(words) = std::env::var("VELO_DEMO_FIND") {
             app.canvas.find = Some(canvas::Find::with(&words));
@@ -1490,6 +1494,7 @@ impl App {
                 shot: l.shot(&scene.id),
                 layer,
                 heavy: cost.is_some(),
+                height: None,
             },
             None => widgets::CardState { selected: active, layer, heavy: cost.is_some(), ..Default::default() },
         };
@@ -2306,30 +2311,46 @@ impl App {
         if self.assigning.as_ref().is_some_and(|(at, _)| shared || *at != scene.id) {
             self.assigning = None;
         }
+        // its lines run edge to edge: one under the blocks' titles the dock's width, one between
+        // two blocks its height
+        let dock = ui.max_rect();
+        let mut split = None;
         egui::Frame::new().inner_margin(egui::Margin::symmetric(t.pad as i8, t.gap as i8)).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = t.pad;
                 if shared {
                     ui.vertical(|ui| self.sources_block(ui, &t, None));
                 } else if self.settings.deck_modulations {
-                    let width = (ui.available_width() * 0.49).max(280.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(width);
-                        self.modulation_routes(ui, &t, count);
-                    });
-                    kit::vsep(ui, &t);
-                    ui.vertical(|ui| self.sources_block(ui, &t, Some(count)));
+                    split = Some(self.modulation_lanes(ui, &t, count));
                 } else if let Some(scene) = self.session.active() {
                     let (id, macros, variations) = (scene.id.clone(), scene.macros.clone(), scene.variations.clone());
                     ui.vertical(|ui| {
                         ui.set_width(VARIATIONS_W);
                         self.variations_block(ui, &t, &id, &macros, &variations);
                     });
-                    kit::vsep(ui, &t);
+                    split = Some(Self::deck_split(ui));
                     ui.vertical(|ui| self.macros_block(ui, &t, &id, &macros, count));
                 }
             });
         });
+        Self::deck_rules(ui, &t, dock, split.as_slice());
+    }
+
+    /// A deck's lines, edge to edge: one under its blocks' titles the dock's width, one down its
+    /// height at each of `splits`.
+    fn deck_rules(ui: &egui::Ui, t: &Theme, dock: egui::Rect, splits: &[f32]) {
+        let painter = ui.painter().with_clip_rect(dock);
+        let line = egui::Stroke::new(1.0, t.line);
+        painter.hline(dock.x_range(), dock.top() + t.gap + t.control_h + t.gap + 0.5, line);
+        for &x in splits {
+            painter.vline(x, dock.y_range(), line);
+        }
+    }
+
+    /// Room between two blocks of the deck for the line `deck` draws down its whole height: where
+    /// that line goes.
+    fn deck_split(ui: &mut egui::Ui) -> f32 {
+        ui.allocate_exact_size(egui::vec2(1.0, 1.0), egui::Sense::hover()).0.center().x.round() + 0.5
     }
 
     /// Keep the selector in the rightmost heading so the deck never takes another row.
@@ -2341,88 +2362,111 @@ impl App {
         }
     }
 
-    /// The same mapping editor as the inspector, with a direct amount control for live use.
-    fn modulation_routes(&mut self, ui: &mut egui::Ui, t: &Theme, count: usize) {
-        let Some(scene) = self.session.active() else { return };
+    /// The deck's Modulations: a lane a source, the ones that move something first. A lane's
+    /// head is the source moving live (dragged onto a slider, it maps it; its + picks a
+    /// parameter for it); under it, a bar for each parameter it moves, as long as the amount.
+    fn modulation_lanes(&mut self, ui: &mut egui::Ui, t: &Theme, count: usize) -> f32 {
+        let Some(scene) = self.session.active() else { return 0.0 };
+        // what's on show, taken out of the scene first: the lanes change it as they're drawn
+        struct Route {
+            node: String,
+            target: String,
+            mapping: Mapping,
+        }
+        let mut lanes: Vec<(Source, Vec<Route>)> = self.deck_sources().into_iter().map(|s| (s, Vec::new())).collect();
+        for n in &scene.nodes {
+            for m in &n.mappings {
+                let at = lanes.iter().position(|(s, _)| s.key == m.source).unwrap_or_else(|| {
+                    // a signal node's output: no source of the deck's, a lane all the same
+                    let level = self.live.as_ref().map_or(0.0, |l| l.level(&m.source));
+                    lanes.push((Source { key: m.source.clone(), name: mapping_source(&self.session.project, scene, &m.source), level, kind: widgets::Meter::Level, group: 5 }, Vec::new()));
+                    lanes.len() - 1
+                });
+                lanes[at].1.push(Route { node: n.id.clone(), target: format!("{} · {}", n.name, param_name(n, &m.param)), mapping: m.clone() });
+            }
+        }
+        // the ones in use first, each kind in its place among them
+        lanes.sort_by_key(|(_, routes)| routes.is_empty());
+        let params: Vec<Mappable> = scene.nodes.iter().map(|n| (n.id.clone(), n.name.clone(), canvas::mappable(n))).filter(|(_, _, params)| !params.is_empty()).collect();
+        let every: Vec<(String, String)> = lanes.iter().map(|(s, _)| (s.key.clone(), s.name.clone())).collect();
         let mut ops = Vec::new();
         let mut close = false;
-        Self::deck_head(ui, t, icons::PATH, tr!("SIGNALS AND PARAMETERS"), tr!("Click a connection to edit its envelope or remove it"), |ui| {
-            let add = kit::button(ui, t, Some(icons::PLUS), tr!("Connect"), false);
-            kit::menu(t, &add).show(|ui| {
-                let mut sources: Vec<_> = SOURCES.iter().map(|s| (s.to_string(), source_label(s).to_string())).collect();
-                sources.extend(scene.nodes.iter().filter(|n| n.kind == velo_core::LFO).map(|n| (n.id.clone(), n.name.clone())));
-                sources.extend(shared_sources(&self.session.project));
-                let mut any = false;
-                for n in &scene.nodes {
-                    let params = canvas::mappable(n);
-                    if params.is_empty() {
-                        continue;
-                    }
-                    any = true;
-                    ui.push_id(&n.id, |ui| {
-                        ui.menu_button(&n.name, |ui| {
-                            for (param, label) in params {
-                                ui.menu_button(label, |ui| {
-                                    for (key, from) in &sources {
-                                        if ui.button(from).clicked() {
-                                            ops.push(("mapping.add", json!({"node": n.id, "param": param, "source": key}), None));
-                                            ui.close();
-                                        }
+        let body = MACROS_H + t.text_xs + 4.0;
+        let (inset, gap) = (6.0, 4.0);
+        let row = egui::vec2(ROUTE_W, (body - 2.0 * inset - widgets::STRIP_H - 2.0 * gap) / 2.0);
+        let (active, idle): (Vec<_>, Vec<_>) = lanes.iter().partition(|(_, routes)| !routes.is_empty());
+        // the block of the ones in use: as wide as they are, up to a little over half the dock
+        let wide: f32 = active.iter().map(|(_, routes)| routes.len().div_ceil(2) as f32 * (ROUTE_W + gap) + 2.0 * inset).sum();
+        let width = wide.clamp(260.0, (ui.available_width() * 0.56).max(260.0));
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            Self::deck_head(ui, t, icons::PATH, tr!("MODULATIONS"), tr!("What the music moves: drag a source onto any slider, or use + on a source"), |ui| {
+                let add = kit::button(ui, t, Some(icons::PLUS), tr!("Connect"), false);
+                kit::menu(t, &add).show(|ui| connect_menu(ui, &params, &every, &mut ops));
+            });
+            if active.is_empty() {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                kit::hint(ui, t, tr!("Nothing is moved by the music yet. Drag a source onto any slider, or press its +."));
+            }
+            kit::hscroll(ui, "lanes", |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (source, routes) in active {
+                    let cols = routes.len().div_ceil(2) as f32;
+                    let width = cols * ROUTE_W + (cols - 1.0) * gap;
+                    ui.push_id(&source.key, |ui| {
+                        egui::Frame::new().fill(t.bg_field).corner_radius(t.radius_md).inner_margin(inset).show(ui, |ui| {
+                            // (the row of lanes lays out sideways: a lane stacks its head over its bars)
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                ui.set_height(body - 2.0 * inset);
+                                ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                                lane_head(ui, t, source, width, &params, &mut ops);
+                                ui.horizontal_top(|ui| {
+                                    for pair in routes.chunks(2) {
+                                        ui.vertical(|ui| {
+                                            for r in pair {
+                                                let m = &r.mapping;
+                                                ui.push_id((&r.node, &m.param), |ui| {
+                                                    let title = format!("{} → {}", source.name, r.target);
+                                                    let (chip, value) = widgets::route_bar(ui, t, &r.target, m.amount, source.level, row);
+                                                    if let Some(value) = value {
+                                                        map_ops(&widgets::MapEdit { amount: Some(value), ..Default::default() }, &r.node, m, &mut ops);
+                                                    }
+                                                    close |= chip.drag_stopped() || chip.lost_focus();
+                                                    let chip = chip.on_hover_text(tr!("{}: drag to set how far, click for its envelope or to remove it", title));
+                                                    if let Some(edit) = widgets::mapping_popup(t, &chip, &title, m) {
+                                                        map_ops(&edit, &r.node, m, &mut ops);
+                                                        close |= edit.done;
+                                                    }
+                                                });
+                                            }
+                                        });
                                     }
                                 });
-                            }
-                        })
+                            });
+                        });
                     });
-                }
-                if !any {
-                    ui.label(tr!("No parameters to connect"));
                 }
             });
         });
-        if count == 0 {
-            kit::hint(ui, t, tr!("Drag a signal onto a parameter in the inspector, or choose Connect."));
-        }
-        egui::ScrollArea::vertical().id_salt(("routes", &scene.id)).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-            for n in scene.nodes.iter().filter(|n| !n.mappings.is_empty()) {
-                for m in &n.mappings {
-                    ui.push_id((&n.id, &m.source, &m.param), |ui| {
-                        ui.horizontal_top(|ui| {
-                            let source = mapping_source(&self.session.project, scene, &m.source);
-                            let title = format!("{source} → {} · {}", n.name, param_name(n, &m.param));
-                            let width = ui.available_width();
-                            let amount = (width * 0.32).clamp(115.0, 220.0);
-                            let (r, chip) = ui.allocate_exact_size(egui::vec2(width - amount - ui.spacing().item_spacing.x, t.control_h + 4.0), egui::Sense::click());
-                            let level = self.live.as_ref().map_or(0.0, |l| l.level(&m.source)).clamp(0.0, 1.0);
-                            let painter = ui.painter();
-                            let at = r.left_center();
-                            let split = (r.width() * 0.35).min(108.0);
-                            painter.rect_filled(r, t.radius_sm, if chip.hovered() { t.bg_control } else { t.bg_field });
-                            let ink = Theme::mix(t.fg_muted, t.cat_signal, 0.42 + level * 0.58);
-                            for (i, h) in [0.55, 1.0, 0.7].into_iter().enumerate() {
-                                let center = at + egui::vec2(9.0 + 3.5 * i as f32, 0.);
-                                painter.rect_filled(egui::Rect::from_center_size(center, egui::vec2(2., (8. + 12. * level) * h)), 1, ink);
-                            }
-                            kit::fit_text(painter, at + egui::vec2(23., 0.), egui::Align2::LEFT_CENTER, &source, t.small(), t.fg_text, (split - 26.).max(0.));
-                            kit::icon_at(painter, at + egui::vec2(split + 7., 0.), icons::ARROW_RIGHT, 12., t.fg_muted);
-                            kit::fit_text(painter, at + egui::vec2(split + 21., 0.), egui::Align2::LEFT_CENTER, format!("{} · {}", n.name, param_name(n, &m.param)), t.small(), t.fg_text, (r.width() - split - 28.).max(0.));
-                            let chip = chip.on_hover_text(&title).on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if let Some(edit) = widgets::mapping_popup(t, &chip, &title, m) {
-                                map_ops(&edit, &n.id, m, &mut ops);
-                                close |= edit.done;
-                            }
-                            ui.vertical(|ui| {
-                                ui.set_width(amount);
-                                let out = widgets::slider(ui, t, &widgets::MAP_AMOUNT, m.amount, &widgets::Marks { tint: Some(t.cat_signal), ..Default::default() });
-                                if let Some(value) = out.value {
-                                    map_ops(&widgets::MapEdit { amount: Some(value), ..Default::default() }, &n.id, m, &mut ops);
-                                }
-                                close |= out.response.drag_stopped() || out.response.lost_focus();
-                            });
-                        })
+        let split = Self::deck_split(ui);
+        // every other source there is to use, two rows of them: they only need their heads
+        ui.vertical(|ui| {
+            Self::deck_head(ui, t, icons::WAVEFORM, tr!("SOURCES"), tr!("What moves with the music: drag one onto any slider and the music moves it"), |ui| self.deck_tabs(ui, t, count));
+            kit::hscroll(ui, "idle sources", |ui| {
+                let between = 14.0;
+                ui.spacing_mut().item_spacing.x = t.pad;
+                for pair in idle.chunks(2) {
+                    ui.vertical(|ui| {
+                        ui.set_height(body);
+                        ui.spacing_mut().item_spacing.y = between;
+                        ui.add_space((body - 2.0 * widgets::STRIP_H - between) / 2.0 - between);
+                        for (source, _) in pair {
+                            ui.push_id(&source.key, |ui| lane_head(ui, t, source, LANE_IDLE, &params, &mut ops));
+                        }
                     });
                 }
-            }
+            });
         });
         for (op, props, merge) in ops {
             match merge {
@@ -2433,17 +2477,57 @@ impl App {
         if close {
             self.session.close_merge();
         }
+        split
+    }
+
+    /// Every source of the deck, in its order: the audio's levels and melody, its hits, the
+    /// beat clock, the scene's LFOs, the shared signals' outputs.
+    fn deck_sources(&self) -> Vec<Source> {
+        let values = self.live.as_ref().map(live::Live::sources);
+        let beats = self.live.as_ref().map_or(0.0, live::Live::beats);
+        let mut all: Vec<Source> = [0, 1, 2, 3, 9, 4, 5, 6, 7, 8]
+            .into_iter()
+            .map(|i| {
+                let id = SOURCES[i];
+                let (kind, group) = match id {
+                    "kick" => (widgets::Meter::Hit(widgets::TE_ORANGE), 1),
+                    "snare" => (widgets::Meter::Hit(widgets::TE_BLUE), 1),
+                    "hat" => (widgets::Meter::Hit(widgets::TE_GREEN), 1),
+                    "beat" => (widgets::Meter::Beat, 2),
+                    "bar_phase" => (widgets::Meter::Phase, 2),
+                    _ => (widgets::Meter::Level, 0),
+                };
+                Source { key: id.to_string(), name: source_label(id).to_string(), level: values.as_ref().map_or(0.0, |v| v[i]), kind, group }
+            })
+            .collect();
+        // the scene's LFOs: sources too, by their node's id
+        if let Some(scene) = self.session.active().filter(|s| s.id != velo_core::SHARED) {
+            all.extend(scene.nodes.iter().filter(|n| n.kind == velo_core::LFO).map(|n| {
+                let level = velo_engine::signal::Lfo::from_params(|p| n.params.get(p).map(|v| v[0])).at(beats);
+                Source { key: n.id.clone(), name: n.name.clone(), level, kind: widgets::Meter::Level, group: 3 }
+            }));
+        }
+        // the shared signals' outputs, every scene's to map, marked as shared
+        all.extend(shared_sources(&self.session.project).into_iter().map(|(key, name)| {
+            let level = self.live.as_ref().map_or(0.0, |l| l.level(&key));
+            Source { key, name: format!("{} {name}", icons::BROADCAST), level, kind: widgets::Meter::Level, group: 4 }
+        }));
+        all
     }
 
     /// A block's title in the deck, with what it's for in its tooltip and its own buttons on
     /// the right.
     fn deck_head<R>(ui: &mut egui::Ui, t: &Theme, icon: &str, title: &str, about: &str, right: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        ui.horizontal(|ui| {
-            ui.set_height(t.control_h);
-            kit::heading(ui, t, icon, title).on_hover_text(about);
-            kit::right(ui, right)
-        })
-        .inner
+        let out = ui
+            .horizontal(|ui| {
+                ui.set_height(t.control_h);
+                kit::heading(ui, t, icon, title).on_hover_text(about);
+                kit::right(ui, right)
+            })
+            .inner;
+        // (the line under every block's title is the dock's own: `deck` draws it edge to edge)
+        ui.add_space(t.gap + 1.0);
+        out
     }
 
     /// The variations: a pad for each, + to store one, the dice for somewhere new.
@@ -2501,57 +2585,28 @@ impl App {
     /// Every source moving live: the audio's levels, hits and melody, the beat clock, the
     /// scene's LFOs; each dragged onto a slider maps it.
     fn sources_block(&mut self, ui: &mut egui::Ui, t: &Theme, count: Option<usize>) {
-        let values = self.live.as_ref().map(live::Live::sources);
-        let beats = self.live.as_ref().map_or(0.0, live::Live::beats);
-        // the scene's LFOs: sources too, by their node's id
-        let lfos: Vec<(String, String, f32)> = self
-            .session
-            .active()
-            .filter(|s| s.id != velo_core::SHARED)
-            .map(|s| s.nodes.iter().filter(|n| n.kind == velo_core::LFO).map(|n| (n.id.clone(), n.name.clone(), velo_engine::signal::Lfo::from_params(|p| n.params.get(p).map(|v| v[0])).at(beats))).collect())
-            .unwrap_or_default();
-        // the shared signals' outputs, every scene's to map, marked as shared
-        let shared: Vec<(String, String, f32)> = shared_sources(&self.session.project).into_iter().map(|(key, name)| (key.clone(), name, self.live.as_ref().map_or(0.0, |l| l.level(&key)))).collect();
+        let sources = self.deck_sources();
         Self::deck_head(ui, t, icons::WAVEFORM, tr!("SOURCES"), tr!("What moves with the music: drag one onto any slider and the music moves it"), |ui| {
             if let Some(n) = count {
                 self.deck_tabs(ui, t, n);
             }
         });
-        let Some(values) = values else {
+        if self.live.is_none() {
             ui.label(RichText::new(tr!("The audio's levels, the beat and LFOs show here once the engine runs.")).small().color(t.fg_muted));
             return;
-        };
+        }
         let height = MACROS_H + t.text_xs + 4.0;
         kit::hscroll(ui, "sources", |ui| {
             ui.spacing_mut().item_spacing.x = t.gap;
-            // the audio's levels and melody, its hits, then the beat clock: meters, pads, lamps
-            for i in [0, 1, 2, 3, 9, 4, 5, 6, 7, 8] {
-                let id = SOURCES[i];
-                if id == "kick" || id == "beat" {
+            // meters, pads, lamps: a little room between one kind and the next
+            let mut group = 0;
+            for s in &sources {
+                if s.group != group {
+                    group = s.group;
                     ui.add_space(t.pad);
                 }
-                let kind = match id {
-                    "kick" => widgets::Meter::Hit(widgets::TE_ORANGE),
-                    "snare" => widgets::Meter::Hit(widgets::TE_BLUE),
-                    "hat" => widgets::Meter::Hit(widgets::TE_GREEN),
-                    "beat" => widgets::Meter::Beat,
-                    "bar_phase" => widgets::Meter::Phase,
-                    _ => widgets::Meter::Level,
-                };
-                widgets::source_meter(ui, t, id, source_label(id), values[i], kind, height).on_hover_text(tr!("{}: drag it onto any slider and the music moves it", source_label(id)));
-            }
-            if !lfos.is_empty() {
-                ui.add_space(t.pad);
-            }
-            for (id, name, value) in &lfos {
-                widgets::source_meter(ui, t, id, name, *value, widgets::Meter::Level, height).on_hover_text(tr!("{}: drag it onto any slider and the music moves it", name));
-            }
-            if !shared.is_empty() {
-                ui.add_space(t.pad);
-            }
-            for (key, name, value) in &shared {
-                let shown = format!("{} {name}", icons::BROADCAST);
-                widgets::source_meter(ui, t, key, &shown, *value, widgets::Meter::Level, height).on_hover_text(tr!("{}, a shared signal: drag it onto any slider of any scene", name));
+                let what = if s.group == 4 { tr!("{}, a shared signal: drag it onto any slider of any scene", s.name) } else { tr!("{}: drag it onto any slider and the music moves it", s.name) };
+                widgets::source_meter(ui, t, &s.key, &s.name, s.level, s.kind, height).on_hover_text(what);
             }
         });
     }
@@ -4795,6 +4850,72 @@ const MACROS_H: f32 = 76.0;
 const VARIATIONS_W: f32 = 152.0;
 /// The narrowest a macro's slot in the deck gets: its knob and a gap.
 const MACRO_SLOT: f32 = 64.0;
+/// In the deck's Modulations: how wide a parameter's bar is, and a lane that moves nothing.
+const ROUTE_W: f32 = 168.0;
+const LANE_IDLE: f32 = 84.0;
+
+/// A source as the deck shows it: what mappings call it, its name, how far up it is now, how
+/// it's metered, and which kind it's of (levels, hits, clock, LFOs, shared, a node's output).
+struct Source {
+    key: String,
+    name: String,
+    level: f32,
+    kind: widgets::Meter,
+    group: u8,
+}
+
+/// A node the deck's Connect offers: its id, its name, and its parameters a source can move
+/// (each its key and its name).
+type Mappable = (String, String, Vec<(String, String)>);
+
+/// A lane's head: the source moving live, and its own + (the parameter is all there is to
+/// choose there).
+fn lane_head(ui: &mut egui::Ui, t: &Theme, source: &Source, width: f32, params: &[Mappable], ops: &mut Vec<(&'static str, Value, Option<String>)>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let what = tr!("{}: drag it onto any slider and the music moves it", source.name);
+        widgets::source_strip(ui, t, &source.key, &source.name, source.level, source.kind, width - 20.0).on_hover_text(what);
+        let (plus, add) = ui.allocate_exact_size(egui::vec2(18.0, widgets::STRIP_H), egui::Sense::click());
+        let label = tr!("Connect {}", source.name);
+        add.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        kit::icon_at(ui.painter(), plus.center(), icons::PLUS, 12.0, Theme::mix(t.fg_muted, t.fg_text, kit::hover(ui, t, &add)));
+        let add = add.on_hover_text(label.as_str()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        kit::menu(t, &add).show(|ui| connect_menu(ui, params, std::slice::from_ref(&(source.key.clone(), source.name.clone())), ops));
+    });
+}
+
+/// Connect's menu: a node, then one of its parameters, then (with more than one to choose
+/// from) the source that moves it.
+fn connect_menu(ui: &mut egui::Ui, params: &[Mappable], sources: &[(String, String)], ops: &mut Vec<(&'static str, Value, Option<String>)>) {
+    if params.is_empty() {
+        ui.label(tr!("No parameters to connect"));
+    }
+    for (node, name, params) in params {
+        ui.push_id(node, |ui| {
+            ui.menu_button(name, |ui| {
+                for (param, label) in params {
+                    let mut add = |ui: &mut egui::Ui, source: &str| {
+                        ops.push(("mapping.add", json!({"node": node, "param": param, "source": source}), None));
+                        ui.close();
+                    };
+                    if let [(only, _)] = sources {
+                        if ui.button(label).clicked() {
+                            add(ui, only);
+                        }
+                    } else {
+                        ui.menu_button(label, |ui| {
+                            for (key, from) in sources {
+                                if ui.button(from).clicked() {
+                                    add(ui, key);
+                                }
+                            }
+                        });
+                    }
+                }
+            })
+        });
+    }
+}
 
 /// A variation's key: a quarter of its block's row.
 fn variation_key(t: &Theme) -> egui::Vec2 {
@@ -5081,7 +5202,9 @@ impl App {
         egui::Panel::top("top").frame(fill(t.bg_panel)).exact_size(t.bar_h).show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").frame(fill(t.bg_panel)).exact_size(24.0).show(ui, |ui| self.status_bar(ui));
         if self.performance {
-            egui::CentralPanel::default().frame(fill(t.bg_base).inner_margin(t.pad)).show(ui, |ui| self.performance_ui(ui, &t));
+            // Live's deck where Studio's is, as tall: the macros stay under the same hand
+            egui::Panel::bottom("live deck").frame(fill(t.bg_panel)).exact_size(t.control_h + MACROS_H + t.text_xs + 4.0 + 2.0 * t.pad).show(ui, |ui| kit::docked(ui, |ui| self.live_deck(ui)));
+            egui::CentralPanel::default().frame(fill(t.bg_panel)).show(ui, |ui| self.performance_ui(ui, &t));
         } else {
             self.studio_ui(ui, &t);
         }

@@ -6491,8 +6491,8 @@ mod tests {
         h.frame(Vec::new());
         assert!(h.app.settings.deck_modulations);
         assert!(h.widget("Connect").is_some());
-        let amount = h.widget("Amount").expect("route amount");
         let before = h.scene().nodes[0].mappings[0].amount;
+        let amount = h.widget(&format!("Amount {}", crate::widgets::MAP_AMOUNT.format(before))).expect("route amount");
         h.drag(amount.center(), amount.center() + vec2(20.0, 0.0));
         assert_ne!(h.scene().nodes[0].mappings[0].amount, before);
         h.app.run("edit.undo", json!({}));
@@ -6775,7 +6775,7 @@ mod tests {
         assert!(h.app.live.as_ref().unwrap().program_monitor);
         let start = std::time::Instant::now();
         while !h.app.live.as_ref().unwrap().mix_ready() {
-            assert!(start.elapsed().as_secs() < 10, "waiting for cue");
+            assert!(start.elapsed().as_secs() < 10, "waiting for cue: {}", h.app.live.as_ref().unwrap().mix_state());
             h.frame(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

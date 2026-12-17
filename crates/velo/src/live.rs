@@ -1040,6 +1040,14 @@ impl Live {
         from != 0 && self.launched == from && status.armed().is_none() && (self.mix > 0. || status.fading.load(Relaxed) == 0) && self.cue.as_ref().is_some_and(|c| c.image.is_some() && c.key != from)
     }
 
+    /// What [`Self::mix_ready`] waits on, for a test that times out.
+    #[cfg(test)]
+    pub fn mix_state(&self) -> String {
+        let status = &self.engine.status;
+        let cue = self.cue.as_ref().map(|c| (c.key, c.image.is_some(), c.frames.is_some()));
+        format!("live {} launched {} armed {:?} fading {} mix {} cue {cue:?}", status.live.load(Relaxed), self.launched, status.armed(), status.fading.load(Relaxed), self.mix)
+    }
+
     pub fn set_mix(&mut self, amount: f32) {
         if amount != 0. && !self.mix_ready() {
             return;

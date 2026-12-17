@@ -921,6 +921,117 @@ pub fn source_meter(ui: &mut Ui, t: &Theme, source: &str, name: &str, level: f32
     ui.dnd_drag_source(id, SourceDrag(source.to_string(), name.to_string()), |ui| meter(ui, t, name, level, kind, height)).response
 }
 
+/// How tall a source's strip is: its name over its bar.
+pub const STRIP_H: f32 = 24.0;
+
+/// A source at the head of its lane in the deck's Modulations: its name over a bar that moves
+/// as it does (a level fills it, a hit flashes it, the bar's beats step through it). Grabbed
+/// and dropped on a slider, it maps it.
+pub fn source_strip(ui: &mut Ui, t: &Theme, source: &str, name: &str, level: f32, kind: Meter, width: f32) -> Response {
+    let id = ui.scope_id().with(("source", source));
+    ui.dnd_drag_source(id, SourceDrag(source.to_string(), name.to_string()), |ui| source_strip_paint(ui, t, name, level, kind, width)).response
+}
+
+fn source_strip_paint(ui: &mut Ui, t: &Theme, name: &str, level: f32, kind: Meter, width: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, STRIP_H), Sense::hover());
+    let (h, v) = (kit::hover(ui, t, &resp), level.clamp(0.0, 1.0));
+    let (now, dt) = ui.input(|i| (i.time, i.stable_dt.min(0.1)));
+    let painter = ui.painter();
+    let tint = match kind {
+        Meter::Hit(color) => t.lit(color),
+        Meter::Level => t.cat_signal,
+        _ => t.fg_text,
+    };
+    let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 5.0), rect.max);
+    let rest = Theme::mix(t.bg_control, t.fg_text, 0.05 + 0.06 * h);
+    let mut lit = v;
+    match kind {
+        Meter::Level => {
+            // the peak: held half a second, then falling half the bar a second
+            let key = resp.id.with("peak");
+            let (mut peak, mut held) = ui.data(|d| d.get_temp::<(f32, f64)>(key)).unwrap_or((v, now));
+            if v >= peak {
+                (peak, held) = (v, now);
+            } else if now - held > 0.5 {
+                peak = (peak - dt * 0.5).max(v);
+            }
+            ui.data_mut(|d| d.insert_temp(key, (peak, held)));
+            painter.rect_filled(bar, 2, rest);
+            if v > 0.0 {
+                painter.rect_filled(Rect::from_min_max(bar.min, pos2(bar.left() + (bar.width() * v).max(4.0), bar.bottom())), 2, Theme::mix(tint, t.lit(TE_ORANGE), ((v - 0.8) / 0.2).clamp(0.0, 1.0)));
+            }
+            if peak > 0.02 {
+                let x = (bar.left() + bar.width() * peak).min(bar.right() - 1.0);
+                painter.rect_filled(Rect::from_center_size(pos2(x, bar.center().y), vec2(2.0, 9.0)), 1, Theme::mix(t.fg_muted, t.fg_text, peak));
+            }
+        }
+        Meter::Hit(_) | Meter::Beat => {
+            // the whole bar lights at once and fades: a hit has no "how much", only "now"
+            let key = resp.id.with("flash");
+            let flash = v.max(ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0) * (-dt * 6.0).exp());
+            ui.data_mut(|d| d.insert_temp(key, flash));
+            lit = flash;
+            painter.rect_filled(bar.expand(2.0 * flash), 3, tint.gamma_multiply(0.25 * flash));
+            painter.rect_filled(bar, 2, Theme::mix(Theme::mix(rest, tint, 0.3), tint, kit::ease(flash)));
+        }
+        Meter::Phase => {
+            // the bar's four beats: the one it's on lit (the first orange), the ones passed dimmer
+            let at = v * 4.0;
+            let on = (at as usize).min(3);
+            let w = (bar.width() - 3.0 * 3.0) / 4.0;
+            for k in 0..4 {
+                let step = Rect::from_min_size(pos2(bar.left() + k as f32 * (w + 3.0), bar.top()), vec2(w, bar.height()));
+                let fill = match k.cmp(&on) {
+                    std::cmp::Ordering::Less => Theme::mix(t.bg_control, t.fg_text, 0.22),
+                    std::cmp::Ordering::Equal => Theme::mix(t.bg_control, if k == 0 { t.lit(TE_ORANGE) } else { t.fg_text }, 1.0 - 0.3 * at.fract()),
+                    std::cmp::Ordering::Greater => rest,
+                };
+                painter.rect_filled(step, 2, fill);
+            }
+            lit = 0.0;
+        }
+    }
+    let ink = Theme::mix(Theme::mix(t.fg_muted, t.fg_text, 0.35 + 0.65 * h), tint, lit * 0.7);
+    kit::fit_text(painter, pos2(rect.left(), rect.top() + (STRIP_H - 9.0) / 2.0), Align2::LEFT_CENTER, name.to_uppercase(), Theme::mono(t.text_xs), ink, rect.width());
+    resp.on_hover_cursor(egui::CursorIcon::Grab)
+}
+
+/// One thing a source moves, in its lane: the parameter's name on a bar as long as the
+/// amount (lit as far as the source reaches into it now), the amount on the right. Dragged
+/// sideways it sets the amount (Shift for fine); clicked, it's the chip its popover opens from.
+pub fn route_bar(ui: &mut Ui, t: &Theme, target: &str, amount: f32, level: f32, size: Vec2) -> (Response, Option<f32>) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let key = resp.id.with("from");
+    if resp.drag_started() {
+        ui.data_mut(|d| d.insert_temp(key, amount));
+    }
+    let mut new = None;
+    if resp.dragged() {
+        let fine = ui.input(|i| i.modifiers.shift);
+        let travel = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(amount) + resp.drag_delta().x * if fine { 0.001 } else { 0.006 };
+        let travel = travel.clamp(MAP_AMOUNT.min, MAP_AMOUNT.max);
+        ui.data_mut(|d| d.insert_temp(key, travel));
+        // whole percents: what the readout shows is what it is
+        new = Some((travel * 100.0).round() / 100.0);
+    }
+    let shown = new.unwrap_or(amount);
+    let text = MAP_AMOUNT.format(shown);
+    resp.widget_info(|| WidgetInfo::slider(true, shown as f64, format!("{} {text}", i18n::t(MAP_AMOUNT.name))));
+    kit::focus_ring(ui, t, &resp, t.radius_sm);
+    let h = kit::hover(ui, t, &resp).max(if resp.dragged() { 1.0 } else { 0.0 });
+    let painter = ui.painter_at(rect);
+    // against the range it moves: a minus pulls the other way, in the warning's color
+    let tint = if shown < 0.0 { t.warn } else { t.cat_signal };
+    painter.rect_filled(rect, 5, Theme::mix(t.bg_control, t.fg_text, 0.02 + 0.05 * h));
+    let reach = rect.width() * shown.abs();
+    painter.rect_filled(Rect::from_min_size(rect.min, vec2(reach, rect.height())), 5, tint.gamma_multiply(0.16 + 0.08 * h));
+    painter.rect_filled(Rect::from_min_size(rect.min, vec2(reach * level.clamp(0.0, 1.0), rect.height())), 5, tint.gamma_multiply(0.3));
+    painter.vline(rect.left() + reach.clamp(1.0, rect.width() - 1.0), rect.y_range(), Stroke::new(1.5, tint.gamma_multiply(0.5 + 0.5 * h)));
+    let value = kit::fit_text(&painter, rect.right_center() - vec2(7.0, 0.0), Align2::RIGHT_CENTER, text, Theme::mono(t.text_xs), Theme::mix(t.fg_muted, t.fg_text, 0.4 + 0.6 * h), rect.width()).0;
+    kit::fit_text(&painter, rect.left_center() + vec2(7.0, 0.0), Align2::LEFT_CENTER, target, t.small(), t.fg_text, value.left() - rect.left() - 13.0);
+    (resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal), new)
+}
+
 /// An angle's dial: a disc with a hand at the angle (0 points right, turning clockwise as the
 /// picture's y runs down) and the arc from 0 to it. Click or drag round it to point it; Shift
 /// snaps to 15°. The value it set, and its response.
@@ -1101,13 +1212,15 @@ pub enum Meter {
 /// A source's column in the deck: its meter over its name, Teenage Engineering's way, lit as it
 /// moves; grabbed and dropped on a slider, it maps it.
 fn meter(ui: &mut Ui, t: &Theme, name: &str, level: f32, meter: Meter, height: f32) -> Response {
-    let label = (ui.painter().layout_no_wrap(name.into(), t.small(), t.fg_text).size().x + 10.0).clamp(METER_W, 84.0);
+    let font = Theme::mono(t.text_xs);
+    let label = (ui.painter().layout_no_wrap(name.to_uppercase(), font.clone(), t.fg_text).size().x + 12.0).clamp(METER_W, 84.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(label, height), Sense::hover());
     let h = kit::hover(ui, t, &resp);
     let painter = ui.painter();
-    painter.rect_filled(rect, t.radius_sm, Theme::mix(t.bg_field, t.bg_control, 0.35 + 0.55 * h));
+    // flat: no box at rest, a soft one under the pointer says it can be grabbed
+    painter.rect_filled(rect, t.radius_sm, t.bg_control.gamma_multiply(h));
     let label_h = t.text_xs + 8.0;
-    let well = Rect::from_min_max(rect.min + vec2(0.0, 21.0), pos2(rect.right(), rect.bottom() - label_h - 6.0));
+    let well = Rect::from_min_max(rect.min + vec2(0.0, 6.0), pos2(rect.right(), rect.bottom() - label_h - 4.0));
     let (c, v) = (well.center(), level.clamp(0.0, 1.0));
     let (now, dt) = ui.input(|i| (i.time, i.stable_dt.min(0.1)));
     let tint = match meter {
@@ -1115,8 +1228,6 @@ fn meter(ui: &mut Ui, t: &Theme, name: &str, level: f32, meter: Meter, height: f
         Meter::Level => t.cat_signal,
         _ => t.accent,
     };
-    painter.text(rect.center_top() + vec2(0., 11.), Align2::CENTER_CENTER, format!("{:.0}%", v * 100.), Theme::mono(t.text_xs), Theme::mix(t.fg_muted, tint, v.sqrt()));
-    painter.rect_stroke(rect, t.radius_sm, Stroke::new(1., Theme::mix(t.line, tint, h * 0.8)), StrokeKind::Inside);
     match meter {
         Meter::Level => {
             // the peak: held half a second, then falling half the meter a second
@@ -1128,11 +1239,21 @@ fn meter(ui: &mut Ui, t: &Theme, name: &str, level: f32, meter: Meter, height: f
                 peak = (peak - dt * 0.5).max(v);
             }
             ui.data_mut(|d| d.insert_temp(key, (peak, held)));
-            segments(painter, t, Rect::from_center_size(c, vec2(16.0, well.height())), v, peak, h);
+            // a slim capsule filling from the bottom, the peak a tick riding above it
+            let track = Rect::from_center_size(c, vec2(6.0, well.height()));
+            painter.rect_filled(track, 3, Theme::mix(t.bg_control, t.fg_text, 0.04 + 0.06 * h));
+            if v > 0.0 {
+                let fill = Rect::from_min_max(pos2(track.left(), track.bottom() - (track.height() * v).max(6.0)), track.max);
+                painter.rect_filled(fill, 3, Theme::mix(tint, t.lit(TE_ORANGE), ((v - 0.8) / 0.2).clamp(0.0, 1.0)));
+            }
+            if peak > 0.02 {
+                let y = track.bottom() - track.height() * peak;
+                painter.rect_filled(Rect::from_center_size(pos2(c.x, y.max(track.top() + 1.0)), vec2(12.0, 2.0)), 1, Theme::mix(t.fg_muted, t.fg_text, peak));
+            }
         }
         Meter::Hit(color) => {
             let color = t.lit(color);
-            // a hit flashes the pad, sinks it and sends a ring out from it, fading
+            // a hit lights the pad and sends a ring out from it, fading
             let key = resp.id.with("hit");
             let (was, mut flash, mut at) = ui.data(|d| d.get_temp::<(f32, f32, f64)>(key)).unwrap_or((v, 0.0, f64::NEG_INFINITY));
             if v - was > 0.25 {
@@ -1140,60 +1261,46 @@ fn meter(ui: &mut Ui, t: &Theme, name: &str, level: f32, meter: Meter, height: f
             }
             flash = v.max(flash * (-dt * 6.0).exp());
             ui.data_mut(|d| d.insert_temp(key, (v, flash, at)));
-            let pad = Rect::from_center_size(c, Vec2::splat(30.0));
+            let pad = Rect::from_center_size(c, Vec2::splat(28.0));
             let ring = ((now - at) as f32 / 0.4).clamp(0.0, 1.0);
             if ring < 1.0 && t.motion > 0.0 && !t.disable_effects {
                 let r = pad.expand(2.0 + 8.0 * kit::ease(ring));
-                painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.5, color.gamma_multiply(0.8 * (1.0 - ring))), StrokeKind::Outside);
+                painter.rect_stroke(r, CornerRadius::same(10), Stroke::new(1.5, color.gamma_multiply(0.8 * (1.0 - ring))), StrokeKind::Outside);
                 ui.ctx().request_repaint();
             }
-            painter.rect_filled(pad.expand(3.0), CornerRadius::same(7), color.gamma_multiply(0.2 * flash));
-            // grey at rest with a lamp in its color on its corner; lit all over by a hit, which
-            // fades quickly through the shades between
+            painter.rect_filled(pad.expand(3.0), CornerRadius::same(11), color.gamma_multiply(0.2 * flash));
+            // quiet at rest with a dot in its color; a hit fills it, fading back through the shades
             let lit = kit::ease((flash * 1.4 - 0.2).clamp(0.0, 1.0));
-            let face = keycap(painter, pad, Theme::mix(Theme::mix(t.bg_control, t.fg_text, 0.06 * h), color, lit), (flash * 1.6).min(1.0));
-            painter.circle_filled(face.left_top() + vec2(6.0, 6.0), 2.0, Theme::mix(Theme::mix(t.bg_control, color, 0.7), Theme::mix(color, egui::Color32::WHITE, 0.5), lit));
+            painter.rect_filled(pad, CornerRadius::same(8), Theme::mix(Theme::mix(t.bg_control, t.fg_text, 0.03 + 0.06 * h), color, lit));
+            painter.circle_filled(pad.center(), 3.0, Theme::mix(Theme::mix(t.bg_control, color, 0.75), Theme::mix(color, egui::Color32::WHITE, 0.6), lit));
         }
         Meter::Beat => {
-            painter.circle_filled(c, 8.0 + 6.0 * v, t.fg_text.gamma_multiply(0.15 * v));
-            painter.circle_filled(c, 8.0, Theme::mix(t.bg_control, t.fg_text, v));
+            painter.circle_filled(c, 9.0 + 7.0 * v, t.fg_text.gamma_multiply(0.14 * v));
+            painter.circle_stroke(c, 9.0, Stroke::new(1.5, Theme::mix(t.line, t.fg_text, 0.15 + 0.85 * v)));
+            painter.circle_filled(c, 5.0, Theme::mix(t.bg_control, t.fg_text, v));
         }
         Meter::Phase => {
-            // the bar's four beats, two by two: the one it's on lit (the first orange), dimming
+            // the bar's four beats in a row: the one it's on lit (the first orange), dimming
             // through it, the ones passed a little lit
             let at = v * 4.0;
             let on = (at as usize).min(3);
-            let (side, gap) = (13.0, 4.0);
-            let block = Rect::from_center_size(c, Vec2::splat(2.0 * side + gap));
+            let (w, gap, tall) = (6.0, 4.0, 22.0);
+            let left = c.x - (4.0 * w + 3.0 * gap) / 2.0;
             for k in 0..4 {
-                let step = Rect::from_min_size(block.min + vec2((k % 2) as f32, (k / 2) as f32) * (side + gap), Vec2::splat(side));
+                let step = Rect::from_min_size(pos2(left + k as f32 * (w + gap), c.y - tall / 2.0), vec2(w, tall));
                 let fill = match k.cmp(&on) {
-                    std::cmp::Ordering::Less => Theme::mix(t.bg_control, t.fg_text, 0.2),
+                    std::cmp::Ordering::Less => Theme::mix(t.bg_control, t.fg_text, 0.22),
                     std::cmp::Ordering::Equal => Theme::mix(t.bg_control, if k == 0 { t.lit(TE_ORANGE) } else { t.fg_text }, 1.0 - 0.3 * at.fract()),
-                    std::cmp::Ordering::Greater => t.bg_control,
+                    std::cmp::Ordering::Greater => Theme::mix(t.bg_control, t.fg_text, 0.05),
                 };
                 painter.rect_filled(step, CornerRadius::same(3), fill);
             }
         }
     }
-    kit::fit_text(painter, pos2(rect.center().x, rect.bottom() - 12.0), Align2::CENTER_CENTER, name, t.small(), Theme::mix(t.fg_muted, t.fg_text, 0.5 + 0.5 * h), rect.width() - 4.0);
+    // its name, small as the knobs' are; under the pointer, how far up it is now
+    let (text, color) = if h > 0.5 { (format!("{:.0}%", v * 100.), Theme::mix(t.fg_text, tint, 0.5)) } else { (name.to_uppercase(), Theme::mix(t.fg_muted, t.fg_text, 0.25 + 0.35 * v)) };
+    kit::fit_text(painter, pos2(rect.center().x, rect.bottom() - label_h / 2.0 - 1.0), Align2::CENTER_CENTER, text, font, color, rect.width() - 4.0);
     resp.on_hover_cursor(egui::CursorIcon::Grab)
-}
-
-/// A level as Teenage Engineering's meters show one: segments lit from the bottom (the top one
-/// as far as the level reaches into it), the loudest two orange, and the peak's segment lit.
-fn segments(painter: &Painter, t: &Theme, bar: Rect, v: f32, peak: f32, hot: f32) {
-    const N: usize = 10;
-    let gap = 2.0;
-    let h = (bar.height() - gap * (N - 1) as f32) / N as f32;
-    let peak_at = (peak * N as f32 - 0.01).max(0.0) as usize;
-    let off = Theme::mix(t.line, t.fg_muted, 0.25 * hot);
-    for s in 0..N {
-        let seg = Rect::from_min_size(pos2(bar.left(), bar.bottom() - (s + 1) as f32 * h - s as f32 * gap), vec2(bar.width(), h));
-        let color = if s >= N - 2 { t.lit(TE_ORANGE) } else { t.cat_signal };
-        let lit = if s == peak_at && peak > 0.02 { 1.0 } else { (v * N as f32 - s as f32).clamp(0.0, 1.0) };
-        painter.rect_filled(seg, CornerRadius::same(1), Theme::mix(off, color, lit));
-    }
 }
 
 /// How wide a source's column is.
@@ -1251,6 +1358,8 @@ pub struct CardState {
     pub layer: Option<(bool, bool)>,
     /// It last cost this computer's GPU more of a frame than a scene may take.
     pub heavy: bool,
+    /// How tall the card is (none: half its width, within a list's bounds).
+    pub height: Option<f32>,
 }
 
 /// A stable hue (0..1) for an id: what thumbnails and node viewers are tinted with until the
@@ -1304,7 +1413,7 @@ pub fn project_art(painter: &Painter, t: &Theme, rect: Rect, hue: f32) {
 /// LIVE or the countdown to its launch in the other corner.
 pub fn scene_card(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, hue: f32, state: CardState) -> Response {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, (width / 2.0).clamp(84.0, 128.0)), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, state.height.unwrap_or((width / 2.0).clamp(84.0, 128.0))), Sense::click());
     let k = ui.ctx().animate_bool_with_time(resp.id.with("selected"), state.selected, t.motion);
     let h = kit::hover(ui, t, &resp);
     let radius = CornerRadius::same(t.radius_md);
