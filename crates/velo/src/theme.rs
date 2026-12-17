@@ -330,6 +330,12 @@ impl Theme {
         Color32::from_rgba_premultiplied(dim(c.r()), dim(c.g()), dim(c.b()), c.a())
     }
 
+    /// Links to things in the project (a chat's @scene mentions, where a dragged panel lands):
+    /// blue on any accent, so they never read as the accent's on-air or selected.
+    pub fn link(&self) -> Color32 {
+        self.lit(if self.dark { Color32::from_rgb(103, 180, 255) } else { Color32::from_rgb(15, 92, 175) })
+    }
+
     /// A few colors that show what a theme looks like (theme lists).
     pub fn swatches(&self) -> [Color32; 5] {
         [self.bg_base, self.bg_card, self.fg_text, self.accent, self.select]

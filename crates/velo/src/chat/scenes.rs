@@ -88,7 +88,7 @@ fn mentioned(text: &str, links: &[Link]) -> Vec<Link> {
 }
 
 pub(super) fn link_color(t: &Theme) -> Color32 {
-    t.lit(if t.dark { Color32::from_rgb(103, 180, 255) } else { Color32::from_rgb(15, 92, 175) })
+    t.link()
 }
 
 /// Keep the @ in the text for selection, copy, editing and the model. Its space

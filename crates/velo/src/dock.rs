@@ -578,7 +578,7 @@ fn paint_targets(ui: &Ui, t: &Theme, area: Rect, target: Option<Target>, preview
     let ctx = ui.ctx();
     ctx.set_cursor_icon(CursorIcon::Grabbing);
     let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("dock preview")));
-    let blue = t.lit(if t.dark { egui::Color32::from_rgb(103, 180, 255) } else { egui::Color32::from_rgb(15, 92, 175) });
+    let blue = t.link();
     if let Some(rect) = preview {
         painter.rect(rect.shrink(4.0), t.radius_md, blue.gamma_multiply(0.16), Stroke::new(1.5, blue), StrokeKind::Inside);
     }
