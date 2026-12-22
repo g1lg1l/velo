@@ -549,6 +549,26 @@ pub fn scroll<R>(ui: &mut Ui, t: &Theme, id: impl Hash + std::fmt::Debug, padded
     out.inner
 }
 
+/// The rest of the region as a row that scrolls sideways (a plain wheel moves it too), edge to
+/// edge, its content `t.pad` in and as tall as the region.
+pub fn scroll_row<R>(ui: &mut Ui, t: &Theme, id: impl Hash + std::fmt::Debug, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let (s, wheel) = (ui.style().spacing.scroll, ui.style().always_scroll_the_only_direction);
+    ui.style_mut().spacing.scroll = egui::style::ScrollStyle { floating: true, floating_width: s.bar_width / 2.0, floating_allocated_width: 0.0, ..s };
+    ui.style_mut().always_scroll_the_only_direction = true;
+    let out = egui::ScrollArea::horizontal().id_salt(id).auto_shrink(false).show(ui, |ui| {
+        Frame::new()
+            .inner_margin(t.pad)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(t.gap * 1.5);
+                ui.horizontal_top(add).inner
+            })
+            .inner
+    });
+    ui.style_mut().spacing.scroll = s;
+    ui.style_mut().always_scroll_the_only_direction = wheel;
+    out.inner
+}
+
 /// Vertical fade from `color` (opaque edge) to transparent, `top` = opaque at the top.
 fn gradient(ui: &Ui, rect: Rect, color: Color32, top: bool) {
     let clear = color.gamma_multiply(0.0);

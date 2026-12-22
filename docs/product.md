@@ -29,8 +29,8 @@ The first two set the defaults, the third the extension model.
 - **A 3D engine.** No scene graph, materials, shadows, animation or PBR. 3D looks come from shaders (raymarching), from Particles (a camera turning round a sphere or the points of a model) and from the Mesh node: one model (.obj, .ply, or a cube, sphere, torus… made in Velo) drawn solid and lit by a light, wearing the picture wired into it. Notch and TouchDesigner own the rest of this space.
 - **A projection-mapping suite.** The output keeps the picture's shape on any display, and its four corners can be pinned to a screen that isn't square to the projector, with black masks over it, a 3 × 3 grid to bend it onto a curved screen and edge blending for projectors that overlap; fine meshes and domes are for MadMapper.
 - **A general programming environment.** No tables, no Python, no DATs. Logic beyond modulation goes to outside tools over OSC or MCP.
-- **A video editor or timeline sequencer.** Shows are played live (scenes, macros, variations), not rendered from a timeline.
-- **A lighting controller.** No DMX or Art-Net.
+- **A video editor.** The timeline (scenes.md §4) puts scenes and their macros in an order, over a track if you like, and exports them as a movie. Its blocks are live scenes drawn as they play, not clips: no cutting of footage, no layers of video, no effects between them beyond the scenes' transitions.
+- **A lighting desk.** DMX and Art-Net out are planned ([roadmap](../ROADMAP.md)), so lights can follow the same music as the pictures; no fixture library or cue programming.
 - **A host for legacy plugins.** No FFGL (OpenGL), no Quartz Composer.
 
 ## 4. Principles
@@ -76,7 +76,7 @@ Targets, measured on the reference machines.
 
 ### 7.1 Layout
 
-The top bar switches between **Studio**, **Chat** and **Live**. Choose **Preferences → General → Default project view** to set the view for new and opened projects. It starts on Studio. Switching views while working leaves this preference alone.
+The top bar switches between **Studio**, **Chat**, **Live** and **Timeline**. Choose **Preferences → General → Default project view** to set the view for new and opened projects. It starts on Studio. Switching views while working leaves this preference alone.
 
 In **Studio**, open the AI panel with Cmd+I (Ctrl+I on Windows). In **Chat**, the conversation starts between a compact scene list and the preview. Drag the conversation header to a highlighted edge to dock the chat on the left, right or bottom. Press Esc to cancel. You can also use **Chat position** in the header. In **Chat**, drag the preview header to place it on the left, right or top. Drag the divider to resize it. Studio and Chat remember their positions independently.
 
@@ -84,7 +84,7 @@ The scene picker in the message box works even with the list hidden. Each messag
 
 Type **@** in a message to search scenes by name. Pick one with a click, Enter or Tab. Repeat to include more scenes. For example, “Take the colors from @Tunnel and apply them to @Intro.” Mentions appear in blue within the message. Hover over the scene icon to preview it and click the × to remove that occurrence. The thumbnail below the draft opens the scene picker. Mentions leave the preview and live output alone. Velo sends their scene IDs along with the text, so the AI can inspect both scenes even if they have the same name.
 
-**Live** shows the performance controls. **Studio** keeps the canvas and its panels as you left them.
+**Live** shows the performance controls, **Timeline** the show laid out in time (scenes.md §4). **Studio** keeps the canvas and its panels as you left them.
 
 ```
 +--------------------------------------------------------------------------------------------+
@@ -103,7 +103,7 @@ Type **@** in a message to search scenes by name. Pick one with a click, Enter o
 ```
 
 - **Top bar: the live state.** The project and its menu; the sound (the audio input with its state, the tempo with what leads it); the stage (MIDI, the Output menu, Record, Freeze, Blackout, red while on; the outputs' setup is a panel the Output menu opens). On the right: preferences, the AI, the panel toggles, where the preview shows, undo and redo, command search.
-- **Scenes rail (left).** A card per scene: LIVE on the one going out, pulsing with the beat, a countdown ring while one waits to launch. Its + adds an empty scene or one from a template; the autopilot button is there too.
+- **Scenes rail (left).** A card per scene: LIVE on the one going out, pulsing with the beat, a countdown ring while one waits to launch. Its + adds an empty scene or one from a template; the autopilot button is there too. Docked along the top or the bottom, the cards stand side by side and scroll sideways.
 - **Node canvas (center).** The selected scene's graph on an endless plane, each scene with a view of its own: fitted to its nodes until you pan or zoom it (and fitted again whenever the canvas changes size meanwhile, so a window still settling at open never leaves the nodes off screen), yours from then on. The preview floats over it as a card you can move; it can also sit behind the canvas, beside or under the nodes (the split canvas), or hide.
 - **Overview.** Below 50% zoom, select a node to trace upstream and downstream connections or hover to read its name and update rate. Below 30%, category strips and icons replace labels. Enable Minimap in the zoom menu to see the viewport and selection in the graph.
 - **Inspector.** The selected node's parameters and what moves them; with nothing selected, the scene's launch settings. Docked on the right, beside the nodes when the canvas is split, or in a window of its own.
@@ -139,7 +139,7 @@ After Bitwig's modulators and Serum's drag-to-modulate.
 
 - **MIDI learn** on everything that plays: right-click → Learn MIDI or a key, or `L` for learn mode (control.md §3).
 - **Macros.** Each scene has eight. Map the controller to the eight macros once; each scene decides what they do, so one controller layout works across the show. Variations store where the macros are; Shift+click morphs there over a bar.
-- **Scene launch.** Click, number keys, MIDI pads, OSC. A launch waits for the next beat, bar or four bars, with Cut, Crossfade, Wipe, Zoom, Glitch, Flash, Luma or Dissolve. The autopilot launches the next scene by itself.
+- **Scene launch.** Click, number keys, MIDI pads, OSC. A launch waits for the next beat, bar or four bars, with Cut, Crossfade, Wipe, Zoom, Glitch, Flash, Luma or Dissolve. The autopilot launches the next scene by itself, or plays the timeline.
 - **Panic controls.** Blackout (`B`), Freeze (`F`), and a test pattern (`Cmd+Shift+T`) for lining up a projector.
 
 ### 7.5 Progressive disclosure
@@ -153,7 +153,7 @@ After Bitwig's modulators and Serum's drag-to-modulate.
 
 ### 7.6 Keyboard
 
-The stage keys: `1` to `9` launch scene n · `Space` (a tap) launches the selected scene · `0` auto (the autopilot on, every layer back on) · `D` drop (the autopilot's next scene now, through a flash) · `T` tap tempo · `B` blackout · `F` freeze · `P` show or hide the preview · `L` MIDI learn. They stay free of every other command.
+The stage keys: `1` to `9` launch scene n · `Space` (a tap) launches the selected scene · `0` auto (the autopilot on, every layer back on) · `D` drop (the autopilot's next scene now, through a flash) · `Q` play or pause the timeline · `K` hold it on its block · `T` tap tempo · `B` blackout · `F` freeze · `P` show or hide the preview · `L` MIDI learn. They stay free of every other command.
 
 A project can give a key another job: in MIDI learn a letter, a digit or `F1` to `F12` pressed alone binds to the control that waits, like a pad (control.md §2 and §3), so `4` can flip a macro and `7` a parameter. A key bound in the open project does that instead of its command here; the others keep theirs. Bound keys follow the stage keys' rule: nothing fires while a text field, the code editor or a dialog has the keyboard.
 

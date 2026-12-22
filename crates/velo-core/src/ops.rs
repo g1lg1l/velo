@@ -506,6 +506,9 @@ pub static OPERATORS: &[Operator] = &[
             if s.active_scene.as_ref() == Some(&gone.id) {
                 s.active_scene = scenes.get(i.min(scenes.len().saturating_sub(1))).map(|c| c.id.clone());
             }
+            while let Some(step) = s.project.sequence.steps.iter().position(|b| b.scene == gone.id) {
+                Arc::make_mut(&mut s.project.sequence).remove(step);
+            }
             Ok(())
         },
     },
@@ -1716,6 +1719,20 @@ pub static OPERATORS: &[Operator] = &[
                 return Err("no such variation".into());
             }
             list.remove(i);
+            Ok(())
+        },
+    },
+    // ---- the sequence (docs/scenes.md §4) ----
+    Operator {
+        id: "sequence.set",
+        label: "Set Sequence",
+        description: "The show's scenes as blocks played in order, the whole of it at once (query_project has the one there is). steps: each a scene's id, bars (1 to 64), optional until_drop (it waits for the music's drop instead), macros (where the scene's eight go, 0 to 1; left out, they stay where they are) and glide (they travel there over the block). repeat plays the blocks from to to, both in and counted from 0, that many times; again starts over at the end. audio is the music they're laid over: a file's path, its bpm, and at, the second of it where bar 1 starts; with it nothing waits for a drop.",
+        example: r#"{"steps": [{"scene": "s_7Kq2", "bars": 8}, {"scene": "s_9xYz", "bars": 16, "macros": [1, 0.5, 0, 0, 0, 0, 0, 0], "glide": true}], "repeat": {"from": 0, "to": 1, "times": 2}, "again": true}"#,
+        undo: true,
+        poll: always,
+        exec: |s, v| {
+            let sequence: Sequence = props(v)?;
+            s.project.sequence = Arc::new(sequence.check(&s.project.scenes)?);
             Ok(())
         },
     },

@@ -14,6 +14,8 @@ The keys you play with.
 |---|---|
 | <kbd>1</kbd> to <kbd>9</kbd> | Launch scene 1 to 9 |
 | <kbd>Space</kbd> (tap) | Launch the selected scene |
+| <kbd>Q</kbd> | Play or pause the timeline |
+| <kbd>K</kbd> | Hold the timeline on its block, or let it go on |
 | <kbd>B</kbd> | Blackout |
 | <kbd>F</kbd> | Freeze |
 | <kbd>T</kbd> | Tap tempo |

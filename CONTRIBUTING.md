@@ -51,6 +51,8 @@ cargo test --workspace
 cargo deny check
 ```
 
+`git config core.hooksPath .githooks`, once, checks the formatting and the color rule before every push.
+
 The tests cover the project model and operators (`velo-core`), the drum model against fixtures (`velo-audio`), shaders and graphs rendered on the GPU (`velo-engine`), and the canvas and panels driven headless (`velo`).
 
 ## Style

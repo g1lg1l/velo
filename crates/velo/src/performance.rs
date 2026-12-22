@@ -2,13 +2,13 @@
 //! with the transition that takes it there; on the right the scenes as pads to launch; along
 //! the bottom the deck (variations, macros, autopilot), where Studio has its own. Every zone
 //! keeps its place whatever the project holds, and the lines between them run edge to edge.
-use crate::{App, Theme, i18n, icons, kit, widgets};
+use crate::{App, Theme, Workspace, i18n, icons, kit, widgets};
 use eframe::egui::{self, Rect, RichText, Stroke, Ui, pos2, vec2};
 use std::sync::Arc;
 use velo_core::{Launch, Layer, Quantize, Scene, Transition};
 
 /// A zone's title row: as tall in every zone, so one line runs under all of them.
-fn head_h(t: &Theme) -> f32 {
+pub fn head_h(t: &Theme) -> f32 {
     t.control_h + 2.0 * t.gap
 }
 
@@ -19,13 +19,12 @@ fn rule(ui: &mut Ui, t: &Theme) {
 }
 
 /// A zone's title row, its contents centered in it with the zone's side padding.
-fn head<R>(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn head<R>(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui) -> R) -> R {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), head_h(t)), egui::Sense::hover());
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(t.pad, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        ui.spacing_mut().item_spacing.x = t.gap * 2.0;
-        add(ui)
-    })
-    .inner
+    // (a child apart: what's under the row starts under all of it, however short its contents)
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(t.pad, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    row.spacing_mut().item_spacing.x = t.gap * 2.0;
+    add(&mut row)
 }
 
 /// What a zone holds under its title, padded.
@@ -38,6 +37,16 @@ fn body<R>(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui) -> R) -> R {
             add(ui)
         })
         .inner
+}
+
+/// Pads side by side in a zone `wide` by `tall`: as few, so as large, as lets every one of them be
+/// in sight, `gap` apart, each kind on rows of its own; when they can't all be, as many as are
+/// still easy to hit.
+fn pad_cols(kinds: [usize; 2], wide: f32, tall: f32, gap: f32) -> usize {
+    let pad = |cols: usize| (wide - gap * (cols - 1) as f32) / cols as f32;
+    let rows = |cols: usize| kinds.map(|n| n.div_ceil(cols)).iter().sum::<usize>() as f32;
+    let largest = (wide / 420.0).ceil().max(1.0) as usize;
+    (largest..=8).take_while(|&c| pad(c) >= 170.0).find(|&c| rows(c) * (pad(c) * 9.0 / 16.0 + gap) <= tall + gap).unwrap_or(((wide / 230.0) as usize).clamp(1, 5))
 }
 
 /// The scenes Live works with this frame: the one going out, the one launched and waiting for
@@ -87,11 +96,15 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 self.live_air_head(ui, t, &stage);
                 rule(ui, t);
-                self.live_mix(ui, t, &stage, None);
+                self.live_air(ui, t, None);
+                rule(ui, t);
+                self.live_next_head(ui, t, &stage);
+                rule(ui, t);
+                self.live_next(ui, t, &stage);
                 rule(ui, t);
                 self.live_pads_head(ui, t);
                 rule(ui, t);
-                self.live_pads(ui, t, &stage);
+                self.live_pads(ui, t, &stage, f32::INFINITY);
             });
             return;
         }
@@ -104,17 +117,37 @@ impl App {
             child.spacing_mut().item_spacing = vec2(0.0, 0.0);
             add(&mut child);
         };
-        zone(ui, Rect::from_min_max(full.min, pos2(split, under)), &mut |ui| self.live_air_head(ui, t, &stage));
-        zone(ui, Rect::from_min_max(pos2(split + 1.0, full.top()), pos2(full.right(), under)), &mut |ui| self.live_pads_head(ui, t));
-        let mix = Rect::from_min_max(pos2(full.left(), under + 1.0), pos2(split, full.bottom()));
-        zone(ui, mix, &mut |ui| self.live_mix(ui, t, &stage, Some(mix.height())));
-        // the pads scroll, the whole zone of them: from the line under its title to the deck
-        zone(ui, Rect::from_min_max(pos2(split + 1.0, under + 1.0), full.max), &mut |ui| {
-            egui::ScrollArea::vertical().id_salt("pads").auto_shrink([false, false]).show(ui, |ui| self.live_pads(ui, t, &stage));
-        });
         let line = Stroke::new(1.0, t.line);
+        // what's next under the monitor, which keeps some height in a low window (what's next
+        // scrolls there)
+        let below = (full.bottom() - self.next_h(t) - head_h(t) - 1.0).max(under + 2.0 * t.pad + 120.0).round();
+        ui.painter().hline(full.left()..=split, below - 0.5, line);
+        ui.painter().hline(full.left()..=split, below + head_h(t) + 0.5, line);
+        let air = Rect::from_min_max(full.min, pos2(split, below - 1.0));
+        let next = Rect::from_min_max(pos2(full.left(), below), pos2(split, full.bottom()));
+        let titled = |rect: Rect| (rect.with_max_y(rect.top() + head_h(t)), rect.with_min_y(rect.top() + head_h(t) + 1.0));
+        let (head, body) = titled(air);
+        zone(ui, head, &mut |ui| self.live_air_head(ui, t, &stage));
+        zone(ui, body, &mut |ui| self.live_air(ui, t, Some(body.height())));
+        let (head, body) = titled(next);
+        zone(ui, head, &mut |ui| self.live_next_head(ui, t, &stage));
+        zone(ui, body, &mut |ui| {
+            egui::ScrollArea::vertical().id_salt("next").auto_shrink([false, false]).show(ui, |ui| self.live_next(ui, t, &stage));
+        });
+        // the pads scroll, the whole zone of them: from the line under its title to the foot
+        let (head, body) = titled(Rect::from_min_max(pos2(split + 1.0, full.top()), full.max));
+        zone(ui, head, &mut |ui| self.live_pads_head(ui, t));
+        zone(ui, body, &mut |ui| {
+            egui::ScrollArea::vertical().id_salt("pads").auto_shrink([false, false]).show(ui, |ui| self.live_pads(ui, t, &stage, body.height()));
+        });
         ui.painter().hline(full.x_range(), under + 0.5, line);
         ui.painter().vline(split + 0.5, full.y_range(), line);
+    }
+
+    /// How tall what's next is under its title: three controls' height of picture and settings,
+    /// the beats, the fader with its names, the two keys.
+    fn next_h(&self, t: &Theme) -> f32 {
+        3.0 * t.control_h + 4.0 * t.gap + 6.0 + (t.text_sm + 2.0) + 40.0 + t.control_h + 8.0 * t.gap + 3.5 * t.pad
     }
 
     /// The mix zone's title: what's on air, and the two keys that save a show, where a hand
@@ -146,12 +179,12 @@ impl App {
     /// A monitor: the picture at the canvas' shape in `size`, or why there's none yet.
     fn live_monitor(&self, ui: &mut Ui, t: &Theme, size: egui::Vec2, tex: Option<egui::TextureId>, edge: egui::Color32, empty: &str) -> Rect {
         let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let c = self.session.project.canvas;
+        let aspect = c.width.max(1) as f32 / c.height.max(1) as f32;
+        let r = Rect::from_center_size(r.center(), vec2(size.x.min(size.y * aspect), size.y.min(size.x / aspect)));
         ui.painter().rect_filled(r, t.radius_sm, t.bg_field);
         if let Some(tex) = tex {
-            let c = self.session.project.canvas;
-            let aspect = c.width.max(1) as f32 / c.height.max(1) as f32;
-            let fit = vec2(size.x.min(size.y * aspect), size.y.min(size.x / aspect));
-            egui::Image::new((tex, fit)).corner_radius(t.radius_sm).tint(t.picture_tint()).paint_at(ui, Rect::from_center_size(r.center(), fit));
+            egui::Image::new((tex, r.size())).corner_radius(t.radius_sm).tint(t.picture_tint()).paint_at(ui, r);
         } else {
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, empty, t.small(), t.fg_muted);
         }
@@ -159,18 +192,13 @@ impl App {
         r
     }
 
-    /// The mix zone under its title: the program's monitor as large as the zone allows, then
-    /// what's next: its picture beside how it comes in, the bar's beats, the fader and Take.
-    /// `height` is the zone's (none while it scrolls with the rest).
-    fn live_mix(&mut self, ui: &mut Ui, t: &Theme, stage: &Stage, height: Option<f32>) {
+    /// The program's monitor, as large as the zone allows; `height` is the zone's (none while it
+    /// scrolls with the rest).
+    pub(super) fn live_air(&mut self, ui: &mut Ui, t: &Theme, height: Option<f32>) {
         let c = self.session.project.canvas;
         let aspect = c.width.max(1) as f32 / c.height.max(1) as f32;
         let wide = ui.available_width() - 2.0 * t.pad;
-        // what's next needs this much under the monitor: its title, three controls' height of
-        // picture and settings, the beats, the fader with its names, the two keys
-        let settings = 3.0 * t.control_h + 4.0 * t.gap;
-        let next = head_h(t) + 2.0 + 2.0 * t.pad + settings + 6.0 + (t.text_sm + 2.0) + 40.0 + t.control_h + 8.0 * t.gap + 1.5 * t.pad;
-        let tall = height.map_or(wide / aspect, |h| (h - next - 2.0 * t.pad).min(wide / aspect)).max(96.0);
+        let tall = height.map_or(wide / aspect, |h| h - 2.0 * t.pad).max(96.0);
         body(ui, t, |ui| {
             let (tex, blackout, frozen) = self.live.as_ref().map_or((None, false, false), |l| (l.picture(), l.blackout, l.frozen));
             let r = self.live_monitor(ui, t, vec2(wide, tall), tex, t.accent, tr!("Nothing goes out yet"));
@@ -186,7 +214,9 @@ impl App {
                 }
             }
         });
-        rule(ui, t);
+    }
+
+    fn live_next_head(&mut self, ui: &mut Ui, t: &Theme, stage: &Stage) {
         head(ui, t, |ui| {
             kit::heading(ui, t, icons::EYE, tr!("Next"));
             if let Some(s) = &stage.cue {
@@ -201,7 +231,14 @@ impl App {
                 }
             });
         });
-        rule(ui, t);
+    }
+
+    /// What's next: its picture beside how it comes in, the bar's beats, the fader and Take.
+    fn live_next(&mut self, ui: &mut Ui, t: &Theme, stage: &Stage) {
+        let c = self.session.project.canvas;
+        let aspect = c.width.max(1) as f32 / c.height.max(1) as f32;
+        let wide = ui.available_width() - 2.0 * t.pad;
+        let settings = 3.0 * t.control_h + 4.0 * t.gap;
         body(ui, t, |ui| {
             ui.horizontal_top(|ui| {
                 let live = self.live.as_ref();
@@ -228,12 +265,16 @@ impl App {
     fn live_pads_head(&mut self, ui: &mut Ui, t: &Theme) {
         head(ui, t, |ui| {
             kit::heading(ui, t, icons::STACK, tr!("SCENES"));
-            kit::right(ui, |ui| ui.label(RichText::new(tr!("Click a scene or press its number to launch it · the eye sets it as next")).font(t.small()).color(t.fg_muted)));
+            kit::right(ui, |ui| self.timeline_mini(ui, t));
         });
     }
 
-    /// The pads: every scene large enough to hit, then the layers to switch on and off.
-    fn live_pads(&mut self, ui: &mut Ui, t: &Theme, stage: &Stage) {
+    /// The pads: every scene as large as lets them all be in sight in a zone `tall`, then the
+    /// layers to switch on and off.
+    fn live_pads(&mut self, ui: &mut Ui, t: &Theme, stage: &Stage, tall: f32) {
+        let over = stage.scenes.iter().filter(|s| s.layer != Layer::Scene).count();
+        let room = tall - if over > 0 { head_h(t) + 2.0 * t.pad + 2.0 } else { 0.0 } - 2.0 * t.pad;
+        let cols = pad_cols([stage.scenes.len() - over, over], ui.available_width() - 2.0 * t.pad, room, 2.0 * t.gap);
         for layers in [false, true] {
             let cards: Vec<_> = stage.scenes.iter().enumerate().filter(|(_, s)| (s.layer != Layer::Scene) == layers).collect();
             if layers {
@@ -251,7 +292,6 @@ impl App {
                 if cards.is_empty() {
                     kit::hint(ui, t, tr!("Create a scene in Studio to start."));
                 }
-                let cols = ((ui.available_width() / 230.0) as usize).clamp(1, 5);
                 for row in cards.chunks(cols) {
                     ui.columns(cols, |cells| {
                         for (cell, &(i, s)) in cells.iter_mut().zip(row) {
@@ -290,7 +330,7 @@ impl App {
                         kit::hint(ui, &t, tr!("Assign macros in Studio to control this scene here."));
                     }
                     // spread over the block, a knob a slot; scrolling once they don't fit
-                    let slot = (ui.available_width() / assigned.len().max(1) as f32).clamp(crate::MACRO_SLOT, 180.0);
+                    let slot = (ui.available_width() / assigned.len().max(1) as f32).clamp(crate::MACRO_SLOT, 260.0);
                     kit::hscroll(ui, "live macros", |ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
@@ -323,6 +363,9 @@ impl App {
             Some((tr!("Queued · {}", s.name), t.accent))
         } else if !self.settings.autopilot.on {
             Some((tr!("Off: scenes change when you launch them.").to_string(), t.fg_muted))
+        } else if self.sequence_leads() && !mixing {
+            let at = self.sequence.at.as_ref().map_or(0, |a| a.step);
+            Some((tr!("Timeline · block {} of {}", at + 1, self.session.project.sequence.steps.len()), t.fg_text))
         } else if mixing {
             Some((tr!("Manual mix · Autopilot paused").to_string(), t.warn))
         } else if self.held_by_hand() {
@@ -337,14 +380,7 @@ impl App {
         if let Some((text, color)) = status {
             ui.label(RichText::new(text).font(t.small()).color(color));
         }
-        if let Some(next) = &stage.cue {
-            let free = stage.queued.is_none() && !mixing;
-            let r = ui.add_enabled_ui(free, |ui| kit::actions(ui, t, &[(kit::Variant::Secondary, Some(icons::PLAY), tr!("Next scene"))]).remove(0)).inner;
-            if r.on_hover_text(&next.name).clicked() {
-                self.launch(&next.id);
-                self.pilot.next = None;
-            }
-        }
+        self.settings.autopilot.order(ui, t);
     }
 
     /// How the next scene comes in when it's taken by hand: the transition, how long, on what.
@@ -427,41 +463,52 @@ impl App {
         });
     }
 
-    fn launch_pad(&mut self, ui: &mut Ui, t: &Theme, i: usize, s: &Scene) {
+    /// One pad: a click launches it, its eye sets it as next; in the timeline's tab, dragged it
+    /// goes on the timeline.
+    pub(super) fn launch_pad(&mut self, ui: &mut Ui, t: &Theme, i: usize, s: &Scene) {
         let l = self.live.as_ref();
         let layer = (s.layer != Layer::Scene).then(|| (s.layer == Layer::Top, l.is_some_and(|l| !l.off.contains(&s.id))));
-        let state = widgets::CardState {
-            layer,
-            live: l.filter(|l| l.live_scene() == Some(&s.id)).map(|l| if t.disable_effects || t.motion == 0. { 0. } else { l.clock()[1] }),
-            armed: l.and_then(|l| l.armed(&s.id)),
-            shot: l.and_then(|l| l.shot(&s.id)),
-            // a pad to hit, not a row to read: near the picture's own shape
-            height: Some((ui.available_width() * 9.0 / 16.0).clamp(96.0, 190.0)),
-            ..Default::default()
-        };
-        let r = widgets::scene_card(ui, t, i, &s.name, &s.icon, widgets::hue_of(&s.id), state).on_hover_cursor(egui::CursorIcon::PointingHand);
         let timing = match s.launch.quantize {
             Quantize::Off => tr!("Now"),
             Quantize::Beat => tr!("Beat"),
             Quantize::Bar => tr!("Bar"),
             Quantize::Bars4 => tr!("4 bars"),
         };
-        let label = match layer {
+        let note = match layer {
             Some((_, true)) => tr!("ON").to_string(),
             Some((_, false)) => tr!("OFF").to_string(),
             None => format!("{} · {timing}", i18n::t(s.launch.transition.label())),
         };
         let prepared = l.is_some_and(|l| l.cue.as_ref().is_some_and(|c| c.scene == s.id));
+        let state = widgets::CardState {
+            layer,
+            live: l.filter(|l| l.live_scene() == Some(&s.id)).map(|l| if t.disable_effects || t.motion == 0. { 0. } else { l.clock()[1] }),
+            armed: l.and_then(|l| l.armed(&s.id)),
+            shot: l.and_then(|l| l.shot(&s.id)),
+            // a pad to hit, not a row to read: the picture's own shape
+            height: Some((ui.available_width() * 9.0 / 16.0).clamp(96.0, 260.0)),
+            note: Some((&note, if prepared { t.warn } else { egui::Color32::WHITE.gamma_multiply(0.65) })),
+            ..Default::default()
+        };
         let can_prepare = layer.is_none() && l.is_some_and(|l| l.live_scene() != Some(&s.id) && l.mix == 0. && l.engine.status.armed().is_none());
+        let r = widgets::scene_card(ui, t, i, &s.name, &s.icon, widgets::hue_of(&s.id), state).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let to_drag = self.workspace == Workspace::Timeline;
+        let tip = match layer {
+            Some(_) => tr!("Click to toggle"),
+            None if to_drag => tr!("Drag it onto the timeline · click to launch it"),
+            None => tr!("Click a scene or press its number to launch it · the eye sets it as next"),
+        };
+        self.hint(&r, tip);
+        // (in Live a hit that slides is still a hit)
+        if to_drag && r.interact(egui::Sense::drag()).drag_started() {
+            egui::DragAndDrop::set_payload(ui.ctx(), widgets::SceneDrag(s.id.clone()));
+        }
         let mut prepare = false;
-        ui.horizontal(|ui| {
-            if layer.is_none() {
-                let tip = tr!("Preview {} without launching", s.name);
-                let eye = ui.add_enabled_ui(can_prepare, |ui| kit::icon_button(ui, t, icons::EYE, &tip, prepared)).inner;
-                prepare = eye.clicked();
-            }
-            ui.add(egui::Label::new(RichText::new(label).font(t.small()).color(if prepared { t.warn } else { t.fg_muted })).truncate());
-        });
+        if layer.is_none() {
+            let eye = Rect::from_min_max(r.rect.max - egui::Vec2::splat(t.control_h + t.gap), r.rect.max - egui::Vec2::splat(t.gap));
+            let mut over = ui.new_child(egui::UiBuilder::new().max_rect(eye));
+            over.add_enabled_ui(can_prepare, |ui| prepare = kit::icon_button(ui, t, icons::EYE, &tr!("Preview {} without launching", s.name), prepared).clicked());
+        }
         if prepared {
             ui.painter().rect_stroke(r.rect, t.radius_md, egui::Stroke::new(1.5, t.warn), egui::StrokeKind::Inside);
         }
@@ -474,5 +521,20 @@ impl App {
                 self.pilot.next = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pad_cols;
+
+    #[test]
+    fn pads_are_as_large_as_lets_them_all_be_seen() {
+        assert_eq!(pad_cols([2, 0], 880.0, 560.0, 8.0), 3, "never huge");
+        assert_eq!(pad_cols([5, 0], 880.0, 560.0, 8.0), 3);
+        assert_eq!(pad_cols([12, 0], 880.0, 560.0, 8.0), 4);
+        assert_eq!(pad_cols([40, 3], 880.0, 560.0, 8.0), 3, "they scroll, still easy to hit");
+        assert_eq!(pad_cols([40, 0], 200.0, 300.0, 8.0), 1);
+        assert_eq!(pad_cols([5, 0], 700.0, f32::INFINITY, 8.0), 2, "a zone that scrolls with the rest");
     }
 }

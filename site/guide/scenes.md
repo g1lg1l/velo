@@ -74,6 +74,26 @@ The autopilot skips scenes marked **HEAVY HERE**, unless every scene it could tu
 
 **When silent** picks a scene to hold while the music stops: a DJ changeover, the minutes before the set. After that many seconds of silence (8 to start with; silence is everything under the Audio In's gate) the autopilot launches it, takes no turns while it lasts, and when the music returns launches the scene that was out before, each launch on its own boundary. The silence scene is saved with the project and takes no turns of its own; with the autopilot off it never goes out by itself.
 
+## The timeline
+
+The **Timeline** tab, in the top bar beside Live, plays your scenes in an order you choose, on the beat, and can turn them into a movie.
+
+- **Build it:** drag scenes onto it from the list, or press **+**. Drag a block to move it, its right edge to stretch it. Cut, double or remove the one you picked with the keys in the bar (or <kbd>Ctrl</kbd> <kbd>D</kbd> and <kbd>Del</kbd>).
+- **Set a block:** click it, and the panel on the right shows it. Choose how long it stays (1 to 64 bars, or **Until the drop**) and where its macros go: left as they are, where the knobs are now, one of the scene's variations, or values you set one by one. With **Glide** they travel there over the block instead of all at once.
+- **Repeat a part:** drag in the lane under the ruler, over the blocks to repeat, and click it to set how many times they play before the timeline goes on.
+- **Put a track under it:** pick an audio file in the **Music** track. Velo finds its tempo and its first beat; if bar 1 isn't on the beat, drag the wave until it is. The timeline then plays the track and stays on it.
+- **Or record it:** press the round **Rec** key, launch scenes and turn macros, then press it again. What you played becomes blocks at the end, ready to adjust.
+
+Click the ruler to put the playhead somewhere. Pinch, or hold <kbd>Ctrl</kbd> and scroll, to zoom; the arrows key fits the whole timeline again. Drag the top edge of the tracks to make them taller.
+
+Play and pause it with <kbd>Q</kbd>, from Live too, where its keys are over the scenes. You always lead: launch another scene and the timeline pauses, and <kbd>Q</kbd> picks up the block it was on. Over a track the music goes on instead, and your scene stays until the next block. <kbd>K</kbd> holds the current block for as long as you want.
+
+The timeline is saved with the project; the track stays where it is on your disk, and Velo asks for it if it isn't there when you open the project. Playing it moves the macros for real, so the project shows as changed.
+
+### Make a movie of it
+
+Press **Export**, choose the framing (whole, 9:16, 1:1 or 4:5) and **Export the movie**. The timeline plays through once from the start, on the output too, so it takes as long as it lasts. The movie starts and ends with it and has your track as its sound. It lands where [recordings](/guide/outputs#recording) do, and needs ffmpeg like they do.
+
 ## Never a hitch
 
 The selected scene is always built, so launching it is instant. A scene that isn't built yet is built first, in the background, and launches on the next boundary after it's ready. The last few scenes you used stay built, so going back and forth is instant too.

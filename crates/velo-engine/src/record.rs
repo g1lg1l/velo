@@ -34,6 +34,9 @@ pub struct Spec {
     pub framing: Framing,
     /// A replay buffer instead of a movie at `path`: its segments go to its folder.
     pub replay: Option<Arc<Replay>>,
+    /// When the movie begins: what comes before is left out, while the encoder gets going (it
+    /// takes some tenths of a second). None: with the first frame.
+    pub from: Option<Instant>,
 }
 
 /// The encoder is the GPU's (on a Mac): only then can a replay buffer run all show long without
@@ -528,6 +531,9 @@ impl Recorder {
         if size != self.size {
             return Ok(());
         }
+        if self.first.is_none() && self.spec.from.is_some_and(|from| Instant::now() < from) {
+            return Ok(());
+        }
         let first = *self.first.get_or_insert_with(|| {
             let now = Instant::now();
             if let Some(replay) = &self.spec.replay
@@ -670,7 +676,7 @@ mod tests {
         let path = dir.join("take.mp4");
         let tap = Arc::new(Tap::default());
         let told = Arc::new(Mutex::new(None));
-        let mut recorder = Recorder::new(Spec { path: path.clone(), size: [64, 32], fps: 30, audio: Some(tap.clone()), ffmpeg: ffmpeg.clone(), framing: Framing::Full, replay: None }, told.clone()).unwrap();
+        let mut recorder = Recorder::new(Spec { path: path.clone(), size: [64, 32], fps: 30, audio: Some(tap.clone()), ffmpeg: ffmpeg.clone(), framing: Framing::Full, replay: None, from: None }, told.clone()).unwrap();
         assert!(tap.wanted());
         // 64×32, rows padded to 256 bytes as a read-back's are
         let pixels = vec![200u8; 256 * 32];
@@ -777,7 +783,7 @@ mod tests {
         let kept = replay.dir.clone();
         assert!(tap.wanted(), "the audio is kept");
         let told = Arc::new(Mutex::new(None));
-        let spec = Spec { path: kept.clone(), size: [64, 32], fps: 30, audio: None, ffmpeg: ffmpeg.clone(), framing: Framing::Square, replay: Some(replay.clone()) };
+        let spec = Spec { path: kept.clone(), size: [64, 32], fps: 30, audio: None, ffmpeg: ffmpeg.clone(), framing: Framing::Square, replay: Some(replay.clone()), from: None };
         let mut recorder = Recorder::new(spec, told.clone()).unwrap();
         let pixels = vec![200u8; 256 * 32];
         // a little over two segments

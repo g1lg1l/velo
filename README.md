@@ -30,7 +30,7 @@ Live visuals played by the music, for VJs, DJs and anyone with a projector.
 </tr>
 <tr>
 <td>🧩 <b>Patch</b><br>A graph per scene, any sound onto any value; shared signals the whole show reads once; any built-in opened as a shader to change</td>
-<td>🎛️ <b>Play live</b><br>Scenes launched on the beat with transitions, eight macros and variations a scene, an autopilot that turns on the music's sections; MIDI and keys learned, OSC</td>
+<td>🎛️ <b>Play live</b><br>Scenes launched on the beat with transitions, eight macros and variations a scene, an autopilot that turns on the music's sections, or a timeline of scenes, built by hand or recorded as you play, over your own track and exported as a movie; MIDI and keys learned, OSC</td>
 </tr>
 <tr>
 <td>📽️ <b>Output</b><br>Fullscreen on as many displays as you have, each cropped, turned, corner-pinned, bent on a grid, edge-blended and masked; Spout, Syphon and NDI out</td>
@@ -65,8 +65,8 @@ Live visuals played by the music, for VJs, DJs and anyone with a projector.
 
 Get it from the **[latest release](https://github.com/g1lg1l/velo/releases/latest)**. Velo checks for newer releases and updates itself in place.
 
-- **Windows:** run the installer; it needs no admin. It isn't signed yet: if SmartScreen stops it, click **More info**, then **Run anyway**.
-- **macOS** (Apple silicon, macOS 14 or later): open the `.dmg` and drag Velo to Applications. It isn't notarized yet: the first time, go to **System Settings → Privacy & Security** and click **Open Anyway**.
+- **Windows:** run the installer; it needs no admin. It isn't signed: if SmartScreen stops it, click **More info**, then **Run anyway**.
+- **macOS** (Apple silicon, macOS 14 or later): open the `.dmg` and drag Velo to Applications. It isn't notarized: the first time, go to **System Settings → Privacy & Security** and click **Open Anyway**.
 - **Linux:** build from source.
 
 ## Five minutes
@@ -134,7 +134,7 @@ Every reply is one undo step, and the AI leaves the live scene alone unless you 
 <details>
 <summary><b>What isn't Velo?</b></summary>
 
-A 3D engine, a projection-mapping suite, a timeline editor or a lighting desk: see [what Velo is not](docs/product.md#3-what-it-is-what-it-is-not). Making the beats too? [Ravune](https://github.com/g1lg1l/ravune), from the same maker, is a modular DAW.
+A 3D engine, a projection-mapping suite, a video editor or a lighting desk: see [what Velo is not](docs/product.md#3-what-it-is-what-it-is-not). Making the beats too? [Ravune](https://github.com/g1lg1l/ravune), from the same maker, is a modular DAW.
 </details>
 
 <details>

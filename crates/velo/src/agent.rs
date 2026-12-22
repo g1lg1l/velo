@@ -549,6 +549,7 @@ impl App {
                     "nodes": s.project.shared.nodes.iter().map(|n| json!({ "id": n.id, "kind": n.kind, "name": n.name, "params": n.params, "off": n.off })).collect::<Vec<_>>(),
                     "wires": s.project.shared.edges.iter().map(|e| json!({ "from": e.from, "to": e.to })).collect::<Vec<_>>(),
                 }),
+                "sequence": s.project.sequence,
                 "bindings": s.project.bindings.len(),
                 "undo": s.undo_label(),
             }),

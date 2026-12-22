@@ -8,9 +8,9 @@ The milestones that got it here, named in some code comments: M1 First Light (a 
 
 ## Next
 
-- **Trust on install:** a signed Windows installer and a signed, notarized macOS app.
 - **Lessons** for the first five minutes, in English and Italian.
-- **Show control:** a setlist or cue list.
+- **Show control:** several timelines in a show, and a check of the whole show before it starts.
+- **Lights:** DMX and Art-Net out, played by the same sources as the pictures.
 - **Controllers:** profiles for common controllers.
 - **Inputs:** several audio inputs at once, screen capture; HEIC stills and turned phone movies upright on Windows (macOS has them).
 - **Shaders:** shaders and scenes shared as packages.
@@ -18,6 +18,6 @@ The milestones that got it here, named in some code comments: M1 First Light (a 
 
 ## Later, maybe
 
-Shadows, animation and a file's own materials for meshes, glTF · Fine warp meshes and domes · DMX and Art-Net out · Pro DJ Link · a web remote · an installation mode (autostart, watchdog, scheduled scenes) · HDR outputs.
+Shadows, animation and a file's own materials for meshes, glTF · Fine warp meshes and domes · Pro DJ Link · a web remote · an installation mode (autostart, watchdog, scheduled scenes) · HDR outputs.
 
 Ideas and requests are welcome in the [issues](https://github.com/g1lg1l/velo/issues).

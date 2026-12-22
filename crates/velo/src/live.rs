@@ -360,7 +360,7 @@ impl Live {
         let selected = selected.filter(|s| s.id != velo_core::SHARED);
         // Link's session leads the beat clock: its tempo, its place in the bar, every frame
         #[cfg(feature = "link")]
-        if let Some((bpm, beat, at)) = self.link.frame(self.clock()[0]) {
+        if let Some((bpm, beat, at)) = self.link.frame(self.clock()[0]).filter(|_| self.audio.timeline.is_none()) {
             self.engine.send(Command::Follow { bpm, beat: Some(beat), at });
         }
         // at start, and after opening a project: the selected scene, at once; nothing launches
@@ -730,6 +730,11 @@ impl Live {
 
     fn scene_of(&self, key: u64) -> Option<&str> {
         self.slots.iter().find(|s| s.key == key && key != 0).map(|s| s.scene.as_str())
+    }
+
+    /// The scene last launched, by whoever launched it, out yet or still waiting.
+    pub fn launched_scene(&self) -> Option<&str> {
+        self.scene_of(self.launched)
     }
 
     /// The scene on the output: the incoming one, once a crossfade starts.
@@ -1238,6 +1243,8 @@ pub enum Input {
     /// An audio file (an MP3) by its path, played in a loop on the default output: music to
     /// work with when nothing else is playing.
     File(String),
+    /// Velo's own beat, played like a file. Never saved as the input to start with.
+    Beat,
 }
 
 /// How the input is doing, for the top bar.
@@ -1443,6 +1450,27 @@ pub struct Audio {
     pub gated: bool,
     /// When the input was last over the gate (UI seconds).
     loud: f64,
+    /// The timeline's music, while it's what is heard in the input's place ([`Self::play`]), and
+    /// whether the input was being heard before it.
+    pub timeline: Option<Arc<Place>>,
+    interrupted: bool,
+}
+
+/// Where the timeline's music is, and where it's told to jump: the audio thread's word.
+#[derive(Default)]
+pub struct Place {
+    /// When its position was last seen to move, and the second of the file it was at.
+    heard: Mutex<Option<(Instant, f64)>>,
+    pub jump: velo_audio::track::Jump,
+}
+
+impl Place {
+    /// The second of the file the output is at now; none until it has started.
+    pub fn second(&self) -> Option<f64> {
+        let (at, second) = (*self.heard.lock().ok()?)?;
+        // (between two chunks it goes on; an output that stalled doesn't)
+        Some(second + at.elapsed().as_secs_f64().min(0.1))
+    }
 }
 
 /// How long the input stays under the gate before the graphs say so.
@@ -1451,7 +1479,7 @@ const GATE_HOLD_S: f64 = 1.0;
 impl Audio {
     fn new(features: Arc<SharedFeatures>, wave: Arc<SharedWave>) -> Self {
         let links = Links { features, wave, tuning: Arc::default(), meter: Arc::default(), lag: Arc::default(), tap: Arc::default() };
-        Self { links, stop: Arc::new(AtomicBool::new(true)), state: Arc::default(), input: None, settings: Settings::default(), graphs: Default::default(), gated: false, loud: f64::NEG_INFINITY }
+        Self { links, stop: Arc::new(AtomicBool::new(true)), state: Arc::default(), input: None, settings: Settings::default(), graphs: Default::default(), gated: false, loud: f64::NEG_INFINITY, timeline: None, interrupted: false }
     }
 
     /// The input to listen to at start: the one chosen, or the test loop (`VELO_AUDIO=synth`),
@@ -1466,15 +1494,46 @@ impl Audio {
 
     /// Listens to `input`, or to the synthetic test loop with `None` (`VELO_AUDIO=synth`).
     pub fn listen(&mut self, input: Option<Input>) {
+        self.timeline = None;
+        self.input = input.clone();
+        self.start(move |links, stop, state| listen(input, links, stop, state));
+    }
+
+    /// The timeline's music from second `from` of it, heard in the input's place until
+    /// [`Self::end`]: on the default output, and by everything that follows the audio.
+    pub fn play(&mut self, track: Arc<velo_audio::track::Track>, from: f64) -> Arc<Place> {
+        if self.timeline.is_none() {
+            self.interrupted = !self.stop.load(Relaxed);
+        }
+        let place = Arc::new(Place::default());
+        self.timeline = Some(place.clone());
+        let theirs = place.clone();
+        self.start(move |links, stop, state| play_track(track, from, Some(&theirs), links, stop, state));
+        place
+    }
+
+    /// The timeline's music stopped, the input heard again.
+    pub fn end(&mut self) {
+        if self.timeline.take().is_some() {
+            self.stop.store(true, Relaxed);
+            if self.interrupted {
+                self.listen(self.input.clone());
+            } else {
+                let_go(&self.links);
+            }
+        }
+    }
+
+    /// An audio thread of its own for what's heard now; the one before it stops.
+    fn start(&mut self, hear: impl FnOnce(&Links, &AtomicBool, &Mutex<AudioState>) + Send + 'static) {
         self.stop.store(true, Relaxed);
         let (devices, apps) = self.state.lock().map(|s| (s.devices.clone(), s.apps.clone())).unwrap_or_default();
         self.stop = Arc::new(AtomicBool::new(false));
         self.state = Arc::new(Mutex::new(AudioState { devices, apps, ..Default::default() }));
-        self.input = input.clone();
         // the new thread starts from the settings as they are
         self.links.tuning.store(&self.settings);
         let (links, stop, state) = (self.links.clone(), self.stop.clone(), self.state.clone());
-        let _ = std::thread::Builder::new().name("velo audio".into()).spawn(move || listen(input, &links, &stop, &state));
+        let _ = std::thread::Builder::new().name("velo audio".into()).spawn(move || hear(&links, &stop, &state));
     }
 
     /// The speakers play what the computer plays `ms` late (Bluetooth): what's heard of it (the
@@ -1482,6 +1541,11 @@ impl Audio {
     /// long, so the pictures land with the sound.
     pub fn set_lag(&self, ms: f32) {
         self.links.lag.store(ms.clamp(0.0, MAX_SPEAKER_LAG) as u32, Relaxed);
+    }
+
+    /// The speakers' lag, in seconds.
+    pub fn lag(&self) -> f64 {
+        f64::from(self.links.lag.load(Relaxed)) / 1000.0
     }
 
     /// The state as last published; never waits for the audio thread.
@@ -1548,7 +1612,8 @@ fn listen(input: Option<Input>, links: &Links, stop: &AtomicBool, state: &Mutex<
     let devices = capture::inputs();
     set(&|s| s.devices = devices.clone());
     let source = match &input {
-        Input::File(path) => return file_loop(path, links, stop, state),
+        Input::File(path) => return file_loop(Some(path), links, stop, state),
+        Input::Beat => return file_loop(None, links, stop, state),
         Input::Computer => Source::Computer,
         Input::Default => Source::DefaultInput,
         Input::Named(name, first) => Source::Named(name.clone(), *first),
@@ -1765,18 +1830,19 @@ fn test_loop(links: &Links, stop: &AtomicBool, state: &Mutex<AudioState>) {
     }
 }
 
-/// An audio file as the input ([`Input::File`]): played over and over on the default output and
+/// An audio file as the input ([`Input::File`]; none, Velo's own beat): played over and over on the default output and
 /// heard from where the output is in it. A capture run (off-screen, for pictures) plays it
 /// silently, on a clock.
-fn file_loop(path: &str, links: &Links, stop: &AtomicBool, state: &Mutex<AudioState>) {
+fn file_loop(path: Option<&str>, links: &Links, stop: &AtomicBool, state: &Mutex<AudioState>) {
     let set = |f: &dyn Fn(&mut AudioState)| {
         if let Ok(mut s) = state.lock() {
             f(&mut s);
         }
     };
-    let path = std::path::Path::new(path);
-    set(&|s| (s.name, s.hearing) = (path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), Hearing::Waiting));
-    let track = match velo_audio::track::Track::load(path) {
+    let path = path.map(std::path::Path::new);
+    let name = path.map_or_else(|| tr!("Demo beat").to_string(), |p| p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    set(&|s| (s.name, s.hearing) = (name.clone(), Hearing::Waiting));
+    let track = match path.map_or_else(|| Ok(velo_audio::track::Track::beat(name.clone())), velo_audio::track::Track::load) {
         Ok(track) => Arc::new(track),
         Err(e) => {
             // said in the top bar until another input is picked
@@ -1790,13 +1856,25 @@ fn file_loop(path: &str, links: &Links, stop: &AtomicBool, state: &Mutex<AudioSt
     };
     // (VELO_AUDIO_FROM=seconds: from there in the file, for a film of the app)
     let from = std::env::var("VELO_AUDIO_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-    let aloud = std::env::var_os("VELO_CAPTURE_TO").is_none();
-    let mut player = velo_audio::track::Player::start(track.clone(), aloud, from);
-    let (mut moved, mut last) = (Instant::now(), player.position());
-    set(&|s| s.hearing = Hearing::Live);
+    play_track(track, from, None, links, stop, state);
+}
+
+/// `track` played from second `from`, and heard from where the output is in it; `place` hears
+/// where that is, and may send it elsewhere.
+fn play_track(track: Arc<velo_audio::track::Track>, from: f64, place: Option<&Place>, links: &Links, stop: &AtomicBool, state: &Mutex<AudioState>) {
+    let set = |f: &dyn Fn(&mut AudioState)| {
+        if let Ok(mut s) = state.lock() {
+            f(&mut s);
+        }
+    };
+    let jump = place.map(|p| p.jump.clone()).unwrap_or_default();
+    let aloud = !cfg!(test) && std::env::var_os("VELO_CAPTURE_TO").is_none();
+    let mut player = velo_audio::track::Player::start(track.clone(), aloud, from, jump.clone());
+    let (mut moved, mut last) = (Instant::now(), player.position().0);
+    set(&|s| (s.name, s.hearing) = (track.name.clone(), Hearing::Live));
     let (mut analyzer, mut tracker, mut tempo) = (Analyzer::new(track.rate), tracker(links), Tempo::new(track.rate));
     let dt = HOP as f32 / track.rate;
-    let (mut heard, mut looked, mut chunk, mut late) = (player.position(), None, vec![0.0f32; 1024], Late::new(track.rate));
+    let (mut heard, mut looked, mut chunk, mut late) = (last, None, vec![0.0f32; 1024], Late::new(track.rate));
     let mut both = vec![[0.0f32; 2]; chunk.len()];
     links.tuning.changed.store(true, Release);
     while !stop.load(Relaxed) {
@@ -1804,31 +1882,38 @@ fn file_loop(path: &str, links: &Links, stop: &AtomicBool, state: &Mutex<AudioSt
             analyzer.set(s);
         }
         look_at_apps(&mut looked, state);
-        let due = player.position();
+        let (due, went) = player.position();
         if due != last {
             (moved, last) = (Instant::now(), due);
+            if let Some(mut heard) = place.and_then(|p| p.heard.lock().ok()) {
+                *heard = Some((moved, due as f64 / f64::from(track.rate)));
+            }
         } else if moved.elapsed() > Duration::from_secs(1) {
             // the output it played on went (unplugged; on Windows, another made the default):
             // on the default again, from where it was
-            player = velo_audio::track::Player::start(track.clone(), aloud, due as f64 / f64::from(track.rate));
+            player = velo_audio::track::Player::start(track.clone(), aloud, due as f64 / f64::from(track.rate), jump.clone());
             moved = Instant::now();
         }
-        // a second behind (the computer slept): from where the output is now, not all it missed
-        if due > heard + track.rate as usize {
-            heard = due.saturating_sub(chunk.len());
-        }
-        while heard < due {
-            let n = (due - heard).min(chunk.len());
-            track.mono(heard, &mut chunk[..n]);
-            if links.tap.wanted() {
-                track.stereo(heard, &mut both[..n]);
-                links.record(track.rate, true, &both[..n]);
+        // a jump made since: up to where it left, then on from where it landed
+        for (to, then) in went.map(|[from, to]| (from, Some(to))).into_iter().chain([(due, None)]) {
+            // a second off (the computer slept): from where the output is now, not all it missed
+            if (to - heard).abs() > track.rate as i64 {
+                heard = to - chunk.len() as i64;
             }
-            late.pass(&mut chunk[..n], links.lag(track.rate));
-            links.wave.push_samples(&chunk[..n]);
-            analyzer.push(&chunk[..n], |hop| hop_out(hop, &mut tracker, dt, &mut tempo, links, state));
-            links.wave.push_spectrum(analyzer.spectrum(), analyzer.long_spectrum(), analyzer.rate(), n as f32 / HOP as f32);
-            heard += n;
+            while heard < to {
+                let n = ((to - heard) as usize).min(chunk.len());
+                track.mono(heard, &mut chunk[..n]);
+                if links.tap.wanted() {
+                    track.stereo(heard, &mut both[..n]);
+                    links.record(track.rate, true, &both[..n]);
+                }
+                late.pass(&mut chunk[..n], links.lag(track.rate));
+                links.wave.push_samples(&chunk[..n]);
+                analyzer.push(&chunk[..n], |hop| hop_out(hop, &mut tracker, dt, &mut tempo, links, state));
+                links.wave.push_spectrum(analyzer.spectrum(), analyzer.long_spectrum(), analyzer.rate(), n as f32 / HOP as f32);
+                heard += n as i64;
+            }
+            heard = then.unwrap_or(heard);
         }
         std::thread::sleep(Duration::from_millis(5));
     }

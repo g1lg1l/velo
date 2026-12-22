@@ -505,7 +505,8 @@ impl App {
         let syncs: Vec<Sync> = self.midi.sync_rx.try_iter().collect();
         for s in syncs {
             self.midi.clock_seen = Some(Instant::now());
-            if let Some(live) = &self.live {
+            // (not while the timeline's music does)
+            if let Some(live) = self.live.as_ref().filter(|l| l.audio.timeline.is_none()) {
                 match s {
                     Sync::Start(at) => live.resync_at(at),
                     Sync::Beat { bpm, beat, at } => live.follow(bpm, beat.map(|b| b as f64), at),

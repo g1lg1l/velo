@@ -12,7 +12,7 @@ The audio chip in the top bar picks one input. The choice is remembered per mach
 | **Default input** | The system's default input device. |
 | **A device** | Any input by name: a mic, an audio interface, a mixer with USB audio, or a virtual device (BlackHole, VB-Cable). |
 | **One app** (macOS 14.2+, Windows 11) | Only that app's sound, so notifications and calls stay out. |
-| **An audio file** | An MP3, played in a loop on the default output: music to work with when nothing else plays. |
+| **An audio file** | An MP3, played in a loop on the default output: music to work with when nothing else plays. **Demo beat** is Velo's own, for the pictures to move before there's any music or permission; the next start doesn't keep it. |
 
 Computer audio per platform (through cpal):
 
@@ -88,6 +88,8 @@ The beat clock's tempo comes from one of: the music (auto-BPM), a tap, a typed v
 **Auto-BPM** (`tempo.rs`). Every half second the last 10 s of onset strength are autocorrelated over 70 to 180 BPM. A belief over tempo keeps those scores, forgetting slowly and blurred a little (tempo drifts), so a steady track gets surer by the second and one odd window can't move it. The onset strength is the bands' rises in Simple mode and the model's kick and snare probabilities in Model mode. Tempos land on the nearest half BPM. The beat is the comb of that period that lines up the most strength, followed halfway each time unless it disagrees twice running (a real change).
 
 In the app, **Follow the music** in the tempo chip's menu shows what it hears and how sure. While on, an estimate at least 30 % sure that agrees with the one before sets the tempo and the beat. It is on by default for computer audio and one app. **Beat 1 on drops** (off to start with) goes with it: a drop after 8 bars or more without bass, as the Section node hears it (graph.md §3), makes the beat nearest where it was heard (0.1 s and the projector lag back) a bar's first. It moves the count by whole beats, -2 to 2, never the phase, so quantized launches, Sequencers and LFOs land on the music's bars; a wrong drop moves them by as much, hence the switch. It acts under the same terms as auto-BPM: no MIDI clock, no Link peers. Setting the tempo by hand (typed, nudged, tapped, resynced) turns it off: that is the lock. A MIDI clock or Link peers lead over it.
+
+**A track's own grid** (`Track::grid`). The timeline's music (scenes.md §4) is a file, so its tempo is measured rather than followed: the first two minutes go through the same analysis at once, and a straight line through every beat heard gives the tempo to a hundredth and the second of the first beat. One within 0.06 BPM of a whole or half tempo is taken as that. While the timeline plays it the beat clock follows the player's own position, ahead of auto-BPM, MIDI clock and Link.
 
 Projectors and LED processors add 30 to 100 ms of display latency: the output setup panel's Projector lag draws everything the beat clock drives that much ahead (control.md §4); what the analysis hears can only follow. Not yet: a user tempo range, a regression set of real tracks in CI.
 

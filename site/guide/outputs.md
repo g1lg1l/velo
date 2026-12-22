@@ -111,7 +111,7 @@ Turn on **Keep the last minute (replay)** in the dot's right-click menu, and Vel
 | <kbd>F</kbd> | **Freeze**: the outputs hold the last picture while the scene runs on underneath, again to let go |
 | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>T</kbd> | **Test pattern**: square cells, a circle that shows any stretch, the middle crossed, the edge, color bars and a grey ramp, for lining up a projector |
 
-Blackout and Freeze have their own buttons in the top bar (in the Output menu on a narrow window), the test pattern its switch in the setup panel. Blackout, Freeze and the tempo can also be bound to a controller or sent by OSC.
+Blackout and Freeze have their own buttons in the top bar (in Live, large ones by the monitor; in the Output menu on a narrow window), the test pattern its switch in the setup panel. Blackout, Freeze and the tempo can also be bound to a controller or sent by OSC.
 
 **Accent color.** In **Preferences → Appearance**, pick a swatch or open the color picker. The accent follows you across themes, with brightness adjusted for contrast. Reset restores the current theme’s default. Signal colors and video output stay independent.
 

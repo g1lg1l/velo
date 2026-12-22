@@ -5,10 +5,12 @@
 //! UI, keymaps, the command palette and (later) MIDI, scripts and agents share one undoable API.
 
 mod ops;
+mod sequence;
 #[cfg(test)]
 mod tests;
 
 pub use ops::{OPERATORS, Operator, find};
+pub use sequence::{REPEATS, Repeat, STEP_BARS, STEPS, Sequence, Soundtrack, Step};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -135,21 +137,24 @@ pub struct Project {
     /// so its canvas, groups and notes work as a scene's do; only its signal nodes run.
     #[serde(skip_serializing_if = "Scene::bare")]
     pub shared: Scene,
+    /// The scenes as blocks played in order (docs/scenes.md §4), shared between copies as they are.
+    #[serde(skip_serializing_if = "is_default")]
+    pub sequence: Arc<Sequence>,
 }
 
 impl PartialEq for Project {
     fn eq(&self, other: &Self) -> bool {
         // every field (a new one fails to compile here until it's compared)
-        let Project { format, name, canvas, scenes, bindings, shared } = self;
+        let Project { format, name, canvas, scenes, bindings, shared, sequence } = self;
         let same = |(a, b): (&Arc<Scene>, &Arc<Scene>)| Arc::ptr_eq(a, b) || a == b;
         let scenes_same = scenes.len() == other.scenes.len() && scenes.iter().zip(&other.scenes).all(same);
-        *format == other.format && *name == other.name && *canvas == other.canvas && scenes_same && *bindings == other.bindings && *shared == other.shared
+        *format == other.format && *name == other.name && *canvas == other.canvas && scenes_same && *bindings == other.bindings && *shared == other.shared && *sequence == other.sequence
     }
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Self { format: FORMAT, name: "Untitled".into(), canvas: Canvas::default(), scenes: Vec::new(), bindings: Vec::new(), shared: shared_graph() }
+        Self { format: FORMAT, name: "Untitled".into(), canvas: Canvas::default(), scenes: Vec::new(), bindings: Vec::new(), shared: shared_graph(), sequence: Arc::default() }
     }
 }
 
@@ -179,6 +184,9 @@ impl Project {
             *field = info.clamp(*field as f32).round() as u32;
         }
         (c.width, c.height) = fit_canvas(c.width, c.height);
+        if *self.sequence != Sequence::default() {
+            self.sequence = Arc::new((*self.sequence).clone().mended(&self.scenes));
+        }
         if self.format < 2 {
             for c in 0..self.scenes.len() {
                 for n in 0..self.scenes[c].nodes.len() {
@@ -292,7 +300,7 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
-/// What a scene is to the show (docs/scenes.md §4): one launched like the others, or a layer
+/// What a scene is to the show (docs/scenes.md §3, Layers): one launched like the others, or a layer
 /// always over or under whichever of them goes out (a title, a logo, a background).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layer {
@@ -1466,6 +1474,17 @@ impl Session {
 
     pub fn close_merge(&mut self) {
         self.merge_open = false;
+    }
+
+    /// A scene's macros moved by the show itself (the sequence), not by a hand: there over `beats`
+    /// as a morph gets there, and no undo step, or a night of it would push every edit out.
+    pub fn play_macros(&mut self, scene: &str, to: [f32; MACROS], beats: f32) {
+        let Ok(scene) = self.scene_mut(Some(scene)) else { return };
+        for (m, value) in scene.macros.iter_mut().zip(to) {
+            m.value = value;
+        }
+        self.morph = (beats > 0.0).then(|| (scene.id.clone(), beats));
+        self.revision = next_revision();
     }
 
     fn exec(&mut self, id: &str, props: Value, merge_key: Option<String>) -> Result<(), String> {

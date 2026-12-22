@@ -16,6 +16,7 @@ mod canvas;
 mod chat;
 mod code;
 mod dock;
+mod export;
 mod ffmpeg;
 mod files;
 mod host;
@@ -29,14 +30,17 @@ mod live;
 mod looper;
 mod markdown;
 mod midi;
+mod music;
 mod orb;
 mod osc;
 mod performance;
 mod reel;
+mod sequence;
 mod shell;
 mod specimen;
 mod templates;
 mod theme;
+mod timeline;
 mod update;
 mod usage;
 mod waves;
@@ -339,6 +343,8 @@ struct Settings {
     minimap: bool,
     /// Full-width previews are the default, independent of the workspace.
     framed_cards: bool,
+    /// How tall the timeline's tracks are in their tab (0: as made).
+    timeline_h: f32,
     deck_modulations: bool,
     /// The scenes as a list of slim rows (many fit) instead of cards with their pictures large.
     scenes_compact: bool,
@@ -365,6 +371,8 @@ struct Autopilot {
     seconds: u32,
     /// Scenes picked at random (never the one out), else in order.
     random: bool,
+    /// The project's sequence played instead, if it has one.
+    sequence: bool,
     /// A drop (the music back at full after a quieter while) launches the next one too.
     drops: bool,
     /// A new section of the music (a drop, a build, a breakdown, a chill) launches the next one too.
@@ -376,7 +384,18 @@ struct Autopilot {
 
 impl Default for Autopilot {
     fn default() -> Self {
-        Self { on: false, bars: 8, timed: false, seconds: 60, random: false, drops: true, sections: false, silence_s: 8 }
+        Self { on: false, bars: 8, timed: false, seconds: 60, random: false, sequence: false, drops: true, sections: false, silence_s: 8 }
+    }
+}
+
+impl Autopilot {
+    /// Which scene comes next: a choice in one row.
+    fn order(&mut self, ui: &mut egui::Ui, t: &Theme) {
+        let order = if self.sequence { 2 } else { usize::from(self.random) };
+        if let Some(i) = kit::segmented(ui, t, order, &[tr!("In order"), tr!("At random"), tr!("Timeline")]) {
+            self.sequence = i == 2;
+            self.random = if self.sequence { self.random } else { i == 1 };
+        }
     }
 }
 
@@ -496,13 +515,14 @@ enum Workspace {
     Studio,
     Chat,
     Live,
+    Timeline,
 }
 
 impl Workspace {
     /// Shortcuts and the command palette must leave the hidden Studio layout alone.
     fn accepts(self, id: &str) -> bool {
         match id {
-            "app.toggle_scenes" | "app.chat" => self != Self::Live,
+            "app.toggle_scenes" | "app.chat" => matches!(self, Self::Studio | Self::Chat),
             "app.toggle_inspector" | "app.toggle_sources" | "app.focus" | "app.split" | "app.float_inspector" | "app.hud" | "stage.preview" => self == Self::Studio,
             _ => self == Self::Studio || !id.starts_with("canvas."),
         }
@@ -559,10 +579,19 @@ enum Split {
     Bottom,
 }
 
+/// What was asked for before ffmpeg was there to do it.
+type Then = Box<dyn FnOnce(&mut App)>;
+
 struct App {
     /// When the engine was last asked to start again.
     restarted: Option<Instant>,
     pilot: Pilot,
+    sequence: sequence::Player,
+    /// The timeline's music, read or on its way.
+    music: Option<music::Music>,
+    timeline: timeline::View,
+    /// The timeline being made into a movie.
+    export: Option<export::Export>,
     /// Every scene being measured (`app.measure`), while it is.
     measure: Option<Measure>,
     session: Session,
@@ -654,6 +683,8 @@ struct App {
     replay: Option<Arc<velo_engine::record::Replay>>,
     /// No ffmpeg to record with: asking to fetch it, or fetching it.
     ffmpeg: ffmpeg::Fetch,
+    /// What needed ffmpeg, to go on with once it's in.
+    ffmpeg_then: Option<Then>,
     /// When the ui last ran with the window hidden.
     hidden_pass: Option<std::time::Instant>,
     /// The outputs open when last looked: a change goes to the settings, never the none before
@@ -698,6 +729,10 @@ impl App {
             live,
             restarted: None,
             pilot: Pilot::default(),
+            sequence: sequence::Player::default(),
+            music: None,
+            timeline: timeline::View::default(),
+            export: None,
             measure: None,
             midi: midi(),
             learn: midi::Learn::default(),
@@ -720,6 +755,7 @@ impl App {
             recording: None,
             replay: None,
             ffmpeg: ffmpeg::Fetch::default(),
+            ffmpeg_then: None,
             hidden_pass: None,
             outputs_seen: Vec::new(),
         };
@@ -1105,8 +1141,17 @@ impl App {
     // ---- operators ----------------------------------------------------------
 
     fn run(&mut self, id: &str, props: Value) {
+        let undone = match id {
+            "edit.undo" => self.session.undo_label(),
+            "edit.redo" => self.session.redo_label(),
+            _ => None,
+        };
         if let Err(e) = self.session.run(id, props) {
             self.say(Tone::Error, e);
+        }
+        // back with the edit went the macros the sequence had moved (undoing a macro is about them)
+        if undone.is_some_and(|label| !["Set Macro", "Recall Variation", "Randomize Macros"].contains(&label)) {
+            self.sequence.set_again();
         }
     }
 
@@ -1283,10 +1328,12 @@ impl App {
                 if let Some(live) = &mut self.live {
                     live.off.clear();
                 }
-                if self.held_by_hand() {
+                if self.held_by_hand() && !self.sequence_leads() {
                     self.turn(None);
                 }
             }
+            "stage.sequence" => self.toggle_sequence(),
+            "stage.hold" => self.sequence.hold = !self.sequence.hold && !self.session.project.sequence.steps.is_empty(),
             // a drop by hand, heard or not: the next scene at once, through white
             "stage.drop" => self.turn(Some(Launch { transition: Transition::Flash, duration: 1.0, quantize: Quantize::Off })),
             id if id.starts_with("stage.scene_") => {
@@ -1334,6 +1381,9 @@ impl App {
     /// The autopilot's next scene (any but the one out) launched now, `launch`'s way or its own,
     /// whether the autopilot is on or not; its next turn counts from here.
     fn turn(&mut self, launch: Option<Launch>) {
+        if self.sequence_leads() {
+            return self.skip_block(launch);
+        }
         let hz = self.output_hz();
         let Some(live) = &mut self.live else { return };
         let random = (live.beats() * 7919.0).fract().abs();
@@ -1442,6 +1492,8 @@ impl App {
     fn scenes_rail(&mut self, ui: &mut egui::Ui) {
         let t = self.theme.clone();
         let chat = self.workspace == Workspace::Chat;
+        // along the top or the bottom: a strip of cards side by side, not a list
+        let strip = ui.max_rect().width() > 2.0 * ui.max_rect().height();
         kit::region(ui);
         kit::bar(ui, &t, |ui| {
             let title = ui.max_rect();
@@ -1455,7 +1507,7 @@ impl App {
                     // cards with their pictures large, or slim rows: more of them in view
                     let compact = self.settings.scenes_compact;
                     let (icon, tip) = if compact { (icons::SQUARES_FOUR, tr!("Show the scenes as cards")) } else { (icons::LIST_BULLETS, tr!("Show the scenes as a compact list")) };
-                    if kit::icon_button(ui, &t, icon, tip, false).clicked() {
+                    if !strip && kit::icon_button(ui, &t, icon, tip, false).clicked() {
                         self.settings.scenes_compact = !compact;
                     }
                 }
@@ -1484,9 +1536,14 @@ impl App {
         let active = self.session.active_scene.clone();
         // none yet: a hand of ghost cards, what a scene is, and the button to make one
         if scenes.is_empty() {
-            if chat {
+            if chat || strip {
                 ui.add_space(t.pad);
-                ui.vertical_centered(|ui| kit::hint(ui, &t, tr!("No scenes yet")));
+                ui.vertical_centered(|ui| {
+                    kit::hint(ui, &t, tr!("No scenes yet"));
+                    if !chat && kit::button(ui, &t, Some(icons::PLUS), tr!("New scene"), false).clicked() {
+                        self.run("scene.add", json!({}));
+                    }
+                });
                 return;
             }
             let area = ui.available_rect_before_wrap().shrink2(egui::vec2(t.pad * 1.5, 0.0));
@@ -1505,45 +1562,62 @@ impl App {
             });
             return;
         }
+        // the shared signals over the scenes or beside them, still while the scenes scroll
+        let mut rest = ui.available_rect_before_wrap();
+        if !chat {
+            let mut button = rest;
+            if strip {
+                button.max.x = rest.left() + 132.0;
+                rest.min.x = button.max.x;
+            } else {
+                button.max.y = rest.top() + t.bar_h;
+                rest.min.y = button.max.y;
+            }
+            self.shared_signals(ui, &t, active.as_deref(), button, strip);
+        }
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(rest));
+        if strip {
+            kit::scroll_row(ui, &t, "scenes strip", |ui| {
+                let height = ui.available_height();
+                // each the canvas' 16:9, as tall as the strip
+                let size = egui::vec2((height * 16.0 / 9.0).round(), height);
+                let cards: Vec<egui::Rect> = scenes.iter().enumerate().map(|(i, scene)| ui.allocate_ui(size, |ui| self.scene_card(ui, &t, i, scene, active.as_ref() == Some(&scene.id), scenes.len(), Some(height))).inner).collect();
+                self.scene_drop(ui, &t, &scenes, &cards, true);
+            });
+            return;
+        }
         kit::scroll(ui, &t, "scenes", true, t.bg_panel, |ui| {
             ui.spacing_mut().item_spacing.y = if chat || self.settings.scenes_compact { 2.0 } else { t.gap * 1.5 };
-            if !chat {
-                // the shared signals first: not a scene (never launched, layered or in the autopilot),
-                // their canvas the place for what every scene reads of the music
-                let signals = self.session.project.shared.nodes.iter().filter(|n| velo_core::shareable(&n.kind)).count();
-                let r = widgets::shared_row(ui, &t, active.as_deref() == Some(velo_core::SHARED), signals);
-                self.hint(&r, tr!("Signal nodes that run once for the whole show: every scene can map their outputs (the deck's sources). Click to edit them"));
-                if r.clicked() {
-                    self.run("scene.select", json!({ "scene": velo_core::SHARED }));
-                }
-            }
-            let cards: Vec<egui::Rect> = scenes.iter().enumerate().map(|(i, scene)| self.scene_card(ui, &t, i, scene, active.as_ref() == Some(&scene.id), scenes.len())).collect();
-            self.scene_drop(ui, &t, &scenes, &cards);
+            let cards: Vec<egui::Rect> = scenes.iter().enumerate().map(|(i, scene)| self.scene_card(ui, &t, i, scene, active.as_ref() == Some(&scene.id), scenes.len(), None)).collect();
+            self.scene_drop(ui, &t, &scenes, &cards, false);
         });
     }
 
-    /// A scene card dragged over the list: a line where it would land, the move on release.
-    fn scene_drop(&mut self, ui: &egui::Ui, t: &Theme, scenes: &[Arc<Scene>], cards: &[egui::Rect]) {
+    /// The shared signals' button: not a scene (never launched, layered or in the autopilot),
+    /// their canvas the place for what every scene reads of the music.
+    fn shared_signals(&mut self, ui: &mut egui::Ui, t: &Theme, active: Option<&str>, rect: egui::Rect, upright: bool) {
+        let signals = self.session.project.shared.nodes.iter().filter(|n| velo_core::shareable(&n.kind)).count();
+        let r = widgets::shared_button(ui, t, rect, upright, active == Some(velo_core::SHARED), signals);
+        self.hint(&r, tr!("Signal nodes that run once for the whole show: every scene can map their outputs (the deck's sources). Click to edit them"));
+        if r.clicked() {
+            self.run("scene.select", json!({ "scene": velo_core::SHARED }));
+        }
+    }
+
+    /// A scene card dragged over the list (or along the `strip`): a line where it would land, the
+    /// move on release.
+    fn scene_drop(&mut self, ui: &egui::Ui, t: &Theme, scenes: &[Arc<Scene>], cards: &[egui::Rect], strip: bool) {
         let Some(drag) = egui::DragAndDrop::payload::<widgets::SceneDrag>(ui.ctx()) else { return };
         let Some(from) = scenes.iter().position(|s| s.id == drag.0) else { return };
-        let Some(p) = ui.ctx().pointer_interact_pos().filter(|p| ui.clip_rect().contains(*p)) else { return };
-        // before the first card whose middle is under the pointer
-        let slot = cards.iter().filter(|r| r.center().y < p.y).count();
-        let to = if slot > from { slot - 1 } else { slot };
-        if to == from {
-            return;
-        }
-        let gap = ui.spacing().item_spacing.y / 2.0;
-        let y = if slot == 0 { cards[0].top() - gap } else { cards[slot - 1].bottom() + gap };
-        ui.painter().hline(cards[0].x_range(), y.max(ui.clip_rect().top() + 1.0), egui::Stroke::new(2.0, t.accent));
-        if ui.input(|i| i.pointer.any_released()) {
-            egui::DragAndDrop::clear_payload(ui.ctx());
+        if let Some(to) = widgets::drop_place(ui, t, from, cards, strip) {
             self.run("scene.move", json!({ "scene": drag.0, "to": to }));
         }
     }
 
-    /// One scene's card, dragged by its body to another place; where it is.
-    fn scene_card(&mut self, ui: &mut egui::Ui, t: &Theme, i: usize, scene: &Scene, active: bool, count: usize) -> egui::Rect {
+    /// One scene's card, dragged by its body to another place; where it is. `height`: the strip's,
+    /// always a card there.
+    #[allow(clippy::too_many_arguments)]
+    fn scene_card(&mut self, ui: &mut egui::Ui, t: &Theme, i: usize, scene: &Scene, active: bool, count: usize, height: Option<f32>) -> egui::Rect {
         // LIVE pulses with the beat; a launch counts down to its boundary
         let layer = (scene.layer != Layer::Scene).then(|| (scene.layer == Layer::Top, self.live.as_ref().is_none_or(|l| !l.off.contains(&scene.id))));
         // its GPU cost as last measured here, when it's more than the output's frames leave it
@@ -1557,12 +1631,13 @@ impl App {
                 shot: l.shot(&scene.id),
                 layer,
                 heavy: cost.is_some(),
-                height: None,
+                height,
+                note: None,
             },
-            None => widgets::CardState { selected: active, layer, heavy: cost.is_some(), ..Default::default() },
+            None => widgets::CardState { selected: active, layer, heavy: cost.is_some(), height, ..Default::default() },
         };
         // the card itself drags (a drag-only widget over it would eat its clicks)
-        let compact = self.workspace == Workspace::Chat || self.settings.scenes_compact;
+        let compact = height.is_none() && (self.workspace == Workspace::Chat || self.settings.scenes_compact);
         let draw = if compact { widgets::scene_row } else { widgets::scene_card };
         let resp = draw(ui, t, i, &scene.name, &scene.icon, widgets::hue_of(&scene.id), state).interact(egui::Sense::drag());
         // Toggle a layer without selecting it or interrupting the live scene.
@@ -1837,9 +1912,11 @@ impl App {
         let scenes: Vec<(String, String)> = self.session.project.scenes.iter().filter(|s| s.layer == Layer::Scene).map(|s| (s.id.clone(), s.name.clone())).collect();
         let silence = self.session.project.scenes.iter().position(|s| s.silence && s.layer == Layer::Scene).and_then(|i| scenes.iter().position(|(id, _)| *id == self.session.project.scenes[i].id));
         let mut pick = None;
+        let leads = self.sequence_leads();
         let a = &mut self.settings.autopilot;
         let tip = match (a.on, a.timed) {
             (false, _) => tr!("Autopilot: off").to_string(),
+            _ if leads => tr!("Autopilot: the timeline").to_string(),
             (true, false) => tr!("Autopilot: a scene every {} bars", a.bars),
             (true, true) => tr!("Autopilot: a scene every {}", clock(a.seconds)),
         };
@@ -1848,31 +1925,34 @@ impl App {
         popup.show(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(t.gap * 2.0, t.gap * 2.0);
             kit::setting(ui, t, tr!("Autopilot"), tr!("Launches another scene by itself, each its own way"), |ui| kit::switch(ui, t, &mut a.on, tr!("Autopilot")));
-            // on the music's bars, or on the clock
-            kit::label(ui, t, tr!("Every"));
-            if let Some(i) = kit::segmented(ui, t, usize::from(a.timed), &[tr!("In bars"), tr!("In seconds")]) {
-                a.timed = i == 1;
-            }
-            if a.timed {
-                let presets = [30, 60, 180, 300];
-                let at = presets.iter().position(|s| *s == a.seconds).unwrap_or(usize::MAX);
-                if let Some(i) = kit::segmented(ui, t, at, &presets.map(clock).each_ref().map(String::as_str)) {
-                    a.seconds = presets[i];
-                }
-                kit::scrub(ui, t, tr!("SECONDS"), &mut a.seconds, 5..=3600, ui.available_width());
-            } else {
-                let bars = [4, 8, 16, 32];
-                let at = bars.iter().position(|b| *b == a.bars).unwrap_or(1);
-                if let Some(i) = kit::segmented(ui, t, at, &[tr!("4 bars"), tr!("8 bars"), tr!("16 bars"), tr!("32 bars")]) {
-                    a.bars = bars[i];
-                }
-            }
             kit::label(ui, t, tr!("Order"));
-            if let Some(i) = kit::segmented(ui, t, usize::from(a.random), &[tr!("In order"), tr!("At random")]) {
-                a.random = i == 1;
+            a.order(ui, t);
+            if a.sequence && !leads {
+                kit::hint(ui, t, tr!("The timeline is empty: add scenes to it in its tab"));
             }
-            kit::setting(ui, t, tr!("On drops"), tr!("The music back at full after a quieter while launches the next one too"), |ui| kit::switch(ui, t, &mut a.drops, tr!("On drops")));
-            kit::setting(ui, t, tr!("On sections"), tr!("A drop, a build, a breakdown or a chill coming in launches the next one too"), |ui| kit::switch(ui, t, &mut a.sections, tr!("On sections")));
+            // on the music's bars, or on the clock (the sequence's blocks have their own)
+            if !leads {
+                kit::label(ui, t, tr!("Every"));
+                if let Some(i) = kit::segmented(ui, t, usize::from(a.timed), &[tr!("In bars"), tr!("In seconds")]) {
+                    a.timed = i == 1;
+                }
+                if a.timed {
+                    let presets = [30, 60, 180, 300];
+                    let at = presets.iter().position(|s| *s == a.seconds).unwrap_or(usize::MAX);
+                    if let Some(i) = kit::segmented(ui, t, at, &presets.map(clock).each_ref().map(String::as_str)) {
+                        a.seconds = presets[i];
+                    }
+                    kit::scrub(ui, t, tr!("SECONDS"), &mut a.seconds, 5..=3600, ui.available_width());
+                } else {
+                    let bars = [4, 8, 16, 32];
+                    let at = bars.iter().position(|b| *b == a.bars).unwrap_or(1);
+                    if let Some(i) = kit::segmented(ui, t, at, &[tr!("4 bars"), tr!("8 bars"), tr!("16 bars"), tr!("32 bars")]) {
+                        a.bars = bars[i];
+                    }
+                }
+                kit::setting(ui, t, tr!("On drops"), tr!("The music back at full after a quieter while launches the next one too"), |ui| kit::switch(ui, t, &mut a.drops, tr!("On drops")));
+                kit::setting(ui, t, tr!("On sections"), tr!("A drop, a build, a breakdown or a chill coming in launches the next one too"), |ui| kit::switch(ui, t, &mut a.sections, tr!("On sections")));
+            }
             // a scene to hold while the music stops (a changeover, before the set), and how long first
             kit::label(ui, t, tr!("When silent"));
             let r = kit::select(ui, t, None, silence.map_or(tr!("None"), |i| scenes[i].1.as_str()));
@@ -2904,6 +2984,7 @@ impl App {
                     live.resume(scene);
                 }
                 self.live = Some(live);
+                self.sequence.rolling = false;
                 self.say(Tone::Error, tr!("The GPU stopped answering: Velo started its engine again"));
                 // the replay ran in the engine that went
                 if self.replay.take().is_some() {
@@ -2924,6 +3005,8 @@ impl App {
     /// scene is launched, its own way, unless one is waiting.
     fn autopilot(&mut self, dt: f32, now: f64) {
         let a = self.settings.autopilot;
+        let timeline = a.on && self.sequence_leads();
+        self.sequence.rolling &= timeline;
         let Some(live) = &self.live else { return };
         if live.mix > 0. {
             self.pilot.next = None;
@@ -2932,7 +3015,8 @@ impl App {
         let beats = live.beats();
         // heard every frame, the autopilot on or not: switched on mid-track it must not take
         // the bass it never followed for one that just came back
-        let dropped = self.pilot.dropped(live.sources()[BASS], dt, beats) && a.drops;
+        let drop = self.pilot.dropped(live.sources()[BASS], dt, beats);
+        let dropped = drop && a.drops;
         // the sections too: a drop turns unless a turn came in the last bar, another section
         // only 4 bars after one
         let was = self.pilot.sections.section();
@@ -2953,7 +3037,9 @@ impl App {
         let scene = a.on.then(|| self.session.project.scenes.iter().find(|s| s.silence && s.layer == Layer::Scene)).flatten().map(|s| s.id.clone());
         let on_it = scene.as_deref().is_some_and(|s| live.live_scene() == Some(s) || live.armed(s).is_some());
         let out = live.live_scene().map(String::from);
-        match self.pilot.hush(live.audio.silent(), dt, a.silence_s as f32, scene.as_deref(), out.as_deref(), on_it) {
+        // (the timeline's own music is quiet where it's quiet: the blocks are laid over it)
+        let silent = live.audio.silent() && live.audio.timeline.is_none() && !(timeline && self.song().is_some());
+        match self.pilot.hush(silent, dt, a.silence_s as f32, scene.as_deref(), out.as_deref(), on_it) {
             Hush::Turns => {}
             Hush::Hold => return,
             Hush::Go(id) => {
@@ -2961,6 +3047,8 @@ impl App {
                 self.pilot.next = None;
                 return;
             }
+            // the sequence takes up the block it was on
+            Hush::Back(_) if self.sequence_leads() => self.sequence.rolling = false,
             Hush::Back(back) => {
                 match back.filter(|id| self.session.project.scene(id).is_some()) {
                     Some(id) => self.launch(&id),
@@ -2970,6 +3058,11 @@ impl App {
                 return;
             }
         }
+        if timeline {
+            self.pilot.next = None;
+            return self.play_sequence(drop);
+        }
+        let Some(live) = &self.live else { return };
         // a scene launched by hand that takes no turns is the performer's: it stays
         if !a.on || self.held_by_hand() || self.session.project.scenes.len() < 2 || self.pilot.timed != a.timed {
             (self.pilot.next, self.pilot.timed) = (None, a.timed);
@@ -3051,11 +3144,14 @@ impl App {
     fn sync_live(&mut self, ctx: &egui::Context) {
         self.watch_engine(ctx.input(|i| i.time));
         self.autopilot(ctx.input(|i| i.stable_dt).min(0.1), ctx.input(|i| i.time));
+        self.keep_music();
+        self.export_step();
+        self.hear_take();
         self.measure_step(ctx);
         self.usage.sample(self.live.as_ref().map(|l| l.fps));
         let wanted = self.preview_wanted();
         let Some(live) = &mut self.live else { return };
-        live.program_monitor = self.workspace == Workspace::Live;
+        live.program_monitor = matches!(self.workspace, Workspace::Live | Workspace::Timeline);
         live.budget = self.usage.vram_budget;
         #[cfg(target_os = "macos")]
         {
@@ -3119,6 +3215,9 @@ impl App {
             Some(Err(e)) if self.replay.take().is_some() => self.say(Tone::Error, tr!("The replay stopped: {}", e)),
             Some(Err(e)) => {
                 self.recording = None;
+                if self.export.is_some() {
+                    self.end_export();
+                }
                 self.say(Tone::Error, tr!("The recording stopped: {}", e));
             }
             None => {}
@@ -3144,7 +3243,13 @@ impl App {
             return;
         }
         // none on the computer: Velo asks to fetch one, and records once it's in
-        let Some(ffmpeg) = found else { return self.offer_ffmpeg() };
+        let Some(ffmpeg) = found else {
+            return self.offer_ffmpeg(|app| {
+                if app.recording.is_none() {
+                    app.toggle_record();
+                }
+            });
+        };
         let Some(dir) = captures_dir() else {
             self.say(Tone::Error, tr!("No folder to record into"));
             return;
@@ -3152,7 +3257,7 @@ impl App {
         let Some(path) = (1..10_000).map(|n| dir.join(format!("{name} {n}.mp4"))).find(|p| !p.exists()) else { return };
         let canvas = &self.session.project.canvas;
         let audio = (!self.settings.record_mute).then(|| live.heard());
-        live.record(Some(velo_engine::record::Spec { path: path.clone(), size: [canvas.width, canvas.height], fps: canvas.fps.max(1), audio, ffmpeg, framing: self.settings.record_framing, replay: None }));
+        live.record(Some(velo_engine::record::Spec { path: path.clone(), size: [canvas.width, canvas.height], fps: canvas.fps.max(1), audio, ffmpeg, framing: self.settings.record_framing, replay: None, from: None }));
         self.recording = Some((path, std::time::Instant::now()));
         self.say(Tone::Action, if self.settings.record_mute { tr!("Recording the output, without sound") } else { tr!("Recording the output and its sound") });
     }
@@ -3194,7 +3299,7 @@ impl App {
             Err(e) => return self.say(Tone::Error, tr!("The replay couldn't start: {}", e)),
         };
         let canvas = &self.session.project.canvas;
-        let spec = velo_engine::record::Spec { path: replay.dir.clone(), size: [canvas.width, canvas.height], fps: canvas.fps.max(1), audio: None, ffmpeg, framing: self.settings.record_framing, replay: Some(replay.clone()) };
+        let spec = velo_engine::record::Spec { path: replay.dir.clone(), size: [canvas.width, canvas.height], fps: canvas.fps.max(1), audio: None, ffmpeg, framing: self.settings.record_framing, replay: Some(replay.clone()), from: None };
         live.record(Some(spec));
         self.replay = Some(replay);
         self.say(Tone::Action, tr!("Keeping the output's last minute: Save the replay keeps it"));
@@ -5332,6 +5437,7 @@ impl App {
                 egui::Panel::bottom("live deck").frame(fill(t.bg_panel)).exact_size(t.control_h + MACROS_H + t.text_xs + 4.0 + 2.0 * t.pad).show(ui, |ui| kit::docked(ui, |ui| self.live_deck(ui)));
                 egui::CentralPanel::default().frame(fill(t.bg_panel)).show(ui, |ui| self.performance_ui(ui, &t));
             }
+            Workspace::Timeline => self.timeline_ui(ui, &t),
         }
         self.output_setup(&ctx);
         self.start_ui(&ctx);
@@ -5793,12 +5899,13 @@ impl eframe::App for App {
             reel.frame(&ctx, picture, output);
         }
         // live: at the preview's rate (it comes at most every 16 ms) while it shows, always while the
-        // autopilot (or Beat 1 on drops) hears every frame for drops or Link leads the beat; else a
+        // autopilot (or Beat 1 on drops) hears every frame for drops, a performance is written down
+        // or Link leads the beat; else a
         // few frames a second (the cards' pictures, the beat dot), fewer behind another app. At rest
         // a frame a second, for the autosave check. MIDI, OSC and the agent wake it at once.
         let focused = ctx.input(|i| i.focused);
         match &self.live {
-            Some(live) if self.settings.autopilot.on || (self.settings.beat_one_on_drops && self.settings.auto_bpm) || live.link_peers().is_some() => ctx.request_repaint_after(Duration::from_millis(16)),
+            Some(live) if self.settings.autopilot.on || self.sequence.take.is_some() || (self.settings.beat_one_on_drops && self.settings.auto_bpm) || live.link_peers().is_some() => ctx.request_repaint_after(Duration::from_millis(16)),
             Some(live) if live.picture().is_some() && self.preview_wanted() => kit::animate(&ctx),
             Some(_) => ctx.request_repaint_after(Duration::from_millis(if focused { 100 } else { 250 })),
             None => ctx.request_repaint_after(Duration::from_secs(1)),

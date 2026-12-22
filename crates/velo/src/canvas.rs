@@ -1495,12 +1495,18 @@ struct Row<'a> {
     trail: Option<&'a VecDeque<f32>>,
 }
 
+/// Where an Audio In without sound says so: the middle of its curves, right of their names.
+fn silence_center(r: Rect, zoom: f32, deck: f32, rows: usize) -> Pos2 {
+    pos2(r.center().x + 39. * zoom, r.top() + (HEADER_H + deck + rows as f32 * ROW_H / 2.) * zoom)
+}
+
 /// A card's outputs as rows filling all of it between its header and its footer: a graph a row
 /// with a line between each, its last second and a half as a filled curve running to its port, a
 /// dot that swells with it, its name inside at the top left; a hit lights its row up. Returns
 /// where the model's badges went (their hover says what they mean). `silence`: nothing comes
-/// in (an Audio In without sound), said across the rows instead of leaving them blank.
-fn paint_rows(painter: &Painter, t: &Theme, r: Rect, zoom: f32, deck: f32, rows: &[Row], silence: Option<f32>) -> Vec<Rect> {
+/// in (an Audio In without sound), said across the rows instead of leaving them blank: the veil's
+/// time, the words.
+fn paint_rows(painter: &Painter, t: &Theme, r: Rect, zoom: f32, deck: f32, rows: &[Row], silence: Option<(f32, [&str; 2])>) -> Vec<Rect> {
     let mut badges = Vec::new();
     let top = r.top() + (HEADER_H + deck) * zoom;
     let panel = Rect::from_min_max(pos2(r.left() + 1.0, top), pos2(r.right() - 1.0, top + rows.len() as f32 * ROW_H * zoom));
@@ -1544,14 +1550,15 @@ fn paint_rows(painter: &Painter, t: &Theme, r: Rect, zoom: f32, deck: f32, rows:
             }
         }
     }
-    if let Some(time) = silence.filter(|_| zoom >= TEXT_ZOOM && !rows.is_empty()) {
+    if let Some((time, [title, hint])) = silence.filter(|_| zoom >= TEXT_ZOOM && !rows.is_empty()) {
         // under the names, over the flat curves: what's wrong and where to fix it
         let width = panel.width() - 104.0 * zoom;
-        let title = painter.layout(tr!("No audio input").to_string(), font(13.0 * zoom), t.fg_text, width);
-        let hint = painter.layout(tr!("Choose an input in the node header.").to_string(), font(11.0 * zoom), t.fg_muted, width);
+        let title = painter.layout(title.to_string(), font(13.0 * zoom), t.fg_text, width);
+        let hint = painter.layout(hint.to_string(), font(11.0 * zoom), t.fg_muted, width);
         let gap = 4.0 * zoom;
         let size = vec2(title.size().x.max(hint.size().x), title.size().y + gap + hint.size().y);
-        let block = Rect::from_center_size(panel.center() + vec2(39., 0.) * zoom, size);
+        // (a little up: the demo beat's button goes under it)
+        let block = Rect::from_center_size(silence_center(r, zoom, deck, rows.len()) - vec2(0., 16.) * zoom, size);
         // A feathered veil drawn in one mesh. The opaque core keeps type legible even on a peak.
         let mut mesh = egui::Mesh::default();
         const N: u32 = 48;
@@ -3498,6 +3505,7 @@ impl App {
                 let deck = deck_h(&n.kind);
                 // whether sound comes in, as the audio chip knows it
                 let heard = audio_state.as_ref().filter(|_| deck > 0.).map(|s| s.hearing == crate::live::Hearing::Live);
+                let words = audio_state.as_ref().map(|s| crate::shell::silence_words(&s.hearing)).unwrap_or_default();
                 let silence = (heard == Some(false) && !n.off).then(|| {
                     if motion && cam.zoom >= TEXT_ZOOM {
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
@@ -3506,7 +3514,20 @@ impl App {
                         0.
                     }
                 });
-                let badges = paint_rows(&painter, &t, r, cam.zoom, deck, &listed, silence);
+                let badges = paint_rows(&painter, &t, r, cam.zoom, deck, &listed, silence.map(|time| (time, words)));
+                // no music, or no permission yet: the pictures move all the same
+                if silence.is_some() && cam.zoom >= TEXT_ZOOM && !listed.is_empty() {
+                    let z = cam.zoom;
+                    let galley = painter.layout_no_wrap(format!("{}  {}", icons::PLAY, tr!("Play the demo beat")), font(11. * z), t.fg_text);
+                    let b = Rect::from_center_size(silence_center(r, z, deck, listed.len()) + vec2(0., 22.) * z, galley.size() + vec2(18., 10.) * z);
+                    let resp = ui.interact(b, ui.scope_id().with(("demo beat", &n.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    painter.rect(b, 5. * z, if resp.hovered() { t.bg_control } else { t.bg_card }, Stroke::new(1., if resp.hovered() { t.accent } else { t.line }), StrokeKind::Inside);
+                    painter.galley(b.center() - galley.size() / 2., galley, t.fg_text);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr!("Play the demo beat")));
+                    if resp.clicked() {
+                        audio_pick = (Some(crate::live::Input::Beat), false);
+                    }
+                }
                 if ui.ctx().pointer_hover_pos().is_some_and(|p| badges.iter().any(|b| b.contains(p))) {
                     bg.clone().on_hover_text(widgets::model_tip());
                 }
@@ -6562,6 +6583,36 @@ mod tests {
     }
 
     #[test]
+    fn scenes_along_the_top_stand_side_by_side_and_reorder() {
+        use crate::dock::{Dock, Pane};
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        for name in ["Second", "Third"] {
+            h.app.run("scene.add", json!({ "name": name }));
+        }
+        h.frame(Vec::new());
+        h.drag(h.widget("Scenes").unwrap().center(), pos2(SCREEN.x / 2.0, 62.0));
+        assert_eq!(h.app.dock_edge(Pane::Scenes), Dock::Top);
+        h.frame(Vec::new());
+        let (second, third) = (h.widget("Second").unwrap(), h.widget("Third").unwrap());
+        assert!((second.top() - third.top()).abs() < 1.0 && third.left() > second.right(), "{second:?} {third:?}");
+        assert!((second.width() / second.height() - 16.0 / 9.0).abs() < 0.05, "a whole picture: {second:?}");
+        h.drag(third.center(), pos2(second.left() + 8.0, second.center().y));
+        let names: Vec<_> = h.app.session.project.scenes.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names[1..], ["Third", "Second"]);
+    }
+
+    #[test]
+    fn the_demo_beat_is_heard_but_not_remembered() {
+        use crate::live::Input;
+        let mut h = Harness::new();
+        let before = h.app.settings.audio.clone();
+        h.app.pick_audio(&h.ctx.clone(), (Some(Input::Beat), false));
+        assert_eq!(h.app.settings.audio, before);
+        assert!(h.app.live.as_ref().is_none_or(|l| l.audio.input == Some(Input::Beat)));
+    }
+
+    #[test]
     fn chat_title_drag_previews_then_docks_and_escape_cancels() {
         use crate::{
             chat::Chat,
@@ -6986,6 +7037,147 @@ mod tests {
         assert_eq!(h.scene().nodes.len(), nodes);
         assert!(h.app.agent_call("run_operator", &add, true).is_ok(), "the panel: the user asked, in Velo");
         assert_eq!(h.scene().nodes.len(), nodes + 1);
+    }
+
+    #[test]
+    fn the_sequence_plays_gives_way_to_a_hand_and_is_written_down() {
+        let Some(engine) = super::test_engine() else { return };
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        let first = h.scene().id.clone();
+        h.app.run("scene.duplicate", json!({}));
+        h.app.run("scene.rename", json!({ "name": "Second" }));
+        let second = h.scene().id.clone();
+        h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
+        h.app.live.as_ref().unwrap().set_bpm(240.0);
+        h.app.workspace = crate::Workspace::Timeline;
+        let to = [0.9; velo_core::MACROS];
+        h.app.run("sequence.set", json!({ "steps": [{ "scene": first, "bars": 1 }, { "scene": second, "bars": 1, "macros": to }], "again": true }));
+        let value = |h: &Harness| h.app.session.project.scene(&second).unwrap().macros[0].value;
+        assert_ne!(value(&h), 0.9);
+        h.app.command("stage.sequence");
+        until_scene(&mut h, "its first block", &first, |h| &h.app, Harness::frame);
+        until_scene(&mut h, "its second, a bar later", &second, |h| &h.app, Harness::frame);
+        assert_eq!(value(&h), 0.9, "in with its macros");
+        until_scene(&mut h, "round to the first", &first, |h| &h.app, Harness::frame);
+        // held: it stays past its bar
+        h.app.command("stage.hold");
+        let beats = h.app.live.as_ref().unwrap().beats();
+        while h.app.live.as_ref().unwrap().beats() < beats + 9.0 {
+            h.frame(Vec::new());
+            assert_eq!(h.app.sequence.at.as_ref().map(|a| a.step), Some(0));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // its settings show on a click
+        h.click(h.widget(&format!("{} · 1 bar", h.app.session.project.scene(&first).unwrap().name)).expect("its block").center());
+        h.frame(Vec::new());
+        assert!(h.widget("Play from here").is_some());
+        // a scene that isn't next, by hand: the show is the performer's
+        h.app.run("scene.add", json!({}));
+        let third = h.scene().id.clone();
+        h.app.launch(&third);
+        h.frame(Vec::new());
+        assert!(!h.app.settings.autopilot.on && !h.app.sequence.hold);
+        // written down: what's played goes at the end, as long as it was out
+        until_scene(&mut h, "the third by hand", &third, |h| &h.app, Harness::frame);
+        h.app.toggle_take();
+        let beats = h.app.live.as_ref().unwrap().beats();
+        while h.app.live.as_ref().unwrap().beats() < beats + 8.0 {
+            h.frame(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.app.toggle_take();
+        let q = h.app.session.project.sequence.clone();
+        assert!(q.steps.len() == 3 && q.steps[2].scene == third && (1..=3).contains(&q.steps[2].bars) && q.steps[2].macros.is_none(), "{q:?}");
+        h.app.run("edit.undo", json!({}));
+        assert_eq!(h.app.session.project.sequence.steps.len(), 2, "one undo step");
+    }
+
+    #[test]
+    fn the_timelines_tracks_pull_taller_and_take_scenes() {
+        let mut h = Harness::new();
+        let scene = h.scene().clone();
+        h.app.workspace = crate::Workspace::Timeline;
+        h.ctx.enable_accesskit();
+        for _ in 0..3 {
+            h.frame(Vec::new());
+        }
+        let top = h.widget("Export").unwrap().center().y - h.app.theme.bar_h / 2.0;
+        h.move_to(pos2(700.0, top + 2.0));
+        h.button(pos2(700.0, top + 2.0), true, NONE);
+        // slowly: no step is a whole point
+        for k in 1..=150 {
+            h.move_to(pos2(700.0, top - k as f32 * 0.4));
+        }
+        h.button(pos2(700.0, top - 60.0), false, NONE);
+        h.frame(Vec::new());
+        let track = h.widget("Playhead").unwrap();
+        assert!((track.top() - (top - 60.0 + h.app.theme.bar_h)).abs() < 3.0, "as far as it was pulled");
+        // a scene's card, from the list onto the tracks
+        let card = h.widget(&scene.name).unwrap();
+        h.drag(card.center(), track.center() + vec2(0.0, 80.0));
+        let blocks = |h: &Harness| h.app.session.project.sequence.steps.iter().map(|s| (s.scene.clone(), s.bars)).collect::<Vec<_>>();
+        assert_eq!(blocks(&h), [(scene.id.clone(), 8)]);
+        // picked, its keys work, but neither from behind a dialog nor while it's being stretched
+        let block = h.widget(&format!("{} · 8 bars", scene.name)).unwrap();
+        h.click(block.center());
+        h.app.show_help = true;
+        h.key(Key::Delete, NONE);
+        h.app.show_help = false;
+        h.frame(Vec::new());
+        h.move_to(block.right_center() - vec2(2.0, 0.0));
+        h.button(block.right_center() - vec2(2.0, 0.0), true, NONE);
+        h.move_to(block.center());
+        h.key(Key::Delete, NONE);
+        h.move_to(block.center() + vec2(1.0, 0.0));
+        h.button(block.center(), false, NONE);
+        h.frame(Vec::new());
+        assert_eq!(blocks(&h), [(scene.id.clone(), 4)]);
+        h.key(Key::D, Modifiers::COMMAND);
+        assert_eq!(blocks(&h).len(), 2);
+        h.key(Key::Delete, NONE);
+        assert_eq!(blocks(&h).len(), 1);
+    }
+
+    #[test]
+    fn the_timelines_music_leads_the_clock() {
+        let (Some(engine), Some(ffmpeg)) = (super::test_engine(), velo_engine::record::ffmpeg()) else { return };
+        let file = std::env::temp_dir().join(format!("velo-timeline-{}.wav", std::process::id()));
+        let made = std::process::Command::new(ffmpeg).args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=220:duration=12"]).arg(&file).status();
+        assert!(made.is_ok_and(|s| s.success()));
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        let first = h.scene().id.clone();
+        h.app.run("scene.duplicate", json!({}));
+        h.app.run("scene.rename", json!({ "name": "Second" }));
+        let second = h.scene().id.clone();
+        h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
+        h.app.workspace = crate::Workspace::Live;
+        h.app.run("sequence.set", json!({ "steps": [{ "scene": first, "bars": 1 }, { "scene": second, "bars": 1 }], "again": true, "audio": { "path": file, "bpm": 150.0, "at": 1.0 } }));
+        let asked = std::time::Instant::now();
+        while h.app.song().is_none() {
+            h.frame(Vec::new());
+            assert!(asked.elapsed().as_secs() < 20, "the music is read");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // from the second bar's third beat: at once, the clock taken up there
+        h.app.sequence.seek(6.0);
+        h.app.command("stage.sequence");
+        until_scene(&mut h, "the block under the playhead", &second, |h| &h.app, Harness::frame);
+        until_scene(&mut h, "round to the first, on the music's beat", &first, |h| &h.app, Harness::frame);
+        let live = h.app.live.as_ref().unwrap();
+        let place = live.audio.timeline.clone().expect("the music plays");
+        assert_eq!(live.clock()[0], 150.0);
+        // the music, the playhead and the clock all in the same place
+        let (heard, head, beats) = (place.second().map(|s| (s - 1.0) * 2.5).unwrap(), h.app.sequence.head, live.beats());
+        let apart = |a: f64, b: f64| ((a - b + 2.0).rem_euclid(4.0) - 2.0).abs();
+        assert!(apart(heard, head) < 0.35 && apart(head, beats) < 0.35, "{heard:.2} {head:.2} {beats:.2}");
+        // paused, it's quiet, the playhead where it was
+        h.app.command("stage.sequence");
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert!(h.app.live.as_ref().unwrap().audio.timeline.is_none() && h.app.sequence.head > 0.0);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

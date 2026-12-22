@@ -80,7 +80,40 @@ pub struct Launch { pub transition: Transition, pub duration: f32, pub quantize:
 - **Anywhere else** the source is black, because nothing is under it: in a scene launched like the others, in a layer underneath, and in a layer on top that went out as the scene (the selected one does at start).
 - **Cost.** One canvas-sized picture of video memory for the layer and a copy into it a frame. A project with no such node pays nothing.
 
-## 4. Controls that touch scenes
+## 4. The timeline
+
+The show's scenes as blocks played in order, laid out on a timeline in a tab of its own, **Timeline**, beside Live. It is a third order of the autopilot, beside in order and at random (its popover, Live's deck, or `Q`), and one per project. In the model and in the operators it is the `sequence`.
+
+**The tab.** Above, the scenes to drag in (left out of a window under 860 points, where the scenes' track has a +), what's on air, and the inspector: what the block picked is set to, or the music with none picked. Below, across the window, the tracks, from top to bottom: the bar (play, back to the start, next block, hold, start over, Rec, the playhead's bar and time, cut, double and remove for the block picked, zoom out, in and fit, Export), a ruler in bars and in time, the loop, and three tracks: the scenes, their macros and the music. The top edge drags; a double click on it puts it back. It zooms from the whole timeline down to single beats, about the pointer (pinch, or Ctrl and scroll) or the playhead (the keys), and while it plays the view follows the playhead. Its height is kept with the preferences. Del removes the block picked, Cmd/Ctrl+D doubles it. Live has its play and Rec keys over the pads, with the block it's on.
+
+**A block** is a scene and:
+
+- a length, 1 to 64 bars, or **until the drop**: it stays until the music drops (the drop the autopilot hears, §3), however long that takes, and the next block comes in on the coming beat;
+- its macros: left where they are, or set to eight values of its own. They are a copy (of the knobs as they stand, or of a variation), so changing the variation later leaves the block as it was. They come in with the scene, or **glide** there over the block. A glide starts where the knobs are when the block does.
+
+A scene dragged from the list lands between two blocks; a block drags to another place, and its right edge stretches it.
+
+**The loop** is one run of blocks side by side that plays 2 to 99 times before the timeline goes on, drawn by dragging in the lane under the ruler. **Start over at the end** (on to start with) plays it all again; off, the last block's scene stays out and the autopilot goes off. A block whose scene is a layer is passed over; a scene deleted takes its blocks with it.
+
+**Playing.** Each block launches a beat early, so its scene lands on the block's bar, with the scene's own transition. The next block's scene is shown as Next and built ahead. The macros move in the project itself, as recalling a variation moves them (a glide as a morph: the knob goes straight to where it ends, the picture travels there), so controllers and variations agree with what is out, and playing a timeline leaves the project unsaved, but adds no undo step. It plays from the playhead, which a click or a drag on the ruler moves: on the next bar, or at once over music.
+
+**The performer leads.** Launching a scene by hand pauses the timeline, and `Q` takes up the block it was on; launching the one that comes next anyway goes on from it. `K` (Hold) keeps the block going round until let go: it then ends with the round it's in. `D` and Next go to the next block. With a silence scene set (§3), the music back resumes the block. The timeline edited while it plays, it stays on its block, wherever that moved. The autopilot being off at every start, a timeline never plays by itself on opening.
+
+**Music.** A track can go under the blocks: an MP3, or a WAV, AIFF, FLAC, M4A, AAC or OGG through ffmpeg. Its tempo and first beat are found when it's picked ([audio.md](audio.md) §4), and can be set by hand or by sliding the wave under the bars. With one, the timeline is laid over the music and three things change:
+
+- the music leads: it plays instead of the audio input, the features are heard from it, and the beat clock follows it, ahead of MIDI clock and of Follow the music. The loop, Hold and Next jump in the music, to the sample; paused, the input is back;
+- nothing waits: a block until the drop is as long as it's drawn, and an edit leaves the playhead where it is;
+- a scene launched by hand stays until the next block, and the music goes on.
+
+The project keeps the file's path, not the file; exported with its media, it carries the track. One that's gone is asked for on opening like any other media; until it's found the timeline plays without music.
+
+**Rec** writes down what's played, bar by bar: launch scenes, turn macros, recall variations, then press it again and the blocks are added at the end, in one undo step. Over music, the music plays from where the blocks end. What changes in the second half of a bar counts from the next one. Macros that move evenly become one block that glides, a curve becomes several, and a jump (a variation) starts a block. Macros no node follows are left out. A morph (Shift+click on a variation) is written as a change at once, and a turn that lasts one bar alone keeps only where it ended.
+
+**Export** makes a movie of it (MP4, [the recording](../site/guide/outputs.md#recording)'s format): the timeline plays through once from its start, its loop repeated, and the movie begins and ends with it, with the timeline's music or, without any, with what Velo hears. It's a recording, so it takes as long as the timeline lasts, plays on the output too and drops the frames the GPU can't draw in time. Stop keeps what was recorded.
+
+The model is `Project.sequence`, set whole by one operator, `sequence.set`, which agents and the AI panel use too. Where it is while playing is this session's, not saved.
+
+## 5. Controls that touch scenes
 
 | Gesture | Bindings |
 |---|---|
@@ -91,6 +124,6 @@ pub struct Launch { pub transition: Transition, pub duration: f32, pub quantize:
 
 Controllers drive the scene on the output, not the selected one: macros and variations from MIDI go to the live scene. After a launch a knob that no longer matches its macro is in **pickup** until it crosses the value (or jumps, per binding); see [control.md](control.md) §2.
 
-## 5. Not yet
+## 6. Not yet
 
-A setlist or cue list; durations in seconds and 8-bar quantize; transitions of your own (shaders with two inputs and a `progress`); a manual T-bar; launch thumbnails; scene import and export between projects.
+Several timelines in a project; an export faster than real time; durations in seconds and 8-bar quantize; transitions of your own (shaders with two inputs and a `progress`); a manual T-bar; launch thumbnails; scene import and export between projects.

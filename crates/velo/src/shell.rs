@@ -197,19 +197,20 @@ fn kbd(ui: &mut Ui, t: &Theme, keys: &str) {
 }
 
 impl Workspace {
-    const ALL: [Self; 3] = [Self::Studio, Self::Chat, Self::Live];
+    const ALL: [Self; 4] = [Self::Studio, Self::Chat, Self::Live, Self::Timeline];
 
     fn name(self) -> &'static str {
         match self {
             Self::Studio => "Studio",
             Self::Chat => "Chat",
             Self::Live => "Live",
+            Self::Timeline => "Timeline",
         }
     }
 
     fn picker(self, ui: &mut Ui, t: &Theme) -> Option<Self> {
         let current = Self::ALL.iter().position(|v| *v == self).unwrap();
-        let icons = [icons::TREE_STRUCTURE, icons::CHATS, icons::BROADCAST];
+        let icons = [icons::TREE_STRUCTURE, icons::CHATS, icons::BROADCAST, icons::FILM_STRIP];
         kit::segmented_icons(ui, t, current, &Self::ALL.map(Self::name), &icons).map(|i| Self::ALL[i])
     }
 }
@@ -231,10 +232,17 @@ impl App {
             // the project: its name, plainly, and its menu
             let name = format!("{}{}  {}", self.file_name(), if self.dirty() { " •" } else { "" }, icons::CARET_DOWN);
             let name_width = ui.painter().layout_no_wrap(name.clone(), t.body(), t.fg_text).size().x;
-            let r = if name_width + 961.0 > top.width() { kit::icon_button(ui, &t, icons::FOLDER_OPEN, &name, false) } else { kit::ghost(ui, &t, None, &name) }.on_hover_text(tr!("The project: new, open, save, export"));
+            let r = if name_width + 1070.0 > top.width() { kit::icon_button(ui, &t, icons::FOLDER_OPEN, &name, false) } else { kit::ghost(ui, &t, None, &name) }.on_hover_text(tr!("The project: new, open, save, export"));
             kit::menu(&t, &r).show(|ui| self.file_menu(ui));
             kit::vsep(ui, &t);
-            if let Some(view) = self.workspace.picker(ui, &t) {
+            let view = ui.scope(|ui| {
+                // (words alone in a narrow window)
+                if tight {
+                    ui.set_max_width(230.0);
+                }
+                self.workspace.picker(ui, &t)
+            });
+            if let Some(view) = view.inner {
                 self.switch_workspace(view);
                 ui.ctx().request_repaint();
             }
@@ -255,6 +263,9 @@ impl App {
                 if !tight {
                     kit::group_line(ui, &t);
                     self.record_button(ui, &t);
+                }
+                // (Live has these two large, by its monitor)
+                if !tight && self.workspace != Workspace::Live {
                     let frozen = self.live.as_ref().is_some_and(|l| l.frozen);
                     let tip = self.tip(tr!("Freeze: the output holds this frame while you change things"), "stage.freeze");
                     let r = ui.add_enabled_ui(self.live.is_some(), |ui| kit::icon_button(ui, &t, icons::SNOWFLAKE, &tip, frozen)).inner;
@@ -462,10 +473,13 @@ impl App {
         }
         if let (Some(input), Some(live)) = (pick, &mut self.live) {
             // the computer's or an app's sound: its tempo leads (nobody types a DJ's BPM)
-            if matches!(input, Input::Computer | Input::App { .. }) {
+            if matches!(input, Input::Computer | Input::App { .. } | Input::Beat) {
                 self.settings.auto_bpm = true;
             }
-            self.settings.audio = input.clone();
+            // the demo beat is for now: the next start listens to what was chosen before it
+            if input != Input::Beat {
+                self.settings.audio = input.clone();
+            }
             live.audio.listen(Some(input));
         }
     }
@@ -476,10 +490,11 @@ impl App {
     /// confident estimate that agrees with the one before sets the tempo and nudges the beat
     /// onto the music's. Setting the tempo by hand turns it off: that's the lock.
     pub fn follow_music(&mut self) {
-        if !self.music_leads() {
+        let Some(live) = &self.live else { return };
+        // (the timeline's music has a tempo of its own, set)
+        if !self.music_leads() || live.audio.timeline.is_some() {
             return;
         }
-        let Some(live) = &self.live else { return };
         let Some(heard) = live.audio.state.lock().ok().and_then(|s| s.tempo) else { return };
         if self.auto.taken == Some(heard.beat) {
             return;
@@ -514,7 +529,9 @@ impl App {
         let model = live.audio.settings.mode == velo_audio::Mode::Model;
         let auto = !following && !linked && self.settings.auto_bpm;
         let sure = auto && self.auto.set.is_some_and(|at| at.elapsed() < Duration::from_secs(3));
-        let who = if following {
+        let who = if live.audio.timeline.is_some() {
+            tr!("TIMELINE").to_string()
+        } else if following {
             "MIDI".to_string()
         } else if linked {
             format!("LINK {}", peers.unwrap_or(0))
@@ -2539,6 +2556,17 @@ fn audio_words(state: &AudioState, current: Option<&Input>) -> (String, String) 
     }
 }
 
+/// What an Audio In card without sound says over its rows: what's wrong, and what to do about it.
+pub(crate) fn silence_words(hearing: &Hearing) -> [&'static str; 2] {
+    match hearing {
+        Hearing::Failed(_) => [tr!("No audio input"), tr!("Choose an input in the node header.")],
+        // (only macOS asks for a permission)
+        Hearing::Waiting if cfg!(target_os = "macos") => [tr!("Waiting for permission…"), tr!("macOS asks if Velo may hear the computer.")],
+        Hearing::Nothing if cfg!(target_os = "macos") => [tr!("No sound arrives"), tr!("Play something, or allow Velo in System Settings.")],
+        _ => [tr!("No sound arrives"), tr!("Play something, or pick another input.")],
+    }
+}
+
 pub(crate) fn audio_menu(ui: &mut Ui, t: &Theme, state: &AudioState, current: Option<&Input>) -> (Option<Input>, bool) {
     let (mut pick, mut help) = (None, false);
     // nothing arrives: the way to the permission first (macOS: the one that holds it)
@@ -2576,6 +2604,7 @@ pub(crate) fn audio_menu(ui: &mut Ui, t: &Theme, state: &AudioState, current: Op
         let name = std::path::Path::new(path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         inputs.push((tr!("AUDIO FILE"), Input::File(path.clone()), format!("{}  {name}", icons::PLAY_CIRCLE)));
     }
+    inputs.push((tr!("AUDIO FILE"), Input::Beat, format!("{}  {}", icons::PLAY_CIRCLE, tr!("Demo beat"))));
     inputs.push((tr!("AUDIO FILE"), Input::File(String::new()), format!("{}  {}", icons::FOLDER_OPEN, tr!("Play an MP3…"))));
     let items: Vec<(&str, &str)> = inputs.iter().map(|(group, _, label)| (*group, label.as_str())).collect();
     // the last that matches: a device's pair over the device

@@ -6,7 +6,7 @@ Velo runs on Windows and on macOS 14 (Sonoma) or later with Apple silicon. Every
 
 1. Download the setup (`.exe`) from the latest release.
 2. Run it. It installs for you alone, in your own programs folder, so it doesn't ask for an administrator.
-3. Velo isn't signed yet. If SmartScreen stops the setup, click **More info**, then **Run anyway**.
+3. Velo isn't signed. If SmartScreen stops the setup, click **More info**, then **Run anyway**.
 
 The setup can also add a desktop icon and open `.velo` projects with Velo. A `.zip` with `velo.exe` and `velo-mcp.exe` is on the same page if you'd rather not install.
 

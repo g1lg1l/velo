@@ -1,0 +1,5 @@
+#!/bin/sh
+# The CI checks that take a second, before the push instead of ten minutes after it.
+# On: git config core.hooksPath .githooks
+cargo fmt --all --check >/dev/null || { echo "pre-push: run cargo fmt --all"; exit 1; }
+sh scripts/color-rule.sh

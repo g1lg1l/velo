@@ -29,7 +29,8 @@ GAUGE AIRPLANE_TILT SNOWFLAKE
 SQUARES_FOUR MAGIC_WAND INTERSECT ARROWS_SPLIT FUNCTION CLOUD GRADIENT SHAPES CONFETTI ARROWS_OUT_CARDINAL FLOWER DROP WAVES
 CIRCLE_HALF CHART_BAR CIRCLE_HALF_TILT POLYGON SWATCHES CROP TARGET MAP_TRIFOLD EYEDROPPER SELECTION_INVERSE GIT_MERGE
 TOGGLE_RIGHT CIRCLES_THREE CLOCK DICE_FIVE ARROWS_DOWN_UP MATH_OPERATIONS WAVE_TRIANGLE HASH DOTS_NINE PUSH_PIN TOGGLE_LEFT
-SCALES CHART_LINE_UP STAIRS CLOCK_COUNTER_CLOCKWISE SPIRAL TREND_UP SCISSORS HOURGLASS DROP_HALF""".split()
+SCALES CHART_LINE_UP STAIRS CLOCK_COUNTER_CLOCKWISE SPIRAL TREND_UP SCISSORS HOURGLASS DROP_HALF
+MAGNIFYING_GLASS_PLUS MAGNIFYING_GLASS_MINUS ARROWS_HORIZONTAL SKIP_BACK SKIP_FORWARD PAUSE MUSIC_NOTES EXPORT REPEAT""".split()
 
 TEXT = [(0x20, 0x7E), (0xA0, 0xFF), (0x2000, 0x206F), (0x20AC, 0x20AC), (0x2190, 0x21FF), (0x2200, 0x22FF),
         (0x25A0, 0x25FF), (0x2600, 0x26FF)]
@@ -52,8 +53,10 @@ def save_subset(font, unicodes, out, features=()):
 
 
 def main(phosphor_dir, inter=None, jetbrains=None):
+    # the crate's releases differ in where the names are
+    codepoints = next(f for f in ("codepoints.rs", "regular.rs") if os.path.exists(os.path.join(phosphor_dir, "src/variants", f)))
     table = dict(re.findall(r'pub const (\w+): &str = "\\u\{([0-9A-F]+)\}";',
-                            open(os.path.join(phosphor_dir, "src/variants/codepoints.rs"), encoding="utf-8").read()))
+                            open(os.path.join(phosphor_dir, "src/variants", codepoints), encoding="utf-8").read()))
     names = list(dict.fromkeys(ICONS))
     missing = [n for n in names if n not in table]
     if missing:

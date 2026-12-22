@@ -109,16 +109,20 @@ fn fetch(build: &'static Build) -> Receiver<Result<PathBuf, String>> {
 }
 
 impl App {
-    /// Recording was asked for and there's no ffmpeg: offer to fetch it (or say how to get it).
-    pub fn offer_ffmpeg(&mut self) {
+    /// Something needs ffmpeg and there's none: offer to fetch it (or say how to get it), and
+    /// go on with `then` once it's in.
+    pub fn offer_ffmpeg(&mut self, then: impl FnOnce(&mut App) + 'static) {
         match (&self.ffmpeg, &BUILD) {
             (Fetch::Fetching(_), _) => self.say(Tone::Action, tr!("Still downloading ffmpeg…")),
-            (_, Some(_)) => self.ffmpeg = Fetch::Asking,
-            (_, None) => self.say(Tone::Error, tr!("Recording needs ffmpeg: install it with your system's package manager")),
+            (_, Some(_)) => {
+                self.ffmpeg = Fetch::Asking;
+                self.ffmpeg_then = Some(Box::new(then));
+            }
+            (_, None) => self.say(Tone::Error, tr!("This needs ffmpeg: install it with your system's package manager")),
         }
     }
 
-    /// The question, while it's asked; then the download, until it's in: recording starts then.
+    /// The question, while it's asked; then the download, until it's in: what needed it goes on then.
     pub fn ffmpeg_modal(&mut self, ctx: &egui::Context) {
         let got = match &self.ffmpeg {
             Fetch::Idle => return,
@@ -135,17 +139,20 @@ impl App {
         if let Some(got) = got {
             self.ffmpeg = Fetch::Idle;
             match got {
-                Ok(_) if self.recording.is_none() => self.toggle_record(),
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Some(then) = self.ffmpeg_then.take() {
+                        then(self);
+                    }
+                }
                 Err(e) => self.say(Tone::Error, tr!("ffmpeg didn't download: {}", e)),
             }
             return;
         }
         let Some(build) = &BUILD else { return };
         let t = self.theme.clone();
-        let (choice, closed) = kit::modal(ctx, &t, "ffmpeg", tr!("Recording needs ffmpeg"), 400.0, |ui| {
+        let (choice, closed) = kit::modal(ctx, &t, "ffmpeg", tr!("Velo needs ffmpeg"), 400.0, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            ui.label(RichText::new(tr!("Velo records through ffmpeg, a free program that isn't on this computer.")).strong().color(t.fg_text));
+            ui.label(RichText::new(tr!("Velo records, and reads most music files, through ffmpeg: a free program that isn't on this computer.")).strong().color(t.fg_text));
             ui.label(RichText::new(tr!("Download it now? About {} MB from {}, kept in Velo's own folder: nothing else is installed.", build.mb, build.from)).color(t.fg_muted));
             ui.add_space(t.gap);
             let shown = kit::actions(ui, &t, &[(kit::Variant::Ghost, Some(icons::X), tr!("Cancel")), (kit::Variant::Primary, Some(icons::DOWNLOAD_SIMPLE), tr!("Download and record"))]);

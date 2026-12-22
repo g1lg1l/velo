@@ -344,6 +344,35 @@ pub struct SourceDrag(pub String, pub String);
 /// What a scene card carries while it's dragged to another place in the list: its scene's id.
 pub struct SceneDrag(pub String);
 
+/// What a block of the sequence carries while it's dragged to another place: where it was.
+pub struct BlockDrag(pub usize);
+
+/// Card `from` of `cards` dragged over them (side by side: `strip`): a line where it would land,
+/// and that place when it's let go.
+pub fn drop_place(ui: &Ui, t: &Theme, from: usize, cards: &[Rect], strip: bool) -> Option<usize> {
+    let p = ui.ctx().pointer_interact_pos().filter(|p| ui.clip_rect().contains(*p))?;
+    // before the first card whose middle is under the pointer
+    let axis = usize::from(!strip);
+    let slot = cards.iter().filter(|r| r.center()[axis] < p[axis]).count();
+    let to = if slot > from { slot - 1 } else { slot };
+    if to == from {
+        return None;
+    }
+    let gap = ui.spacing().item_spacing[axis] / 2.0;
+    let at = if slot == 0 { cards[0].min[axis] - gap } else { cards[slot - 1].max[axis] + gap }.max(ui.clip_rect().min[axis] + 1.0);
+    let line = Stroke::new(2.0, t.accent);
+    if strip {
+        ui.painter().vline(at, cards[0].y_range(), line)
+    } else {
+        ui.painter().hline(cards[0].x_range(), at, line)
+    };
+    let dropped = ui.input(|i| i.pointer.any_released());
+    if dropped {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+    }
+    dropped.then_some(to)
+}
+
 /// One mapping on a slider, as drawn: which source, how far it moves the parameter (a
 /// fraction of the travel, -1..1) and where that source is right now (0..1).
 pub struct ModView<'a> {
@@ -1345,7 +1374,7 @@ pub fn learn_ring(ui: &Ui, t: &Theme, rect: Rect, waiting: bool) {
 
 /// How a scene card shows its scene.
 #[derive(Clone, Copy, Default, PartialEq)]
-pub struct CardState {
+pub struct CardState<'a> {
     /// Selected in the editor.
     pub selected: bool,
     /// On the output now; `pulse` (0..1) beats with the music.
@@ -1360,6 +1389,8 @@ pub struct CardState {
     pub heavy: bool,
     /// How tall the card is (none: half its width, within a list's bounds).
     pub height: Option<f32>,
+    /// A line under its name, with room beside it for a button.
+    pub note: Option<(&'a str, egui::Color32)>,
 }
 
 /// A stable hue (0..1) for an id: what thumbnails and node viewers are tinted with until the
@@ -1479,12 +1510,17 @@ pub fn scene_card(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, 
     }
     // its emoji and its name, over the shade
     let mut x = inner.left();
-    let y = inner.bottom() - t.body().size * 0.6;
+    let mut y = inner.bottom() - t.body().size * 0.6;
+    let right = inner.right() - if state.note.is_some() { t.control_h + t.gap } else { 0.0 };
+    if let Some((note, color)) = state.note {
+        kit::fit_text(&painter, pos2(x, inner.bottom() - t.text_sm * 0.6), Align2::LEFT_CENTER, note, t.small(), color, right - x);
+        y -= t.text_sm + 3.0;
+    }
     if !icon.is_empty() {
         painter.text(pos2(x, y), Align2::LEFT_CENTER, icon, egui::FontId::proportional(15.0), egui::Color32::WHITE);
         x += 22.0;
     }
-    kit::fit_text(&painter, pos2(x, y), Align2::LEFT_CENTER, name, egui::FontId::proportional(t.body().size + 1.0), egui::Color32::WHITE, inner.right() - x);
+    kit::fit_text(&painter, pos2(x, y), Align2::LEFT_CENTER, name, egui::FontId::proportional(t.body().size + 1.0), egui::Color32::WHITE, right - x);
     kit::focus_ring(ui, t, &resp, t.radius_md);
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, state.selected, name));
     resp
@@ -1543,26 +1579,38 @@ pub fn scene_row(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, h
     resp
 }
 
-/// The shared signals at the top of the scenes rail: a slim row in the signals' green, with no
-/// launch key (they're never launched), saying how many signal nodes run for every scene.
-pub fn shared_row(ui: &mut Ui, t: &Theme, selected: bool, nodes: usize) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+/// The shared signals over the scenes list: a button from edge to edge with its divider under it, or
+/// (`upright`, beside the scenes strip) from top to bottom with the divider on its right. Not a
+/// card: it's no scene, and it stays while the scenes scroll.
+pub fn shared_button(ui: &mut Ui, t: &Theme, rect: Rect, upright: bool, selected: bool, nodes: usize) -> Response {
+    let resp = ui.interact(rect, ui.scope_id().with("shared signals"), Sense::click());
     let k = ui.ctx().animate_bool_with_time(resp.id.with("selected"), selected, t.motion);
     let h = kit::hover(ui, t, &resp);
-    let radius = CornerRadius::same(t.radius_sm);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, radius, Theme::mix(t.cat_signal.gamma_multiply(0.06 + 0.04 * h), t.cat_signal.gamma_multiply(0.16), k));
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, t.cat_signal.gamma_multiply(0.25 + 0.5 * k)), StrokeKind::Inside);
-    let y = rect.center().y;
-    kit::icon_at(&painter, pos2(rect.left() + 14.0, y), crate::icons::BROADCAST, 15.0, t.cat_signal);
-    let count = Rect::from_center_size(rect.right_center() - vec2(20., 0.), vec2(27., 20.));
-    painter.rect_filled(count, 6, t.bg_field);
-    painter.text(count.center(), Align2::CENTER_CENTER, nodes.to_string(), Theme::mono(t.text_sm), if nodes > 0 { t.cat_signal } else { t.fg_muted });
-    let right = count.left() - t.gap;
-    let name = tr!("Shared signals");
-    let x = rect.left() + 28.0;
-    kit::fit_text(&painter, pos2(x, y), Align2::LEFT_CENTER, name, t.body(), Theme::mix(t.fg_muted, t.fg_text, (0.55 + 0.45 * h.max(k)).min(1.0)), right - x);
-    kit::focus_ring(ui, t, &resp, t.radius_sm);
+    painter.rect_filled(rect, 0, t.cat_signal.gamma_multiply(0.07 * h + (0.18 - 0.07 * h) * k));
+    let line = Stroke::new(1.0, t.line);
+    let (icon, name) = (crate::icons::BROADCAST, tr!("Shared signals"));
+    let ink = Theme::mix(t.fg_muted, t.fg_text, (0.55 + 0.45 * h.max(k)).min(1.0));
+    let count = |center: Pos2| {
+        let chip = Rect::from_center_size(center, vec2(27., 20.));
+        painter.rect_filled(chip, 6, t.bg_field);
+        painter.text(center, Align2::CENTER_CENTER, nodes.to_string(), Theme::mono(t.text_sm), if nodes > 0 { t.cat_signal } else { t.fg_muted });
+        chip
+    };
+    let c = rect.center();
+    if upright {
+        painter.vline(rect.right() - 0.5, rect.y_range(), line);
+        kit::icon_at(&painter, c - vec2(0., 28.), icon, 20.0, t.cat_signal);
+        painter.text(c, Align2::CENTER_CENTER, name, t.body(), ink);
+        count(c + vec2(0., 27.));
+    } else {
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, line);
+        let chip = count(pos2(rect.right() - t.pad - 13.5, c.y));
+        let x = rect.left() + t.pad;
+        kit::icon_at(&painter, pos2(x + 7.5, c.y), icon, 15.0, t.cat_signal);
+        kit::fit_text(&painter, pos2(x + 23.0, c.y), Align2::LEFT_CENTER, name, t.body(), ink, chip.left() - t.gap - x - 23.0);
+    }
+    kit::focus_ring(ui, t, &resp, 0);
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, name));
     resp
 }

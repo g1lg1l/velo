@@ -22,7 +22,7 @@ const fn cmd(group: &'static str, id: &'static str, label: &'static str) -> Comm
 }
 
 /// In the shortcut sheet's order: the canvas first, it's where you work.
-pub const COMMANDS: [Command; 66] = [
+pub const COMMANDS: [Command; 68] = [
     cmd("Nodes", "canvas.add", "Add a node"),
     cmd("Nodes", "canvas.find", "Find a node"),
     cmd("Nodes", "canvas.home", "Zoom to fit"),
@@ -53,6 +53,8 @@ pub const COMMANDS: [Command; 66] = [
     cmd("Stage", "stage.launch", "Launch the selected scene"),
     cmd("Stage", "stage.auto", "Auto: the autopilot on, every layer back on"),
     cmd("Stage", "stage.drop", "Drop: the autopilot's next scene now, through a flash"),
+    cmd("Stage", "stage.sequence", "Play or pause the timeline"),
+    cmd("Stage", "stage.hold", "Hold the timeline on its block, or let it go on"),
     cmd("Stage", "stage.scene_1", "Launch scene 1"),
     cmd("Stage", "stage.scene_2", "Launch scene 2"),
     cmd("Stage", "stage.scene_3", "Launch scene 3"),
@@ -92,8 +94,9 @@ pub const COMMANDS: [Command; 66] = [
 ];
 
 /// Keys that aren't commands. Shown on the shortcut sheet after the commands.
-pub const FIXED: [(&str, &[(&str, &str)]); 2] = [
+pub const FIXED: [(&str, &[(&str, &str)]); 3] = [
     ("Node canvas", &[("Esc", "Deselect"), ("Shift Click", "Add to the selection"), ("Double-click", "Rename a node, or add one"), ("Space Drag", "Pan (or middle-drag, or scroll)"), ("Cmd/Ctrl Scroll", "Zoom (or pinch)")]),
+    ("Timeline", &[("Del", "Remove the block picked"), ("Cmd/Ctrl D", "Double the block picked"), ("Cmd/Ctrl Scroll", "Zoom (or pinch)")]),
     (
         "Keyboard control",
         &[("Esc", "Close a dialog"), ("Tab", "Next control (Shift: previous)"), ("Arrows", "Move between controls"), ("Enter", "Press / toggle"), ("Up Down", "Turn a focused knob (Shift: fine)"), ("Del", "Reset a focused knob")],
@@ -176,6 +179,8 @@ impl Preset {
             (Preset::Velo, "stage.launch") => vec![k(N, Key::Space)],
             (Preset::Velo, "stage.auto") => vec![k(N, Key::Num0)],
             (Preset::Velo, "stage.drop") => vec![k(N, Key::D)],
+            (Preset::Velo, "stage.sequence") => vec![k(N, Key::Q)],
+            (Preset::Velo, "stage.hold") => vec![k(N, Key::K)],
             (Preset::Velo, id) if id.starts_with("stage.scene_") => {
                 const DIGITS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
                 let n: usize = id["stage.scene_".len()..].parse().unwrap_or(0);

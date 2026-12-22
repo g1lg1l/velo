@@ -36,10 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Colors live only in the theme (CONTRIBUTING.md, UI rules)
-        run: |
-          if grep -rnE "Color32::from_[a-z_]+\(\s*([0-9]|0x)" crates --include=*.rs | grep -v "^crates/velo/src/theme.rs:"; then
-            echo "::error::Use theme tokens instead of Color32 literals"; exit 1
-          fi
+        run: sh scripts/color-rule.sh
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses

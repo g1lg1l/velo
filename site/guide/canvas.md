@@ -24,17 +24,17 @@ Drag the floating preview to move it. Drag its lower left corner to resize it, o
 
 ## Studio and Live
 
-Choose a workspace in the top bar. **Studio** keeps your canvas, editor selection and panels. **Live** shows the program monitor and the scene grid. Switching workspaces keeps the current scene on air.
+Choose a workspace in the top bar. **Studio** keeps your canvas, editor selection and panels. **Live** is for playing: what's on air, what's next, and the scenes as large pads. **Timeline** lays the show out in time (see [Scenes](/guide/scenes#the-timeline)). Switching workspaces keeps the current scene on air.
 
-In Live, the left monitor shows the output including layers. The right monitor previews the next scene on its own. By default, the preview follows project order, skipping layers and the silence scene. Click the eye below a scene to prepare it without changing the output. Clicking the scene itself launches it with its own transition and timing.
+In Live, the large monitor shows the output including layers. Under it, **Next** previews the next scene on its own. By default, the preview follows project order, skipping layers and the silence scene. Click the eye on a scene to prepare it without changing the output. Clicking the scene itself launches it with its own transition and timing.
 
-Use the controls between the monitors to bring the preview on air.
+Use the controls beside and below the preview to bring it on air.
 
 - **Cut** switches immediately.
 - **Take** runs the selected transition. Set its duration in beats and choose when it starts. A countdown marks a queued launch.
 - Drag the fader to control the transition by hand. Release it to hold the mix. Drag back to the left or click **Cancel** to return to the original scene. Drag all the way right or click **Finish** to put the new scene on air. Autopilot pauses during a manual mix.
 
-Click a layer to toggle it independently. Use the airplane button to configure Autopilot and its switch to start or stop it. The knobs and variation buttons below the monitor control the scene on air.
+Click a layer to toggle it independently. Use the airplane button to configure Autopilot and its switch to start or stop it. The knobs and variation buttons along the bottom control the scene on air.
 
 ## Nodes
 

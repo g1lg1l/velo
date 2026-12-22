@@ -1569,3 +1569,95 @@ fn pasted_nodes_get_ids_names_and_files_of_their_own_and_keep_only_wires_that_st
     ok(&mut s, "node.paste", json!({ "nodes": [stray, picked(&[&noise])[0].clone()], "pos": [0.0, 600.0] }));
     assert_eq!(s.active().unwrap().nodes.len(), before + 1, "only the Noise");
 }
+
+#[test]
+fn a_sequence_repeats_its_run_and_starts_over() {
+    let step = |scene: &str| Step { scene: scene.into(), bars: 4, ..Default::default() };
+    let mut q = Sequence { steps: ["a", "b", "c", "d"].map(step).into(), repeat: Some(Repeat { from: 1, to: 2, times: 3 }), ..Default::default() };
+    let played = |q: &Sequence, blocks: usize| {
+        let mut at = Some((0, 1));
+        let mut out = String::new();
+        while let Some((i, pass)) = at.filter(|_| out.len() < blocks) {
+            out += &q.steps[i].scene;
+            at = q.after(i, pass);
+        }
+        out
+    };
+    assert_eq!(played(&q, 10), "abcbcbcdab");
+    q.again = false;
+    assert_eq!(played(&q, 99), "abcbcbcd", "and stops");
+    // a block gone: the run closes up around it, wherever it was
+    q.remove(0);
+    assert_eq!((played(&q, 99).as_str(), q.repeat), ("bcbcbcd", Some(Repeat { from: 0, to: 1, times: 3 })));
+    q.remove(1);
+    assert_eq!(played(&q, 99), "bbbd");
+    q.remove(0);
+    assert_eq!((played(&q, 99).as_str(), q.repeat), ("d", None), "its only block: the run goes too");
+    // in and out of the run
+    q.steps = ["a", "b", "c"].map(step).into();
+    q.set_looped(2, true);
+    q.set_looped(1, true);
+    assert_eq!(q.repeat, Some(Repeat { from: 1, to: 2, times: 2 }));
+    q.set_looped(1, false);
+    q.set_looped(0, false);
+    assert_eq!(q.repeat, Some(Repeat { from: 2, to: 2, times: 2 }));
+    q.set_looped(2, false);
+    assert!(q.repeat.is_none() && Sequence::default().after(0, 1).is_none());
+}
+
+#[test]
+fn a_sequence_is_cut_measured_and_laid_over_its_music() {
+    let step = |scene: &str, bars| Step { scene: scene.into(), bars, ..Default::default() };
+    let mut q = Sequence { steps: vec![step("a", 4), step("a", 8), step("b", 2)], repeat: Some(Repeat { from: 0, to: 1, times: 3 }), ..Default::default() };
+    assert_eq!((q.bar_of(1), q.bar_of(9), q.played_bars()), (4, 14, 38), "the run of 12 bars twice more");
+    assert_eq!((q.block_at(0.0), q.block_at(4.0), q.block_at(13.9), q.block_at(14.0)), (Some((0, 0)), Some((1, 4)), Some((2, 12)), None));
+    // a glide cut a quarter in: the first half ends a quarter of the way, the run keeps both
+    (q.steps[0].macros, q.steps[1].macros, q.steps[1].glide) = (Some([0.0; MACROS]), Some([1.0; MACROS]), true);
+    assert!(!q.split(1, 0) && !q.split(1, 8) && !q.split(9, 1) && q.split(1, 2));
+    assert_eq!(q.steps.iter().map(|s| (s.bars, s.macros.map(|m| m[0]))).collect::<Vec<_>>(), [(4, Some(0.0)), (2, Some(0.25)), (6, Some(1.0)), (2, None)]);
+    assert_eq!((q.repeat, q.played_bars()), (Some(Repeat { from: 0, to: 2, times: 3 }), 38));
+    q.insert(0, step("c", 1));
+    assert_eq!(q.repeat, Some(Repeat { from: 1, to: 3, times: 3 }));
+    // bar 1 is half a second into the file: beat 4 at 120 BPM is two seconds on
+    let audio = Soundtrack { path: "song.mp3".into(), bpm: 120.0, at: 0.5 };
+    assert_eq!((audio.second(4.0), audio.beat(2.5)), (2.5, 4.0));
+}
+
+#[test]
+fn a_sequence_is_saved_checked_and_follows_its_scenes() {
+    let mut s = Session::default();
+    ok(&mut s, "scene.add", json!({}));
+    ok(&mut s, "scene.add", json!({}));
+    let ids: Vec<String> = s.project.scenes.iter().map(|c| c.id.clone()).collect();
+    assert!(!ron::to_string(&s.project).unwrap().contains("sequence"), "left out while there's none");
+    ok(&mut s, "sequence.set", json!({ "steps": [{ "scene": ids[0] }, { "scene": ids[1], "bars": 900, "macros": [2, 0, 0, 0, 0, 0, 0, 0], "glide": true }], "repeat": { "from": 0, "to": 1, "times": 1 } }));
+    let q = &s.project.sequence;
+    assert_eq!((q.steps[0].bars, q.steps[1].bars, q.steps[1].macros.unwrap()[0], q.repeat.unwrap().times, q.again), (8, STEP_BARS, 1.0, 2, true));
+    let back: Project = ron::from_str(&ron::to_string(&s.project).unwrap()).unwrap();
+    assert_eq!(back, s.project);
+    for bad in [json!({}), json!({ "steps": [{ "scene": "s_nope" }] }), json!({ "steps": [{ "scene": SHARED }] }), json!({ "steps": [{ "scene": ids[0] }], "repeat": { "from": 0, "to": 1, "times": 2 } })] {
+        assert!(s.run("sequence.set", bad).is_err());
+    }
+    // a file written by hand opens with what can play of it
+    let mut hand = s.project.clone();
+    let q = std::sync::Arc::make_mut(&mut hand.sequence);
+    q.steps[0].scene = "s_nope".into();
+    q.repeat = Some(Repeat { from: 2, to: 0, times: 2 });
+    q.audio = Some(Soundtrack { path: String::new(), bpm: f32::NAN, at: 0.0 });
+    hand.migrate();
+    assert_eq!((hand.sequence.steps.len(), hand.sequence.repeat, &hand.sequence.audio), (1, None, &None));
+    let audio = json!({ "steps": [], "audio": { "path": "/song.mp3", "bpm": 900 } });
+    ok(&mut s, "sequence.set", audio);
+    assert_eq!(s.project.sequence.audio, Some(Soundtrack { path: "/song.mp3".into(), bpm: 300.0, at: 0.0 }));
+    ok(&mut s, "edit.undo", json!({}));
+    // a scene deleted takes its blocks along; undone, both are back
+    ok(&mut s, "scene.remove", json!({ "scene": ids[1] }));
+    assert_eq!((s.project.sequence.steps.len(), s.project.sequence.repeat.unwrap().to), (1, 0));
+    ok(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project, back);
+    // played macros: moved, morphed, and no undo step of their own
+    let (label, revision) = (s.undo_label(), s.revision());
+    s.play_macros(&ids[1], [0.5; MACROS], 16.0);
+    assert_eq!((s.project.scenes[1].macros[7].value, s.morph.take(), s.undo_label()), (0.5, Some((ids[1].clone(), 16.0)), label));
+    assert_ne!(s.revision(), revision, "the engine hears of it");
+}
