@@ -4367,18 +4367,8 @@ impl App {
         if audio_pick.0.is_some() || audio_pick.1 {
             self.pick_audio(ui.ctx(), audio_pick);
         }
-        for (op, props, key) in ops {
-            match key {
-                Some(key) => self.run_merge(op, props, key),
-                None => self.run(op, props),
-            }
-        }
-        for (op, props, key) in map_ops {
-            match key {
-                Some(key) => self.run_merge(op, props, &key),
-                None => self.run(op, props),
-            }
-        }
+        self.run_ops(ops);
+        self.run_ops(map_ops);
         for (node, key, v) in values {
             self.set_param(&node, &key, v, "link value");
         }
@@ -7501,6 +7491,27 @@ mod midi_tests {
         h.app.run("binding.add", json!({ "control": { "Key": "X" }, "target": "Blackout", "behavior": "Toggle" }));
         h.key(Key::X);
         assert!(!h.app.live.as_ref().unwrap().blackout);
+    }
+
+    #[test]
+    fn a_stopped_loop_gives_the_macro_its_own_value_back() {
+        let Some(engine) = super::test_engine() else { return };
+        let mut h = Ui::new();
+        let scene = h.app.session.active().unwrap().id.clone();
+        h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
+        super::until_scene(&mut h, "the scene live", &scene, |h| &h.app, Ui::frame);
+        let own = h.app.session.active().unwrap().macros[0].value;
+        // a bar recorded with the macro at 0.9, then left at its own value: the loop plays 0.9
+        let mut playing = crate::looper::Loop::new(1, 0.0, 0.9);
+        assert!(playing.step(0.9, 4.0 - 1e-9) && playing.step(own, 4.0));
+        let key = (scene.clone(), 0);
+        h.app.live.as_mut().unwrap().loops.insert(key.clone(), playing);
+        let sent = |h: &Ui| h.app.live.as_ref().unwrap().sent_macros(&scene).unwrap()[0];
+        h.frame(Vec::new());
+        assert_eq!(sent(&h), 0.9, "moved with no edit");
+        h.app.live.as_mut().unwrap().loops.remove(&key);
+        h.frame(Vec::new());
+        assert_eq!(sent(&h), own, "stopped with no edit");
     }
 
     #[test]

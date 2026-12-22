@@ -835,7 +835,8 @@ impl App {
 
     /// Every 60 s, snapshot unsaved work for crash recovery (nothing unsaved, nothing to snapshot).
     /// Work still waiting for "restore?" has a file of its own, so this never waits for the answer.
-    /// Written (and synced) on a thread of its own, one at a time: a slow disk never stalls a frame.
+    /// Put in text, written and synced on a thread of its own, one at a time: neither a big project
+    /// nor a slow disk stalls a frame.
     pub fn autosave(&mut self, now: f64) {
         if let Some(Ok(written)) = self.autosaving.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
             self.autosaving = None;
@@ -847,11 +848,12 @@ impl App {
         self.last_autosave = now;
         if self.dirty() && self.session.project != self.autosaved {
             let project = self.session.project.clone();
-            match data_file(&own_autosave()).ok_or_else(|| tr!("no folder for Velo's data").to_string()).and_then(|path| Ok((path, to_ron(&project)?))) {
-                Ok((path, text)) => {
+            match data_file(&own_autosave()).ok_or_else(|| tr!("no folder for Velo's data").to_string()) {
+                Ok(path) => {
                     let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
-                        let _ = tx.send((project, write_file(&path, text.as_bytes())));
+                        let written = write_ron(&path, &project);
+                        let _ = tx.send((project, written));
                     });
                     self.autosaving = Some(rx);
                 }

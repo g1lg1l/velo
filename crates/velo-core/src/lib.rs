@@ -770,15 +770,16 @@ pub const BLEND: &str = "velo.blend";
 /// input, never fewer than are wired; any other kind all it has.
 pub fn inputs_shown(scene: &Scene, n: &Node) -> usize {
     let Some(k) = node_kind(&n.kind) else { return 0 };
-    let wired = scene.edges.iter().filter(|e| e.to.0 == n.id).map(|e| usize::from(e.to.1) + 1).max().unwrap_or(0);
+    // (only the kinds that ask look through the wires: this runs for every card, several times a frame)
+    let wired = || scene.edges.iter().filter(|e| e.to.0 == n.id).map(|e| usize::from(e.to.1) + 1).max().unwrap_or(0);
     let param = match n.kind.as_str() {
         BLEND => "inputs",
         SWITCH => "count",
-        SHADER_FX => return code_inputs(n.code.as_deref()).max(wired).clamp(1, k.inputs.len()),
+        SHADER_FX => return code_inputs(n.code.as_deref()).max(wired()).clamp(1, k.inputs.len()),
         _ => return k.inputs.len(),
     };
     let asked = n.params.get(param).map_or(2, |v| v[0].round().max(0.0) as usize);
-    asked.max(wired).clamp(2, k.inputs.len())
+    asked.max(wired()).clamp(2, k.inputs.len())
 }
 
 /// How many inputs a shader's /*{ JSON }*/ header declares (0 if it has no header to read).
@@ -1440,6 +1441,16 @@ impl Session {
     /// The scene being edited, if it (still) exists.
     pub fn active(&self) -> Option<&Scene> {
         self.project.scene(self.active_scene.as_deref()?)
+    }
+
+    /// [`Self::active`] to hold on to: a scene is only shared, not copied (the shared signal
+    /// graph is, as the project holds it whole).
+    pub fn active_shared(&self) -> Option<Arc<Scene>> {
+        let id = self.active_scene.as_deref()?;
+        if id == SHARED {
+            return Some(Arc::new(self.project.shared.clone()));
+        }
+        self.project.scenes.iter().find(|s| s.id == id).cloned()
     }
 
     /// Runs an operator by id with JSON props.

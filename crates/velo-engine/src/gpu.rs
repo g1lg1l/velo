@@ -494,7 +494,7 @@ pub struct Runner {
     frame: u64,
     /// What draws a history's frames, when a node keeps one.
     record: Option<Program>,
-    /// What [`Runner::set_file`] binds again: the sampler, and black for an input with nothing.
+    /// What [`Runner::set_playing`] binds again: the sampler, and black for an input with nothing.
     sampler: wgpu::Sampler,
     black: wgpu::TextureView,
 }
@@ -717,14 +717,6 @@ impl Runner {
         })
     }
 
-    /// The file `node` reads as its first input from the next frame on (a Media List's slot
-    /// taking its next file), or none: what's wired there, else black.
-    /// ponytail: only a node that reads nothing but its inputs (an Image node); one with buffers,
-    /// feedback, the wave, a history or particles keeps what it was built with
-    pub fn set_file(&mut self, device: &wgpu::Device, programs: &[Program], node: usize, file: Option<&wgpu::TextureView>) {
-        self.set_file_planes(device, programs, node, file, None);
-    }
-
     pub(crate) fn set_playing(&mut self, device: &wgpu::Device, programs: &[Program], node: usize, playing: Option<&crate::media::Playing>) {
         let colour = playing.map(|p| p.texture.create_view(&Default::default()));
         let alpha = playing.and_then(|p| p.alpha.as_ref()).map(|t| t.create_view(&Default::default()));
@@ -735,6 +727,10 @@ impl Runner {
         self.set_file_planes(device, programs, node, colour.as_ref(), alpha.as_ref());
     }
 
+    /// The file `node` reads as its first input from the next frame on (a Media List's slot
+    /// taking its next file), or none: what's wired there, else black.
+    /// ponytail: only a node that reads nothing but its inputs (an Image node); one with buffers,
+    /// feedback, the wave, a history or particles keeps what it was built with
     fn set_file_planes(&mut self, device: &wgpu::Device, programs: &[Program], node: usize, file: Option<&wgpu::TextureView>, alpha: Option<&wgpu::TextureView>) {
         let n = &self.nodes[node];
         let program = &programs[n.program];

@@ -510,12 +510,17 @@ impl Live {
         let beats = self.beats();
         self.loops.retain(|(id, i), l| project.scene(id).is_some_and(|s| l.step(s.macros[*i].value, beats)));
         if !self.loops.is_empty() {
-            ctx.request_repaint();
+            // (not `kit::animate`: behind another app, a loop on air keeps its steps)
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
-        // (a looping macro or a morph moves its values with no edit)
-        let still = self.loops.is_empty() && morph.is_none();
-        for slot in self.slots.iter_mut().filter(|s| !still || s.seen != Some(revision)) {
+        for slot in &mut self.slots {
             let Some(scene) = project.scene(&slot.scene) else { continue };
+            // a looping macro or a morph moves its scene's values with no edit, and a loop just
+            // stopped gives the macro its own value back
+            let moving = self.loops.keys().any(|(id, _)| *id == scene.id) || morph.as_ref().is_some_and(|(id, _)| *id == scene.id) || slot.macros != Some(scene.macros.each_ref().map(|m| m.value));
+            if slot.seen == Some(revision) && !moving {
+                continue;
+            }
             slot.seen = Some(revision);
             // the macros: what they drive first (a node they let go of gets its values again
             // below), then where they are, or a morph to there
@@ -757,6 +762,12 @@ impl Live {
     /// A scene's picture as it last went out while it was edited (its card's), if it has been.
     pub fn shot(&self, scene: &str) -> Option<egui::TextureId> {
         self.shots.get(scene).map(egui::TextureHandle::id)
+    }
+
+    /// Where the engine was last told a scene's macros are.
+    #[cfg(test)]
+    pub fn sent_macros(&self, scene: &str) -> Option<[f32; velo_core::MACROS]> {
+        self.slots.iter().find(|s| s.scene == scene)?.macros
     }
 
     /// A Mapping node's corners shown on the outputs while they are placed there (None: as the

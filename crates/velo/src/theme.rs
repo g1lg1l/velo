@@ -535,6 +535,17 @@ mod tests {
     }
 
     #[test]
+    fn every_icon_is_in_the_bundled_font() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        let points: Vec<char> = include_str!("icons.rs").split("\\u{").skip(1).filter_map(|s| char::from_u32(u32::from_str_radix(s.split_once('}')?.0, 16).ok()?)).collect();
+        assert!(points.len() > 100, "the table reads: {}", points.len());
+        let missing: Vec<_> = points.into_iter().filter(|c| !ctx.fonts_mut(|f| f.has_glyph(&FontId::proportional(14.0), *c))).collect();
+        assert!(missing.is_empty(), "add them in scripts/fonts.py and run it: {missing:?}");
+    }
+
+    #[test]
     fn the_theme_holds_whichever_mode_the_os_is_in() {
         let ctx = egui::Context::default();
         Theme::dark().apply(&ctx);

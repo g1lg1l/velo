@@ -1116,6 +1116,17 @@ impl App {
         }
     }
 
+    /// What a frame's widgets asked for, in order: each an operator, its props and, for a drag,
+    /// the key that keeps it one undo step.
+    fn run_ops(&mut self, ops: Vec<(&'static str, Value, Option<impl AsRef<str>>)>) {
+        for (op, props, key) in ops {
+            match key {
+                Some(key) => self.run_merge(op, props, key.as_ref()),
+                None => self.run(op, props),
+            }
+        }
+    }
+
     /// A toast. Operators' errors arrive in English: they're shown in the interface
     /// language when the catalog has them.
     fn say(&mut self, tone: Tone, msg: impl Into<String>) {
@@ -2472,7 +2483,7 @@ impl App {
     /// head is the source moving live (dragged onto a slider, it maps it; its + picks a
     /// parameter for it); under it, a bar for each parameter it moves, as long as the amount.
     fn modulation_lanes(&mut self, ui: &mut egui::Ui, t: &Theme, count: usize, stacked: bool) -> f32 {
-        let Some(scene) = self.session.active() else { return 0.0 };
+        let Some(scene) = self.session.active_shared() else { return 0.0 };
         // what's on show, taken out of the scene first: the lanes change it as they're drawn
         struct Route {
             node: String,
@@ -2485,7 +2496,7 @@ impl App {
                 let at = lanes.iter().position(|(s, _)| s.key == m.source).unwrap_or_else(|| {
                     // a signal node's output: no source of the deck's, a lane all the same
                     let level = self.live.as_ref().map_or(0.0, |l| l.level(&m.source));
-                    lanes.push((Source { key: m.source.clone(), name: mapping_source(&self.session.project, scene, &m.source), level, kind: widgets::Meter::Level, group: 5 }, Vec::new()));
+                    lanes.push((Source { key: m.source.clone(), name: mapping_source(&self.session.project, &scene, &m.source), level, kind: widgets::Meter::Level, group: 5 }, Vec::new()));
                     lanes.len() - 1
                 });
                 lanes[at].1.push(Route { node: n.id.clone(), target: format!("{} · {}", n.name, param_name(n, &m.param)), mapping: m.clone() });
@@ -2493,7 +2504,8 @@ impl App {
         }
         // the ones in use first, each kind in its place among them
         lanes.sort_by_key(|(_, routes)| routes.is_empty());
-        let params: Vec<Mappable> = scene.nodes.iter().map(|n| (n.id.clone(), n.name.clone(), canvas::mappable(n))).filter(|(_, _, params)| !params.is_empty()).collect();
+        // (asked for by an open menu only)
+        let params = || -> Vec<Mappable> { scene.nodes.iter().map(|n| (n.id.clone(), n.name.clone(), canvas::mappable(n))).filter(|(_, _, params)| !params.is_empty()).collect() };
         let every: Vec<(String, String)> = lanes.iter().map(|(s, _)| (s.key.clone(), s.name.clone())).collect();
         let mut ops = Vec::new();
         let mut close = false;
@@ -2508,7 +2520,7 @@ impl App {
             ui.set_width(width);
             Self::deck_head(ui, t, icons::PATH, tr!("MODULATIONS"), tr!("What the music moves: drag a source onto any slider, or use + on a source"), |ui| {
                 let add = kit::button(ui, t, Some(icons::PLUS), tr!("Connect"), false);
-                kit::menu(t, &add).show(|ui| connect_menu(ui, &params, &every, &mut ops));
+                kit::menu(t, &add).show(|ui| connect_menu(ui, &params(), &every, &mut ops));
             });
             if active.is_empty() {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -2526,7 +2538,7 @@ impl App {
                                 ui.set_width(width);
                                 ui.set_height(body - 2.0 * inset);
                                 ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-                                lane_head(ui, t, source, width, &params, &mut ops);
+                                lane_head(ui, t, source, width, params, &mut ops);
                                 ui.horizontal_top(|ui| {
                                     for pair in routes.chunks(2) {
                                         ui.vertical(|ui| {
@@ -2577,18 +2589,13 @@ impl App {
                         ui.spacing_mut().item_spacing.y = between;
                         ui.add_space((body - 2.0 * widgets::STRIP_H - between) / 2.0 - between);
                         for (source, _) in pair {
-                            ui.push_id(&source.key, |ui| lane_head(ui, t, source, LANE_IDLE, &params, &mut ops));
+                            ui.push_id(&source.key, |ui| lane_head(ui, t, source, LANE_IDLE, params, &mut ops));
                         }
                     });
                 }
             });
         });
-        for (op, props, merge) in ops {
-            match merge {
-                Some(key) => self.run_merge(op, props, &key),
-                None => self.run(op, props),
-            }
-        }
+        self.run_ops(ops);
         if close {
             self.session.close_merge();
         }
@@ -3404,7 +3411,7 @@ impl App {
     /// cells (each with the picture of the input that fills it), and the picked cell's input,
     /// fit and corners.
     fn grid_section(&mut self, ui: &mut egui::Ui, t: &Theme, node: &str, first: bool) {
-        let Some(scene) = self.session.active().cloned() else { return };
+        let Some(scene) = self.session.active_shared() else { return };
         let Some(n) = scene.node(node).cloned() else { return };
         let get = |id: &str| n.params.get(id).copied();
         let (cols, rows) = (get("columns").map_or(2, |v| v[0].round() as u32).clamp(1, 4), get("rows").map_or(2, |v| v[0].round() as u32).clamp(1, 4));
@@ -4395,7 +4402,7 @@ impl App {
     /// What a signal node's outputs move, each mapping with its settings as the moved
     /// parameter's badge has them: changed from either end.
     fn signal_links(&mut self, ui: &mut egui::Ui, t: &Theme, node: &str) {
-        let Some(scene) = self.session.active().cloned() else { return };
+        let Some(scene) = self.session.active_shared() else { return };
         let Some(outputs) = scene.node(node).and_then(|n| node_kind(&n.kind)).map(|k| k.outputs) else { return };
         // what it moves: in its scene; a shared signal's, in every scene (named with its scene)
         let shared = scene.id == velo_core::SHARED;
@@ -4462,12 +4469,7 @@ impl App {
                 }
             }
         });
-        for (op, props, merge) in ops {
-            match merge {
-                Some(key) => self.run_merge(op, props, &key),
-                None => self.run(op, props),
-            }
-        }
+        self.run_ops(ops);
         if close {
             self.session.close_merge();
         }
@@ -4511,7 +4513,7 @@ impl App {
         let level = |source: &str| self.live.as_ref().map_or(0.0, |l| l.level(source));
         let modulated = if mappings.is_empty() { None } else { self.live.as_ref().and_then(|l| l.modulated(node)) };
         // the scene's macros (a driven slider shows its macro's doing) and what MIDI drives
-        let Some(scene) = self.session.active().cloned() else { return };
+        let Some(scene) = self.session.active_shared() else { return };
         let names: Vec<String> = scene.macros.iter().enumerate().map(|(i, m)| midi::macro_name(m, i)).collect();
         let (learn_on, waiting) = (self.learn.on, self.learn.target.clone());
         // an empty macro waiting for a value: the first one touched is given to it
@@ -4899,13 +4901,10 @@ impl App {
         for (key, v) in slides {
             self.set_param(node, &key, v, &format!("param {node} {key}"));
         }
-        for (op, mut props, merge) in maps_ops {
-            props["scene"] = json!(scene.id);
-            match merge {
-                Some(key) => self.run_merge(op, props, &key),
-                None => self.run(op, props),
-            }
+        for op in &mut maps_ops {
+            op.1["scene"] = json!(scene.id);
         }
+        self.run_ops(maps_ops);
         if let Some((i, param)) = assigned {
             self.assigning = None;
             self.say(Tone::Done, tr!("{} drives {} now: turn it", names[i], param));
@@ -5010,7 +5009,7 @@ type Mappable = (String, String, Vec<(String, String)>);
 
 /// A lane's head: the source moving live, and its own + (the parameter is all there is to
 /// choose there).
-fn lane_head(ui: &mut egui::Ui, t: &Theme, source: &Source, width: f32, params: &[Mappable], ops: &mut Vec<(&'static str, Value, Option<String>)>) {
+fn lane_head(ui: &mut egui::Ui, t: &Theme, source: &Source, width: f32, params: impl FnOnce() -> Vec<Mappable>, ops: &mut Vec<(&'static str, Value, Option<String>)>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         let what = tr!("{}: drag it onto any slider and the music moves it", source.name);
@@ -5020,7 +5019,7 @@ fn lane_head(ui: &mut egui::Ui, t: &Theme, source: &Source, width: f32, params: 
         add.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
         kit::icon_at(ui.painter(), plus.center(), icons::PLUS, 12.0, Theme::mix(t.fg_muted, t.fg_text, kit::hover(ui, t, &add)));
         let add = add.on_hover_text(label.as_str()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        kit::menu(t, &add).show(|ui| connect_menu(ui, params, std::slice::from_ref(&(source.key.clone(), source.name.clone())), ops));
+        kit::menu(t, &add).show(|ui| connect_menu(ui, &params(), std::slice::from_ref(&(source.key.clone(), source.name.clone())), ops));
     });
 }
 

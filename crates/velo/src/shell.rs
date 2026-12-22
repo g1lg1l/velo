@@ -687,9 +687,7 @@ impl App {
         if r.clicked() {
             self.command("stage.learn");
         }
-        let ports = self.midi.ports();
-        let bindings = self.session.project.bindings.clone();
-        let names: Vec<String> = bindings.iter().map(|b| self.target_name(&b.target)).collect();
+        let bindings = &self.session.project.bindings;
         let (mut remove, mut any_port, mut behave) = (None, None, None);
         let (learning, mut learn) = (self.learn.on, false);
         // a header, the ports, the bindings, what the keys do: the dropdowns' layout
@@ -704,6 +702,7 @@ impl App {
                 });
             });
             kit::menu_line(ui, t);
+            let ports = self.midi.ports();
             egui::Frame::new().inner_margin(pad).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 kit::heading(ui, t, icons::PLUGS, tr!("PORTS"));
@@ -721,7 +720,7 @@ impl App {
                     if bindings.is_empty() {
                         kit::hint(ui, t, tr!("Nothing bound yet. Press L, click a control, then move a knob, hit a pad or press a key."));
                     }
-                    for (i, (b, name)) in bindings.iter().zip(&names).enumerate() {
+                    for (i, b) in bindings.iter().enumerate() {
                         // a key or an OSC address has no channel or port
                         let midi = match &b.control {
                             Control::Midi { port, channel, .. } => Some((port, channel)),
@@ -758,7 +757,7 @@ impl App {
                                 }
                             });
                         });
-                        ui.add(egui::Label::new(RichText::new(format!("→ {name}")).color(t.fg_text)).truncate());
+                        ui.add(egui::Label::new(RichText::new(format!("→ {}", self.target_name(&b.target))).color(t.fg_text)).truncate());
                         if i + 1 < bindings.len() {
                             ui.add_space(t.gap);
                         }
@@ -767,17 +766,19 @@ impl App {
             });
             kit::menu_footer(ui, t, tr!("L: click a control, then move a knob, hit a pad or press a key"));
         });
+        let behaved = behave.and_then(|(i, behavior)| Some((bindings.get(i)?.clone(), behavior)));
+        let anywhere = any_port.and_then(|i: usize| bindings.get(i).cloned());
         if learn {
             self.command("stage.learn");
         }
         if let Some(i) = remove {
             self.run("binding.remove", json!({ "index": i }));
         }
-        if let Some((mut b, behavior)) = behave.and_then(|(i, behavior)| Some((bindings.get(i)?.clone(), behavior))) {
+        if let Some((mut b, behavior)) = behaved {
             b.behavior = behavior;
             self.run("binding.add", json!(b));
         }
-        if let Some(mut b) = any_port.and_then(|i| bindings.get(i).cloned())
+        if let Some(mut b) = anywhere
             && let Control::Midi { port, .. } = &mut b.control
         {
             *port = None;
@@ -1461,7 +1462,7 @@ impl App {
             waves.paint(ui.painter(), rect, pointer, click, now, t.fg_muted.gamma_multiply(0.35), t.accent, self.settings.reduce_motion);
             ctx.data_mut(|d| d.insert_temp(looked.with("waves"), waves));
             if !self.settings.reduce_motion {
-                ctx.request_repaint();
+                kit::animate(ctx);
             }
             let width = (rect.width() - 48.0).min(784.0);
             let column = egui::Rect::from_min_size(pos2(rect.center().x - width / 2.0, rect.top() + (rect.height() * 0.12).max(24.0)), vec2(width, rect.height() * 0.88 - 24.0));
