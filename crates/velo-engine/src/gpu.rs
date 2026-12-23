@@ -1904,10 +1904,7 @@ fn main_image(uv: vec2f, px: vec2f) -> vec4f {
 
     #[test]
     fn hap_movies_play_their_frames_on_the_gpu() {
-        let Some((device, queue)) = crate::test_gpu().filter(|(d, _)| d.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)) else {
-            eprintln!("no GPU adapter with BC textures here: skipped");
-            return;
-        };
+        crate::gpu_or_skip!(Some((device, queue)) = crate::test_gpu().filter(|(d, _)| d.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)));
         let names = ["hap1.mov", "hap5-chunks.mov", "hapq-none.mov", "hapa-matte.mov", "hapm-alpha.mov"];
         for name in names.into_iter().chain(cfg!(any(target_os = "macos", windows)).then_some("h264.mp4")) {
             let media = std::sync::Arc::new(crate::media::Media::load(&crate::hap::tests::fixture(name)).unwrap());
