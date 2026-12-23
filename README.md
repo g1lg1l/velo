@@ -15,7 +15,7 @@ Live visuals played by the music, for VJs, DJs and anyone with a projector.
 
 [**Download**](https://github.com/g1lg1l/velo/releases/latest) · [Features](#features) · [Five minutes](#five-minutes) · [Guide](https://g1lg1l.github.io/velo/) · [FAQ](#faq) · [Build](#build-from-source)
 
-<img src="docs/screenshots/demo.png" width="100%" alt="Velo playing its demo: the Audio In card with its cassette and level graphs, wired into the Velo shader and the Output; below, the picture itself, V-shaped beams of light in smoke; the deck of macros and sources along the bottom">
+<img src="docs/screenshots/demo.png" width="100%" alt="Velo playing its demo: the Audio In card with its level, tempo and band graphs, wired into the Velo shader and the Output; in the preview, the picture itself, V-shaped beams of light in smoke; the scene's macros along the bottom">
 
 [**▶ Watch Velo used, in eighty seconds**](https://g1lg1l.github.io/velo/velo.mp4)
 
@@ -46,15 +46,21 @@ Live visuals played by the music, for VJs, DJs and anyone with a projector.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/patch.png" alt="Signal cards on the canvas: the Audio In with its cassette and a graph per band, wired into a Kick, a Pulse envelope, an Energy follower, a sequencer and a counter, each drawing what goes in and out"><br><sub><b>Signals.</b> Every card says what it does and draws what goes in and out.</sub></td>
+<td colspan="2"><img src="docs/screenshots/timeline.png" alt="The Timeline: scenes as blocks with their pictures on a ruler of bars, a loop over three of them, the macros' lines and the track's wave under them with its intro, build, drop and break; above, the scenes to drag in, the picture on air and the block picked"><br><sub><b>The Timeline.</b> Scenes in order over your own track, on the beat, and out as a movie.</sub></td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/screenshots/live.png" alt="The Live view: the picture on air with Freeze and Blackout, the next scene with its transition, a fader, Cut and Take; the scenes as large pads, the layers under them, and the macros and the autopilot along the bottom"><br><sub><b>Live.</b> What's on air, what's next, and every scene a pad.</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/patch.png" alt="Signal cards on the canvas: the Audio In with a graph per band, wired into a Kick, a Pulse envelope, an Energy follower, a sequencer and a counter, each drawing what goes in and out"><br><sub><b>Signals.</b> Every card says what it does and draws what goes in and out.</sub></td>
 <td width="50%"><img src="docs/screenshots/node-menu.png" alt="The node menu: a search box, a tab per group and each node with its icon and a line on what it does"><br><sub><b>The node menu.</b> Every node, one key away.</sub></td>
 </tr>
 <tr>
 <td width="50%"><img src="docs/screenshots/mapping.png" alt="A mapping's popover: Audio In's kick moving Kaleido's zoom, with its amount, an envelope drawing the attack and release, and an invert key"><br><sub><b>A mapping.</b> The kick moves Kaleido's zoom, with its own envelope.</sub></td>
-<td width="50%"><img src="docs/screenshots/ai-panel.png" alt="The AI panel beside the canvas: an empty chat with three example prompts, Codex ready, and a picture attached as a reference"><br><sub><b>The AI panel.</b> Describe a visual, attach a picture, pick who answers.</sub></td>
+<td width="50%"><img src="docs/screenshots/ai-panel.png" alt="The AI panel beside the canvas: an empty chat with three example prompts, Codex signed in, and a picture attached as a reference"><br><sub><b>The AI panel.</b> Describe a visual, attach a picture, pick who answers.</sub></td>
 </tr>
 <tr>
-<td colspan="2"><img src="docs/screenshots/deck.png" alt="The deck: variations A to H, eight macros with their controller badges, and the sources as segment meters with keycap hits for kick, snare and hat"><br><sub><b>The deck.</b> Variations, eight macros and every source, live.</sub></td>
+<td colspan="2"><img src="docs/screenshots/deck.png" alt="The deck: variations A to H, eight macros, four of them named with their controller's badges, and the Modulations tab beside them"><br><sub><b>The deck.</b> Variations and eight macros, with what the music moves one tab away.</sub></td>
 </tr>
 <tr>
 <td colspan="2"><img src="docs/screenshots/settings.png" alt="Preferences on the Performance page: a search box over the pages, then switches for background, cable and interface effects, reduce motion, half-resolution Blur and adaptive node FPS"><br><sub><b>Preferences.</b> Search every setting; turn effects off for a lighter Velo.</sub></td>
@@ -73,7 +79,7 @@ Get it from the **[latest release](https://github.com/g1lg1l/velo/releases/lates
 
 1. **Play some music.** Velo hears what the computer plays, no cables.
 2. **Press `Tab`** on the canvas and pick a visual: type a few letters, then Enter.
-3. **Drag Kick** from the sources onto any slider: now the kick moves it.
+3. **Open Modulations** at the bottom and drag **Kick** onto any slider: now the kick moves it.
 4. **Output → a display:** it goes fullscreen there. `B` blacks it out, `F` freezes it.
 
 The full guide is on the **[website](https://g1lg1l.github.io/velo/)**.

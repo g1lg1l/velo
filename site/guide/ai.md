@@ -10,7 +10,7 @@ There are two ways to bring an AI in, and they don't depend on each other:
 In the AI panel, **How to connect an AI…** shows both with the paths of your own install, ready to copy.
 
 <figure>
-  <img src="/shots/ai.webp" alt="The AI panel: asked for a purple tunnel that pulses on the kick, with neon rings, the AI built it from Velo's own nodes in 35 steps" />
+  <img src="/shots/ai.webp" alt="The AI panel: asked for a purple tunnel that pulses on the kick, with neon rings, the AI built it from Velo's own nodes in 68 steps" />
   <figcaption>Asked for a purple tunnel that pulses on the kick, with neon rings.</figcaption>
 </figure>
 

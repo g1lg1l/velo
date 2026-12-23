@@ -79,6 +79,11 @@ The autopilot skips scenes marked **HEAVY HERE**, unless every scene it could tu
 
 The **Timeline** tab, in the top bar beside Live, plays your scenes in an order you choose, on the beat, and can turn them into a movie.
 
+<figure>
+  <img src="/shots/timeline.jpg" alt="The Timeline: scenes as blocks with their pictures on a ruler of bars, a loop over three of them, the macros' lines, and the track's wave with its intro, build, drop and break; above, the scenes to drag in, the picture on air and the settings of the block picked" />
+  <figcaption>A show on its track: the loop plays three blocks three times, and the block picked is set on the right.</figcaption>
+</figure>
+
 - **Build it:** drag scenes onto it from the list, or press **+**. Drag a block to move it, its right edge to stretch it. Cut, double or remove the one you picked with the keys in the bar (or <kbd>Ctrl</kbd> <kbd>D</kbd> and <kbd>Del</kbd>).
 - **Set a block:** click it, and the panel on the right shows it. Choose how long it stays (1 to 64 bars, or **Until the drop**) and where its macros go: left as they are, where the knobs are now, one of the scene's variations, or values you set one by one. With **Glide** they travel there over the block instead of all at once.
 - **Repeat a part:** drag in the lane under the ruler, over the blocks to repeat, and click it to set how many times they play before the timeline goes on.

@@ -26,6 +26,11 @@ Drag the floating preview to move it. Drag its lower left corner to resize it, o
 
 Choose a workspace in the top bar. **Studio** keeps your canvas, editor selection and panels. **Live** is for playing: what's on air, what's next, and the scenes as large pads. **Timeline** lays the show out in time (see [Scenes](/guide/scenes#the-timeline)). Switching workspaces keeps the current scene on air.
 
+<figure>
+  <img src="/shots/live.jpg" alt="The Live view: the picture on air with Freeze and Blackout, the next scene with its transition, a fader, Cut and Take; the scenes as large pads, the layers under them, and the macros and the autopilot along the bottom" />
+  <figcaption>Live: Velo is on air, Tunnel is next, and two layers are on.</figcaption>
+</figure>
+
 In Live, the large monitor shows the output including layers. Under it, **Next** previews the next scene on its own. By default, the preview follows project order, skipping layers and the silence scene. Click the eye on a scene to prepare it without changing the output. Clicking the scene itself launches it with its own transition and timing.
 
 Use the controls beside and below the preview to bring it on air.

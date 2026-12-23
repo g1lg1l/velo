@@ -7,7 +7,7 @@ Open **Scene** in the bottom deck (<kbd>Ctrl</kbd> <kbd>J</kbd> shows or hides i
 Switch to **Modulations** to see how signals move parameters. The number on the tab counts the scene's connections. Drag the amount to adjust the strength or reverse its direction. Click a connection to edit its envelope or remove it. Choose **Connect** to pick a node, a parameter and a signal, or drag a source from the meters onto a slider in the inspector.
 
 <figure>
-  <img src="/shots/macros.jpg" alt="The deck: variations A to H, eight macros named Zoom, Hue, Spin, Trails and more with their controller badges, and the sources as meters and pads" />
+  <img src="/shots/macros.jpg" alt="The deck: variations A to H, macros named Zoom, Hue, Spin and Trails with their controller badges, and MIDI learn waiting for a knob" />
   <figcaption>Named macros with their MIDI badges, and variations A, B and C stored.</figcaption>
 </figure>
 

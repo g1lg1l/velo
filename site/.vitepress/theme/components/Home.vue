@@ -114,7 +114,9 @@ const stats = [
 ]
 
 const shots = [
-  { src: '/shots/demo.jpg', title: 'The demo', alt: 'The Velo scene live: Audio In’s bands moving a V Beams shader, the preview, the inspector and the deck of macros and sources.' },
+  { src: '/shots/demo.jpg', title: 'The demo', alt: 'The Velo scene live: Audio In’s bands moving a V Beams shader, the preview, the inspector and the scene’s macros.' },
+  { src: '/shots/timeline.jpg', title: 'The Timeline', alt: 'Scenes as blocks over a track, with its drops and breaks marked, their macros and a loop; it goes out as a movie too.' },
+  { src: '/shots/live.jpg', title: 'Live', alt: 'What’s on air, what’s next with its fader, Cut and Take, and every scene as a large pad over the layers.' },
   { src: '/shots/menu.jpg', title: 'The node menu', alt: 'Tab opens every node with its icon and a line on what it does, a tab per group.' },
   { src: '/shots/shared.jpg', title: 'Shared signals', alt: 'One signal graph for the whole show: a kick and an energy built once, mapped by every scene.' },
   { src: '/shots/linked.jpg', title: 'A shared signal in a scene', alt: 'A shared signal on a scene’s canvas as a linked card, its cable to the Kaleido it moves, its settings locked in the inspector until Edit here is on.' },
@@ -131,7 +133,7 @@ const shots = [
 const steps = [
   { n: '01', title: 'Play some music', text: 'Velo hears what the computer plays. No cables, no setup.' },
   { n: '02', title: 'Press Tab', text: 'On the canvas, pick a visual: type a few letters, then Enter.' },
-  { n: '03', title: 'Drag Kick onto a slider', text: 'From the sources at the bottom. Now the kick moves it.' },
+  { n: '03', title: 'Drag Kick onto a slider', text: 'Open Modulations at the bottom to find it. Now the kick moves it.' },
   { n: '04', title: 'Output → a display', text: 'It goes fullscreen there. B blacks it out, F freezes it.' },
 ]
 
@@ -166,7 +168,7 @@ onBeforeUnmount(() => seen?.disconnect())
       <div class="veil" />
       <div class="hero-inner">
         <a class="badge" :href="download">
-          <span class="badge-new">0.9 beta</span>
+          <span class="badge-new">0.10</span>
           <span>Windows and macOS<span class="badge-more"> · free and open source</span></span>
           <span class="badge-arrow">→</span>
         </a>
