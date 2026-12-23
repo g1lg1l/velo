@@ -1,4 +1,4 @@
-# The film on the site's home, played by scripts/reel.sh (crates/velo/src/reel.rs reads it):
+# A film of Velo, played by scripts/reel.sh (crates/velo/src/reel.rs reads it):
 # a step a line, `seconds what`. Points are the window's (1440 x 810).
 # move x y | click | rclick | down | up | key Name (key Cmd+J) | type words | scroll points
 # say a caption (say _words: low) | zoom x y times (the camera; zoom 720 405 1: all of it)

@@ -194,16 +194,6 @@ onBeforeUnmount(() => seen?.disconnect())
       <Marquee :items="presets" reverse :seconds="70" />
     </section>
 
-    <!-- the film: Velo used by its own script (scripts/reel.sh) -->
-    <section class="wrap section" data-reveal>
-      <div class="head">
-        <p class="eyebrow">Eighty seconds</p>
-        <h2>Tab, type, drag. It plays.</h2>
-        <p class="sub">A scene from nothing: an Audio In, a star with the bass wired to its size by hand, trails, a dark marble shader blended in. Then the output window, and the scene launched onto it.</p>
-      </div>
-      <video class="film" controls preload="none" playsinline :poster="withBase('/velo.jpg')" :src="withBase('/velo.mp4')" aria-label="Velo being used: a scene built from an Audio In, a star moved by the bass, a Kaleido, a Feedback and a Marble shader blended together, then launched onto the output window" />
-    </section>
-
     <!-- the patch -->
     <section class="wrap section" data-reveal>
       <div class="head">
@@ -489,15 +479,6 @@ onBeforeUnmount(() => seen?.disconnect())
 }
 
 /* section heads */
-.film {
-  display: block;
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: #0b0d0f;
-}
-
 .head {
   max-width: 720px;
   margin: 0 auto 48px;

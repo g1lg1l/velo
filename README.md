@@ -17,8 +17,6 @@ Live visuals played by the music, for VJs, DJs and anyone with a projector.
 
 <img src="docs/screenshots/demo.png" width="100%" alt="Velo playing its demo: the Audio In card with its level, tempo and band graphs, wired into the Velo shader and the Output; in the preview, the picture itself, V-shaped beams of light in smoke; the scene's macros along the bottom">
 
-[**▶ Watch Velo used, in eighty seconds**](https://g1lg1l.github.io/velo/velo.mp4)
-
 </div>
 
 ## Features

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# The film on the site's home (site/public/velo.mp4, and its poster): Velo used by its own
+# A film of Velo (and its poster): Velo used by its own
 # script, scripts/reel.txt, off-screen, the camera's moves made afterwards. Its sound is what
 # the app hears: the test loop, or a song of yours (the film is then yours to publish only if
 # the song is). Needs ffmpeg.
-#   scripts/reel.sh                                 the test loop, into site/public
+#   scripts/reel.sh                                 the test loop, into target
 #   OUT=film.mp4 scripts/reel.sh song.mp3 0 798     a song from 0:00; 798: the Output chip's x
 #                                                   with that song's name in the top bar
 set -euo pipefail
 cd "$(dirname "$0")/.."
 song="${1:-}"; from="${2:-0}"; output="${3:-670}"
-out="${OUT:-site/public/velo.mp4}"
+out="${OUT:-target/velo.mp4}"
 seconds=80
 cargo build -p velo
 tmp=$(mktemp -d)
