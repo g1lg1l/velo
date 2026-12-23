@@ -84,7 +84,7 @@ pub struct Launch { pub transition: Transition, pub duration: f32, pub quantize:
 
 The show's scenes as blocks played in order, laid out on a timeline in a tab of its own, **Timeline**, beside Live. It is a third order of the autopilot, beside in order and at random (its popover, Live's deck, or `Q`). In the model and in the operators it is the `sequence`.
 
-**The tab.** Above, the scenes to drag in (left out of a window under 860 points, where the scenes' track has a +), what's on air, and the inspector: what the block picked is set to, or the music with none picked. Below, across the window, the tracks, from top to bottom: the bar (play, back to the start, next block, hold, start over, Rec, the playhead's bar and time, cut, double and remove for the block picked, zoom out, in and fit, Export), a ruler in bars and in time, the loop, and three tracks: the scenes, their macros and the music. The top edge drags; a double click on it puts it back. It zooms from the whole timeline down to single beats, about the pointer (pinch, or Ctrl and scroll) or the playhead (the keys), and while it plays the view follows the playhead. Its height is kept with the preferences. Del removes the block picked, Cmd/Ctrl+D doubles it. Live has its play and Rec keys over the pads, with the block it's on.
+**The tab.** Above, the scenes to drag in (left out of a window under 860 points, where the scenes' track has a +), what's on air, and the inspector: what the block picked is set to, or the music with none picked. Below, across the window, the tracks, from top to bottom: the bar (play, back to the start, next block, hold, start over, Rec, the playhead's bar and time, cut, double and remove for the block picked, zoom out, in and fit, Export), a ruler in bars and in time, the loop, and three tracks: the scenes, their macros and the music. The top edge drags; a double click on it puts it back. It zooms from the whole timeline down to single beats, about the pointer (pinch, or Ctrl and scroll) or the playhead (the keys), and while it plays the view follows the playhead. Its height is kept with the preferences. Del removes the block picked, Cmd/Ctrl+D doubles it, a right click on any block does both, loops it or plays from it. Space plays and pauses, the left and right arrows move the playhead a bar, Home takes it to the start. The slope at the start of a block is its scene coming in: as long as its transition. Live has its play and Rec keys over the pads, with the block it's on.
 
 **A block** is a scene and:
 
@@ -122,7 +122,7 @@ The model is `Project.sequence`, set whole by one operator, `sequence.set`, whic
 | Gesture | Bindings |
 |---|---|
 | Launch scene n | Keys `1` to `9`; right-click a card, Launch; a MIDI note, CC or Program Change; a key bound to it |
-| Launch the selected scene | A tap of `Space` (a hold with a drag pans the canvas); the preview card's Launch; MIDI; a key bound to it |
+| Launch the selected scene | A tap of `Space` (a hold with a drag pans the canvas; in the Timeline tab it plays or pauses the timeline); the preview card's Launch; MIDI; a key bound to it |
 | Recall a variation | Click it on the deck; MIDI; a key bound to it |
 | Morph to a variation | Shift+click it (one bar) |
 

@@ -13,7 +13,7 @@ The keys you play with.
 | Key | Does |
 |---|---|
 | <kbd>1</kbd> to <kbd>9</kbd> | Launch scene 1 to 9 |
-| <kbd>Space</kbd> (tap) | Launch the selected scene |
+| <kbd>Space</kbd> (tap) | Launch the selected scene; in the Timeline tab, play or pause it |
 | <kbd>Q</kbd> | Play or pause the timeline |
 | <kbd>K</kbd> | Hold the timeline on its block, or let it go on |
 | <kbd>B</kbd> | Blackout |

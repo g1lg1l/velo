@@ -99,7 +99,10 @@ pub const COMMANDS: [Command; 71] = [
 /// Keys that aren't commands. Shown on the shortcut sheet after the commands.
 pub const FIXED: [(&str, &[(&str, &str)]); 3] = [
     ("Node canvas", &[("Esc", "Deselect"), ("Shift Click", "Add to the selection"), ("Double-click", "Rename a node, or add one"), ("Space Drag", "Pan (or middle-drag, or scroll)"), ("Cmd/Ctrl Scroll", "Zoom (or pinch)")]),
-    ("Timeline", &[("Del", "Remove the block picked"), ("Cmd/Ctrl D", "Double the block picked"), ("Cmd/Ctrl Scroll", "Zoom (or pinch)")]),
+    (
+        "Timeline",
+        &[("Space", "Play or pause"), ("Left Right", "Move the playhead a bar"), ("Home", "Back to the start"), ("Del", "Remove the block picked"), ("Cmd/Ctrl D", "Double the block picked"), ("Cmd/Ctrl Scroll", "Zoom (or pinch)")],
+    ),
     (
         "Keyboard control",
         &[("Esc", "Close a dialog"), ("Tab", "Next control (Shift: previous)"), ("Arrows", "Move between controls"), ("Enter", "Press / toggle"), ("Up Down", "Turn a focused knob (Shift: fine)"), ("Del", "Reset a focused knob")],
@@ -241,6 +244,7 @@ pub fn text(k: &KeyboardShortcut) -> String {
     let symbol = k.logical_key.symbol_or_name();
     let key = match k.logical_key {
         Key::Delete => "Del",
+        Key::Minus => "-",
         _ if symbol.is_ascii() => symbol,
         _ => k.logical_key.name(),
     };

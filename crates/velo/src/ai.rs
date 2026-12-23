@@ -48,7 +48,7 @@ impl Provider {
         match self {
             Provider::ClaudeCode => "Claude Code",
             Provider::Codex => "Codex",
-            Provider::Local => "Local or API model",
+            Provider::Local => tr!("Local or API model"),
         }
     }
 

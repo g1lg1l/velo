@@ -89,9 +89,9 @@ The **Timeline** tab, in the top bar beside Live, plays your scenes in an order 
 
 **More timelines.** The tabs over the tracks are timelines: one a song, one an act. **+** adds one; right-click a tab to rename, double, move or delete it. The key beside Hold says what happens at the end: start over, stop, or go on to the next timeline.
 
-Click the ruler to put the playhead somewhere. Pinch, or hold <kbd>Ctrl</kbd> and scroll, to zoom; the arrows key fits the whole timeline again. Drag the top edge of the tracks to make them taller.
+Click the ruler to put the playhead somewhere, or move it a bar at a time with <kbd>←</kbd> and <kbd>→</kbd>; <kbd>Home</kbd> takes it back to the start. Right-click a block to play from it, double it, loop it or remove it. Pinch, or hold <kbd>Ctrl</kbd> and scroll, to zoom; the arrows key fits the whole timeline again. Drag the top edge of the tracks to make them taller.
 
-Play and pause it with <kbd>Q</kbd>, from Live too, where its keys are over the scenes. You always lead: launch another scene and the timeline pauses, and <kbd>Q</kbd> picks up the block it was on. Over a track the music goes on instead, and your scene stays until the next block. <kbd>K</kbd> holds the current block for as long as you want.
+Play and pause it with <kbd>Space</kbd> in its tab, or with <kbd>Q</kbd> from anywhere: in Live, its keys are over the scenes. You always lead: launch another scene and the timeline pauses, and <kbd>Q</kbd> picks up the block it was on. Over a track the music goes on instead, and your scene stays until the next block. <kbd>K</kbd> holds the current block for as long as you want.
 
 The timeline is saved with the project; the track stays where it is on your disk, and Velo asks for it if it isn't there when you open the project. Playing it moves the macros for real, so the project shows as changed.
 

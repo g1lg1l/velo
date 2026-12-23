@@ -1554,8 +1554,11 @@ fn paint_rows(painter: &Painter, t: &Theme, r: Rect, zoom: f32, deck: f32, rows:
         // under the names, over the flat curves: what's wrong and where to fix it
         let width = panel.width() - 104.0 * zoom;
         let title = painter.layout(title.to_string(), font(13.0 * zoom), t.fg_text, width);
-        let hint = painter.layout(hint.to_string(), font(11.0 * zoom), t.fg_muted, width);
-        let gap = 4.0 * zoom;
+        let format = egui::TextFormat { font_id: font(11.0 * zoom), color: t.fg_muted, line_height: Some(15.0 * zoom), ..Default::default() };
+        let mut hint = egui::text::LayoutJob::single_section(hint.to_string(), format);
+        (hint.wrap.max_width, hint.halign) = (width, egui::Align::Center);
+        let hint = painter.layout_job(hint);
+        let gap = 2.0 * zoom;
         let size = vec2(title.size().x.max(hint.size().x), title.size().y + gap + hint.size().y);
         // (a little up: the demo beat's button goes under it)
         let block = Rect::from_center_size(silence_center(r, zoom, deck, rows.len()) - vec2(0., 16.) * zoom, size);
@@ -1583,9 +1586,8 @@ fn paint_rows(painter: &Painter, t: &Theme, r: Rect, zoom: f32, deck: f32, rows:
             }
         }
         painter.with_clip_rect(panel).add(Shape::mesh(mesh));
-        let (title_w, hint_w) = (title.size().x, hint.size().x);
-        painter.galley(pos2(block.center().x - title_w / 2.0, block.top()), title, t.fg_text);
-        painter.galley(pos2(block.center().x - hint_w / 2.0, block.bottom() - hint.size().y), hint, t.fg_muted);
+        painter.galley(pos2(block.center().x - title.size().x / 2.0, block.top()), title, t.fg_text);
+        painter.galley(pos2(block.center().x, block.bottom() - hint.size().y), hint, t.fg_muted);
     }
     badges
 }
@@ -2150,7 +2152,8 @@ impl Socket {
         rim
     }
 
-    fn paint(&self, painter: &Painter, t: &Theme, backdrop: Option<(egui::TextureId, Rect)>) {
+    /// `edge`: the colour of the card's border here, which the opening carries on.
+    fn paint(&self, painter: &Painter, t: &Theme, backdrop: Option<(egui::TextureId, Rect)>, edge: egui::Color32) {
         let mut rim = self.rim();
         let outward = vec2(if self.output { 1.0 } else { -1.0 }, 0.0);
         let mut cut = Mesh::default();
@@ -2189,7 +2192,7 @@ impl Socket {
             }
             Stroke::new(1.5, t.accent)
         } else {
-            Stroke::new(1.0, t.line)
+            Stroke::new(1.0, edge)
         };
         painter.add(Shape::line(rim, stroke));
         painter.circle_filled(self.at, 6.4 * self.scale, Theme::mix(t.bg_control, t.fg_muted, 0.23));
@@ -3490,6 +3493,7 @@ impl App {
                 shell,
             };
             let corner = paint_node(ui, &painter, &t, r, cam.zoom, look);
+            let edge = kit::lit_edge(ui, &t, shell);
             if !n.off && n.kind == velo_core::LFO {
                 paint_lfo(&painter, &t, r, cam.zoom, &velo_engine::signal::Lfo::from_params(|p| n.params.get(p).map(|v| v[0])), beats);
             } else if let (Some(list), Some(k)) = (&rows[i], kinds[i]) {
@@ -3592,14 +3596,15 @@ impl App {
                         }
                         close_merge |= resp.drag_stopped() || resp.clicked();
                         if resp.hovered() || resp.dragged() {
-                            let center = track.left_center() + vec2(track.width() * limits[j], 0.);
-                            painter.circle_filled(center, 4.5 * cam.zoom, t.fg_text);
-                            painter.circle_filled(center, 2. * cam.zoom, t.bg_field);
-                            let tip = format!("{label}  {:.0}%", limits[j] * 100.);
+                            // what's set in place of what comes in, then the handle over it
                             let line = Rect::from_center_size(track.center() - vec2(0., 10. * cam.zoom), vec2(track.width() + 2., 14. * cam.zoom));
                             painter.rect_filled(line, 0, t.bg_field);
-                            kit::fit_text(&painter, line.left_center(), Align2::LEFT_CENTER, &tip, font(10. * cam.zoom), t.fg_text, line.width());
-                            resp.on_hover_cursor(CursorIcon::ResizeHorizontal).on_hover_text(tip);
+                            let set = painter.text(line.right_center(), Align2::RIGHT_CENTER, format!("{:.0}%", limits[j] * 100.), mono(11. * cam.zoom), t.fg_text);
+                            kit::fit_text(&painter, line.left_center(), Align2::LEFT_CENTER, label, font(11. * cam.zoom), t.fg_text, set.left() - line.left() - 8. * cam.zoom);
+                            let center = track.left_center() + vec2(track.width() * limits[j], 0.);
+                            painter.circle_filled(center, 5. * cam.zoom, t.fg_text);
+                            painter.circle_filled(center, 2. * cam.zoom, t.bg_field);
+                            resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
                         }
                     }
                 }
@@ -3621,7 +3626,7 @@ impl App {
                     })
                     .collect();
                 paint_jacks(&painter, &t, strips[i], cam.zoom, &lines, slots[i], |at| {
-                    Socket { at, selected: selected.contains(n.id.as_str()), output: false, scale: cam.zoom * 0.85 }.paint(&painter, &t, backdrop);
+                    Socket { at, selected: selected.contains(n.id.as_str()), output: false, scale: cam.zoom * 0.85 }.paint(&painter, &t, backdrop, edge);
                 });
             }
             if n.off || no_signal {
@@ -3647,6 +3652,8 @@ impl App {
             if let Some(b) = power(i) {
                 paint_power(&painter, &t, b, cam.zoom, cat, n.off);
             }
+            // the ports go over the veil of a node that's off: their edge fades with its border
+            let edge = if n.off { Theme::mix(edge, t.bg_base, 0.55) } else { edge };
             for output in [false, true] {
                 for j in (0..count(i, output) as u8).filter(|&j| listed(i, j, output)) {
                     if cam.zoom < PORT_ZOOM && hot_port != Some((i, j, output)) {
@@ -3657,7 +3664,7 @@ impl App {
                     let pitch = if output && rows[i].is_some() { ROW_H } else { (r.height() / cam.zoom - HEADER_H - FOOTER_H) / (count(i, output) + 1) as f32 };
                     let scale = cam.zoom * (pitch / 24.0).min(1.0);
                     let socket = Socket { at: port(i, j, output), output, selected: selected.contains(n.id.as_str()), scale };
-                    socket.paint(&painter, &t, backdrop);
+                    socket.paint(&painter, &t, backdrop, edge);
                     // while a wire is dragged, every port it may go into shows it
                     if let Some(drag) = &st.drag
                         && seek == Some(output)
@@ -6776,6 +6783,35 @@ mod tests {
     }
 
     #[test]
+    fn a_ports_opening_catches_the_light_its_cards_border_does() {
+        let mut h = Harness::new();
+        let (dark, card) = (h.app.theme.line, h.node_at(1));
+        // the colours of the card's border and of its openings, the pointer at `p`
+        let mut edges = |p: Pos2| {
+            h.time += 1.0 / 60.0;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), time: Some(h.time), events: vec![Event::PointerMoved(p)], ..Default::default() };
+            let (ctx, app) = (&h.ctx, &mut h.app);
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            let shapes = std::mem::take(&mut out.shapes);
+            out.drop_without_applying_deltas();
+            let border =
+                shapes.iter().rev().find_map(|s| if let Shape::Rect(r) = &s.shape { (r.rect.expand(1.0).contains_rect(card) && card.expand(1.0).contains_rect(r.rect) && r.stroke.width == 1.0).then_some(r.stroke.color) } else { None });
+            let openings: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| if let Shape::Path(path) = &s.shape { Some(path) } else { None })
+                .filter(|path| path.points.len() == 33 && card.expand(1.0).contains_rect(Rect::from_points(&path.points)))
+                .map(|path| path.stroke.color.clone())
+                .collect();
+            (border.unwrap(), openings)
+        };
+        for (p, lit) in [(card.center(), true), (pos2(card.center().x, card.bottom() + 40.0), true), (pos2(card.center().x, card.bottom() + 200.0), false)] {
+            let (border, openings) = edges(p);
+            assert_eq!(border != dark, lit, "{p:?}");
+            assert_eq!(openings, vec![egui::epaint::ColorMode::Solid(border); 2], "{p:?}");
+        }
+    }
+
+    #[test]
     fn live_fades_start_at_both_edges_and_keep_blur_inside_the_thumbnail() {
         let r = Rect::from_min_size(pos2(24.0, 60.0), vec2(NODE_W, NODE_H));
         let shade = live_shade(r, 1.0, CornerRadius::same(10), egui::Color32::BLACK);
@@ -7262,6 +7298,47 @@ mod tests {
         assert_eq!(blocks(&h).len(), 2);
         h.key(Key::Delete, NONE);
         assert_eq!(blocks(&h).len(), 1);
+    }
+
+    #[test]
+    fn the_timelines_playhead_goes_by_keys_and_a_block_has_its_menu() {
+        let Some(engine) = super::test_engine() else { return };
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        let scene = h.scene().clone();
+        h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
+        h.app.workspace = crate::Workspace::Timeline;
+        h.app.run("sequence.set", json!({ "steps": [{ "scene": scene.id, "bars": 4 }, { "scene": scene.id, "bars": 8 }] }));
+        for _ in 0..3 {
+            h.frame(Vec::new());
+        }
+        let bar = |h: &Harness| h.app.sequence.head / 4.0;
+        h.key(Key::ArrowRight, NONE);
+        h.key(Key::ArrowRight, NONE);
+        h.key(Key::ArrowLeft, NONE);
+        assert_eq!(bar(&h), 1.0);
+        h.key(Key::Home, NONE);
+        h.key(Key::ArrowLeft, NONE);
+        assert_eq!(bar(&h), 0.0, "never before the start");
+        // the second block's menu: from there, playing; Space pauses it
+        let block = h.widget(&format!("{} · 8 bars", scene.name)).unwrap().center();
+        let pick = |h: &mut Harness, what: &str| {
+            h.move_to(block);
+            for pressed in [true, false] {
+                h.frame(vec![Event::PointerButton { pos: block, button: PointerButton::Secondary, pressed, modifiers: NONE }]);
+            }
+            h.frame(Vec::new());
+            let line = h.widget(what).unwrap().center();
+            h.click(line);
+            h.frame(Vec::new());
+        };
+        pick(&mut h, &format!("{}  Play from here", icons::PLAY));
+        assert!(h.app.settings.autopilot.on && h.app.settings.autopilot.sequence);
+        assert!((4.0..4.5).contains(&bar(&h)), "{}", bar(&h));
+        h.key(Key::Space, NONE);
+        assert!(!h.app.settings.autopilot.on);
+        pick(&mut h, &format!("{}  Remove", icons::TRASH));
+        assert_eq!(h.app.session.project.sequence.steps.iter().map(|s| s.bars).collect::<Vec<_>>(), [4]);
     }
 
     #[test]

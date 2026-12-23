@@ -1513,7 +1513,8 @@ impl App {
             self.key_press(key, now);
         }
         for id in fired {
-            self.command(id);
+            // where there's no scene to select, its key is the transport's, as in every editor
+            self.command(if id == "stage.launch" && self.workspace == Workspace::Timeline { "stage.sequence" } else { id });
         }
     }
 
@@ -1538,7 +1539,7 @@ impl App {
                     if kit::icon_button(ui, &t, icons::STACK, &self.tip(tr!("Layers: what stays over and under the scene on air"), "stage.layers"), self.layers_open).clicked() {
                         self.command("stage.layers");
                     }
-                    self.autopilot_button(ui, &t);
+                    self.autopilot_button(ui, &t, false);
                     // cards with their pictures large, or slim rows: more of them in view
                     let compact = self.settings.scenes_compact;
                     let (icon, tip) = if compact { (icons::SQUARES_FOUR, tr!("Show the scenes as cards")) } else { (icons::LIST_BULLETS, tr!("Show the scenes as a compact list")) };
@@ -1947,7 +1948,7 @@ impl App {
     }
 
     /// The autopilot's button: lit while it plays, its settings in a popover.
-    fn autopilot_button(&mut self, ui: &mut egui::Ui, t: &Theme) {
+    fn autopilot_button(&mut self, ui: &mut egui::Ui, t: &Theme, deck: bool) {
         // the scenes that can hold the silence, and the one that does
         let scenes: Vec<(String, String)> = self.session.project.scenes.iter().filter(|s| s.layer == Layer::Scene).map(|s| (s.id.clone(), s.name.clone())).collect();
         let silence = self.session.project.scenes.iter().position(|s| s.silence && s.layer == Layer::Scene).and_then(|i| scenes.iter().position(|(id, _)| *id == self.session.project.scenes[i].id));
@@ -1960,7 +1961,9 @@ impl App {
             (true, false) => tr!("Autopilot: a scene every {} bars", a.bars),
             (true, true) => tr!("Autopilot: a scene every {}", clock(a.seconds)),
         };
-        let r = kit::icon_button(ui, t, icons::AIRPLANE_TILT, &tip, a.on);
+        // in the deck its title has the plane and its switch says it's on
+        let (icon, lit) = if deck { (icons::SLIDERS_HORIZONTAL, false) } else { (icons::AIRPLANE_TILT, a.on) };
+        let r = kit::icon_button(ui, t, icon, &tip, lit);
         let popup = egui::Popup::from_toggle_button_response(&r).frame(kit::popover_frame(ui.ctx(), t)).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(260.0);
         popup.show(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(t.gap * 2.0, t.gap * 2.0);
@@ -2797,10 +2800,15 @@ impl App {
         });
     }
 
+    /// What a macro drives, by name.
+    fn drives(&self, m: &velo_core::Macro) -> String {
+        m.targets.iter().map(|x| self.target_name(&Target::Param { node: x.node.clone(), param: x.param.clone() })).collect::<Vec<_>>().join(", ")
+    }
+
     /// The scene's eight macros: knobs, an empty one a slot to give a value to.
     fn macros_block(&mut self, ui: &mut egui::Ui, t: &Theme, id: &str, macros: &[velo_core::Macro], count: Option<usize>) {
         // what each macro drives, for its tooltip
-        let drives: Vec<String> = macros.iter().map(|m| m.targets.iter().map(|x| self.target_name(&Target::Param { node: x.node.clone(), param: x.param.clone() })).collect::<Vec<_>>().join(", ")).collect();
+        let drives: Vec<String> = macros.iter().map(|m| self.drives(m)).collect();
         if let Some((_, i)) = self.assigning {
             self.info_next = tr!("Touch any value in the inspector and {} drives it · Esc cancels", midi::macro_name(&macros[i], i));
         }
@@ -2896,6 +2904,8 @@ impl App {
             ui.painter().text(below.center(), egui::Align2::CENTER_CENTER, label, Theme::mono(t.text_xs), t.accent);
         } else if !drives.is_empty() {
             let first = drives.split(", ").next().unwrap_or_default();
+            // (a macro named as its parameter: of which node is all there's left to say)
+            let first = first.split_once(" · ").filter(|(_, param)| param.eq_ignore_ascii_case(&name)).map_or(first, |(node, _)| node);
             let more = m.targets.len().saturating_sub(1);
             let short = if more > 0 { format!("{first} +{more}") } else { first.to_string() };
             kit::fit_text(ui.painter(), below.center(), egui::Align2::CENTER_CENTER, short.to_uppercase(), Theme::mono(t.text_xs - 1.0), t.fg_muted, below.width() - t.gap);
@@ -3473,77 +3483,78 @@ impl App {
         let mut launch = false;
         let (mut hide, mut behind) = (false, self.settings.preview_background);
         // a little window: drag it anywhere, it stays where you left it
-        let shown = egui::Area::new(Id::unique("preview-card")).order(egui::Order::Middle).default_pos(view.right_top() + egui::vec2(-t.pad, t.pad)).pivot(egui::Align2::RIGHT_TOP).movable(true).constrain_to(view).show(ctx, |ui| {
-            Frame::new().fill(t.bg_panel).stroke(Stroke::new(1.0, t.line)).corner_radius(t.radius_md).shadow(ctx.global_style().visuals.popup_shadow).show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                ui.set_width(w);
-                ui.allocate_ui_with_layout(vec2(w, t.bar_h), Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(t.gap);
-                    hide = kit::icon_button(ui, t, icons::X, &tip, false).clicked();
-                    if kit::icon_button(ui, t, icons::PICTURE_IN_PICTURE, tr!("Show the preview behind the canvas"), behind).clicked() {
-                        behind ^= true;
-                    }
-                    if !on_air {
-                        let r = kit::icon_button(ui, t, icons::PLAY, &launch_tip, armed.is_some());
-                        launch = !self.learnable(ui, &r, &Target::LaunchSelected) && r.clicked();
-                        if let Some(progress) = armed {
-                            widgets::countdown(ui, t, progress);
-                        }
-                    } else if w >= 280.0 {
-                        ui.label(RichText::new(format!("{}×{}", c.width, c.height)).font(Theme::mono(t.text_xs)).color(t.fg_muted));
+        let shown =
+            egui::Area::new(Id::unique("preview-card")).order(egui::Order::Middle).default_pos(view.right_top() + egui::vec2(-t.pad, t.pad)).pivot(egui::Align2::RIGHT_TOP).movable(true).constrain_to(view.shrink(t.pad)).show(ctx, |ui| {
+                Frame::new().fill(t.bg_panel).stroke(Stroke::new(1.0, t.line)).corner_radius(t.radius_md).shadow(ctx.global_style().visuals.popup_shadow).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                    ui.set_width(w);
+                    ui.allocate_ui_with_layout(vec2(w, t.bar_h), Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(t.gap);
+                        hide = kit::icon_button(ui, t, icons::X, &tip, false).clicked();
+                        if kit::icon_button(ui, t, icons::PICTURE_IN_PICTURE, tr!("Show the preview behind the canvas"), behind).clicked() {
+                            behind ^= true;
+                        }
+                        if !on_air {
+                            let r = kit::icon_button(ui, t, icons::PLAY, &launch_tip, armed.is_some());
+                            launch = !self.learnable(ui, &r, &Target::LaunchSelected) && r.clicked();
+                            if let Some(progress) = armed {
+                                widgets::countdown(ui, t, progress);
+                            }
+                        } else if w >= 280.0 {
+                            ui.label(RichText::new(format!("{}×{}", c.width, c.height)).font(Theme::mono(t.text_xs)).color(t.fg_muted));
+                            ui.add_space(t.gap);
+                        }
+                        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.bar_h), Sense::hover());
+                        let painter = ui.painter_at(bar);
+                        let (what, color) = if on_air { (tr!("LIVE"), t.accent) } else { (tr!("PREVIEW"), t.fg_muted) };
+                        let label = painter.layout_no_wrap(what.into(), Theme::mono(t.text_xs), color);
+                        let light = bar.left_center() + vec2(16.0, 0.0);
+                        let compact = bar.width() < label.size().x + 68.0;
+                        let width = if compact { 16.0 } else { label.size().x + 22.0 };
+                        let chip = Rect::from_center_size(light + vec2(width / 2.0 - 8.0, 0.0), vec2(width, 18.0));
+                        painter.rect_filled(chip, t.radius_sm, color.gamma_multiply(0.10));
+                        painter.circle_filled(light, 3.0 + 3.5 * beat, color.gamma_multiply(0.22 * beat));
+                        painter.circle_filled(light, 2.6, color);
+                        if !compact {
+                            painter.galley(light + vec2(6.0, -label.size().y / 2.0), label, color);
+                        }
+                        let at = chip.right_center() + vec2(t.pad, 0.0);
+                        let (_, cut) = kit::fit_text(&painter, at, Align2::LEFT_CENTER, &name, t.body(), t.fg_text, bar.right() - at.x - t.gap);
+                        if compact || cut {
+                            ui.interact(bar, ui.scope_id().with("scene"), Sense::hover()).on_hover_text(format!("{what} · {name}"));
+                        }
+                    });
+                    self.preview_overrides(ui, t);
+                    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                    let corners = CornerRadius { sw: t.radius_md, se: t.radius_md, ..CornerRadius::ZERO };
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, corners, t.bg_field);
+                    if let Some(id) = picture {
+                        let size = vec2(w.min(h * aspect), h.min(w / aspect));
+                        let round = if (size - rect.size()).length() < 0.5 { corners } else { CornerRadius::ZERO };
+                        egui::Image::new((id, size)).corner_radius(round).tint(t.picture_tint()).paint_at(ui, Rect::from_center_size(rect.center(), size));
+                    } else {
+                        kit::fit_text(painter, rect.center(), Align2::CENTER_CENTER, tr!("Nothing goes out yet"), t.small(), t.fg_muted, w - t.pad);
                     }
-                    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.bar_h), Sense::hover());
-                    let painter = ui.painter_at(bar);
-                    let (what, color) = if on_air { (tr!("LIVE"), t.accent) } else { (tr!("PREVIEW"), t.fg_muted) };
-                    let label = painter.layout_no_wrap(what.into(), Theme::mono(t.text_xs), color);
-                    let light = bar.left_center() + vec2(16.0, 0.0);
-                    let compact = bar.width() < label.size().x + 68.0;
-                    let width = if compact { 16.0 } else { label.size().x + 22.0 };
-                    let chip = Rect::from_center_size(light + vec2(width / 2.0 - 8.0, 0.0), vec2(width, 18.0));
-                    painter.rect_filled(chip, t.radius_sm, color.gamma_multiply(0.10));
-                    painter.circle_filled(light, 3.0 + 3.5 * beat, color.gamma_multiply(0.22 * beat));
-                    painter.circle_filled(light, 2.6, color);
-                    if !compact {
-                        painter.galley(light + vec2(6.0, -label.size().y / 2.0), label, color);
+                    let grip = Rect::from_min_size(rect.left_bottom() - vec2(0.0, 21.0), vec2(21.0, 21.0));
+                    let resize = ui.interact(grip, ui.scope_id().with("resize"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeNeSw);
+                    if resize.double_clicked() {
+                        self.canvas.preview_width = None;
+                    } else if resize.dragged() {
+                        let axis = vec2(-1.0, 1.0 / aspect);
+                        let delta = resize.drag_delta().dot(axis) / axis.length_sq();
+                        self.canvas.preview_width = Some((w + delta).clamp(184.0, max_w));
                     }
-                    let at = chip.right_center() + vec2(t.pad, 0.0);
-                    let (_, cut) = kit::fit_text(&painter, at, Align2::LEFT_CENTER, &name, t.body(), t.fg_text, bar.right() - at.x - t.gap);
-                    if compact || cut {
-                        ui.interact(bar, ui.scope_id().with("scene"), Sense::hover()).on_hover_text(format!("{what} · {name}"));
+                    if resize.hovered() || resize.dragged() || ui.rect_contains_pointer(rect) {
+                        for length in [5.0, 10.0] {
+                            let p = rect.left_bottom() + vec2(5.0, -5.0);
+                            let line = [p - vec2(0.0, length), p + vec2(length, 0.0)];
+                            painter.line_segment(line, Stroke::new(3.0, egui::Color32::BLACK.gamma_multiply(0.45)));
+                            painter.line_segment(line, Stroke::new(1.3, egui::Color32::WHITE));
+                        }
                     }
                 });
-                self.preview_overrides(ui, t);
-                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-                let corners = CornerRadius { sw: t.radius_md, se: t.radius_md, ..CornerRadius::ZERO };
-                let painter = ui.painter();
-                painter.rect_filled(rect, corners, t.bg_field);
-                if let Some(id) = picture {
-                    let size = vec2(w.min(h * aspect), h.min(w / aspect));
-                    let round = if (size - rect.size()).length() < 0.5 { corners } else { CornerRadius::ZERO };
-                    egui::Image::new((id, size)).corner_radius(round).tint(t.picture_tint()).paint_at(ui, Rect::from_center_size(rect.center(), size));
-                } else {
-                    kit::fit_text(painter, rect.center(), Align2::CENTER_CENTER, tr!("Nothing goes out yet"), t.small(), t.fg_muted, w - t.pad);
-                }
-                let grip = Rect::from_min_size(rect.left_bottom() - vec2(0.0, 21.0), vec2(21.0, 21.0));
-                let resize = ui.interact(grip, ui.scope_id().with("resize"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeNeSw);
-                if resize.double_clicked() {
-                    self.canvas.preview_width = None;
-                } else if resize.dragged() {
-                    let axis = vec2(-1.0, 1.0 / aspect);
-                    let delta = resize.drag_delta().dot(axis) / axis.length_sq();
-                    self.canvas.preview_width = Some((w + delta).clamp(184.0, max_w));
-                }
-                if resize.hovered() || resize.dragged() || ui.rect_contains_pointer(rect) {
-                    for length in [5.0, 10.0] {
-                        let p = rect.left_bottom() + vec2(5.0, -5.0);
-                        let line = [p - vec2(0.0, length), p + vec2(length, 0.0)];
-                        painter.line_segment(line, Stroke::new(3.0, egui::Color32::BLACK.gamma_multiply(0.45)));
-                        painter.line_segment(line, Stroke::new(1.3, egui::Color32::WHITE));
-                    }
-                }
             });
-        });
         self.canvas.covered = Some(shown.response.rect);
         if hide {
             self.settings.hide_preview = true;
@@ -3930,83 +3941,86 @@ impl App {
                 ui.painter().vline(side.left(), side.y_range(), egui::Stroke::new(1.0, t.line));
                 let (surface, corner) = self.canvas.mapping;
                 let picked = list.iter().find(|s| s.n == surface);
-                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(side.shrink(t.pad)));
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(side.with_min_x(side.left() + 1.0)));
+                // edge to edge, its padding inside
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(t.gap, t.gap);
-                    kit::section(ui, &t, icons::IMAGES, tr!("SURFACES"), true, |ui| {
-                        ui.add_space(t.gap);
-                        for s in &list {
-                            ui.horizontal(|ui| {
-                                let what = if s.triangle { tr!("Triangle") } else { tr!("Quad") };
-                                let name = match &s.feed {
-                                    Some((_, from)) => format!("{} · {what} · {from}", s.n + 1),
-                                    None => format!("{} · {what}", s.n + 1),
-                                };
-                                if kit::button(ui, &t, None, &name, s.n == surface).clicked() {
-                                    self.canvas.mapping = (s.n, None);
-                                }
-                                if kit::right(ui, |ui| widgets::remove_button(ui, &t, &tr!("Remove surface {}", s.n + 1))).clicked() {
-                                    remove = Some(s.n);
-                                }
-                            });
-                        }
-                        if list.is_empty() {
-                            kit::hint(ui, &t, tr!("No surface yet: add one here, or wire a picture into an input."));
-                        }
-                        ui.add_enabled_ui(list.len() < velo_core::SURFACES, |ui| {
-                            let shown = kit::actions(ui, &t, &[(kit::Variant::Outline, Some(icons::PLUS), tr!("New quad")), (kit::Variant::Outline, Some(icons::PLUS), tr!("New triangle"))]);
-                            if shown[0].clone().on_hover_text(tr!("Add a surface of four corners: white until a picture is wired into the input of its number")).clicked() {
-                                add = Some(false);
-                            }
-                            if shown[1].clone().on_hover_text(tr!("Add a surface of three corners: white until a picture is wired into the input of its number")).clicked() {
-                                add = Some(true);
-                            }
-                        });
-                    });
-                    if let Some(s) = picked {
-                        kit::section(ui, &t, icons::FRAME_CORNERS, &tr!("SURFACE {}", s.n + 1), false, |ui| {
+                    Frame::new().inner_margin(t.pad).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(t.gap, t.gap);
+                        kit::section(ui, &t, icons::IMAGES, tr!("SURFACES"), true, |ui| {
                             ui.add_space(t.gap);
-                            // (a click on the shape it has already changes nothing)
-                            if let Some(i) = kit::segmented(ui, &t, usize::from(s.triangle), &[tr!("Quad"), tr!("Triangle")]) {
-                                shape = Some(i == 1).filter(|&triangle| triangle != s.triangle);
-                            }
-                            // the picked corner's place, in the picture's pixels
-                            if let Some(c) = corner.filter(|&c| c < s.corners.len()) {
-                                ui.add_space(t.gap);
-                                let w = (ui.available_width() - t.gap) / 2.0;
+                            for s in &list {
                                 ui.horizontal(|ui| {
-                                    let mut at = [s.corners[c][0] * size.x, s.corners[c][1] * size.y];
-                                    for (axis, label) in ["X", "Y"].into_iter().enumerate() {
-                                        let r = kit::scrub_with(ui, &t, label, egui::DragValue::new(&mut at[axis]).range(0.0..=size[axis]).speed(1.0).max_decimals(1), w);
-                                        if r.changed() {
-                                            let (param, value) = s.moved(c, [at[0] / size.x, at[1] / size.y]);
-                                            sets.push((param, value, true));
-                                        }
-                                        ends |= r.drag_stopped() || r.lost_focus();
+                                    let what = if s.triangle { tr!("Triangle") } else { tr!("Quad") };
+                                    let name = match &s.feed {
+                                        Some((_, from)) => format!("{} · {what} · {from}", s.n + 1),
+                                        None => format!("{} · {what}", s.n + 1),
+                                    };
+                                    if kit::button(ui, &t, None, &name, s.n == surface).clicked() {
+                                        self.canvas.mapping = (s.n, None);
+                                    }
+                                    if kit::right(ui, |ui| widgets::remove_button(ui, &t, &tr!("Remove surface {}", s.n + 1))).clicked() {
+                                        remove = Some(s.n);
                                     }
                                 });
-                            } else {
-                                kit::hint(ui, &t, tr!("Pick a corner to move it, or to type where it is."));
                             }
-                            reset = kit::ghost(ui, &t, Some(icons::ARROWS_CLOCKWISE), &tr!("Reset surface {}", s.n + 1)).clicked();
+                            if list.is_empty() {
+                                kit::hint(ui, &t, tr!("No surface yet: add one here, or wire a picture into an input."));
+                            }
+                            ui.add_enabled_ui(list.len() < velo_core::SURFACES, |ui| {
+                                let shown = kit::actions(ui, &t, &[(kit::Variant::Outline, Some(icons::PLUS), tr!("New quad")), (kit::Variant::Outline, Some(icons::PLUS), tr!("New triangle"))]);
+                                if shown[0].clone().on_hover_text(tr!("Add a surface of four corners: white until a picture is wired into the input of its number")).clicked() {
+                                    add = Some(false);
+                                }
+                                if shown[1].clone().on_hover_text(tr!("Add a surface of three corners: white until a picture is wired into the input of its number")).clicked() {
+                                    add = Some(true);
+                                }
+                            });
                         });
-                    }
-                    kit::section(ui, &t, icons::MONITOR, tr!("ON THE OUTPUTS"), false, |ui| {
-                        ui.horizontal(|ui| {
-                            kit::label(ui, &t, tr!("Corners on the outputs"));
-                            kit::right(ui, |ui| kit::switch(ui, &t, &mut on_outputs, tr!("Corners on the outputs")));
+                        if let Some(s) = picked {
+                            kit::section(ui, &t, icons::FRAME_CORNERS, &tr!("SURFACE {}", s.n + 1), false, |ui| {
+                                ui.add_space(t.gap);
+                                // (a click on the shape it has already changes nothing)
+                                if let Some(i) = kit::segmented(ui, &t, usize::from(s.triangle), &[tr!("Quad"), tr!("Triangle")]) {
+                                    shape = Some(i == 1).filter(|&triangle| triangle != s.triangle);
+                                }
+                                // the picked corner's place, in the picture's pixels
+                                if let Some(c) = corner.filter(|&c| c < s.corners.len()) {
+                                    ui.add_space(t.gap);
+                                    let w = (ui.available_width() - t.gap) / 2.0;
+                                    ui.horizontal(|ui| {
+                                        let mut at = [s.corners[c][0] * size.x, s.corners[c][1] * size.y];
+                                        for (axis, label) in ["X", "Y"].into_iter().enumerate() {
+                                            let r = kit::scrub_with(ui, &t, label, egui::DragValue::new(&mut at[axis]).range(0.0..=size[axis]).speed(1.0).max_decimals(1), w);
+                                            if r.changed() {
+                                                let (param, value) = s.moved(c, [at[0] / size.x, at[1] / size.y]);
+                                                sets.push((param, value, true));
+                                            }
+                                            ends |= r.drag_stopped() || r.lost_focus();
+                                        }
+                                    });
+                                } else {
+                                    kit::hint(ui, &t, tr!("Pick a corner to move it, or to type where it is."));
+                                }
+                                reset = kit::ghost(ui, &t, Some(icons::ARROWS_CLOCKWISE), &tr!("Reset surface {}", s.n + 1)).clicked();
+                            });
+                        }
+                        kit::section(ui, &t, icons::MONITOR, tr!("ON THE OUTPUTS"), false, |ui| {
+                            ui.horizontal(|ui| {
+                                kit::label(ui, &t, tr!("Corners on the outputs"));
+                                kit::right(ui, |ui| kit::switch(ui, &t, &mut on_outputs, tr!("Corners on the outputs")));
+                            });
+                            kit::hint(
+                                ui,
+                                &t,
+                                if outputs == 0 {
+                                    tr!("Open an output (the Output menu) to place the corners on it, looking at the thing itself.")
+                                } else if !on_air {
+                                    tr!("This scene isn't the one going out: launch it to place the corners on the outputs.")
+                                } else {
+                                    tr!("The corners show on every output: drag them there, looking at the thing itself. Arrows nudge the picked one a pixel (Shift: ten), Tab picks the next, Esc ends.")
+                                },
+                            );
                         });
-                        kit::hint(
-                            ui,
-                            &t,
-                            if outputs == 0 {
-                                tr!("Open an output (the Output menu) to place the corners on it, looking at the thing itself.")
-                            } else if !on_air {
-                                tr!("This scene isn't the one going out: launch it to place the corners on the outputs.")
-                            } else {
-                                tr!("The corners show on every output: drag them there, looking at the thing itself. Arrows nudge the picked one a pixel (Shift: ten), Tab picks the next, Esc ends.")
-                            },
-                        );
                     });
                 });
             });
@@ -5411,10 +5425,9 @@ impl App {
             self.node_canvas(&mut ui.new_child(egui::UiBuilder::new().max_rect(nodes)), backdrop);
         }
         self.dock_ui(ui, t);
-        // the inspector in a window of its own: drag it by its bar, size it by its edges; the
-        // margin keeps its square bar inside the window's rounded corners
+        // the inspector in a window of its own: drag it by its bar, size it by its edges
         if self.settings.inspector_floating && self.settings.panels.inspector {
-            let frame = kit::window_frame(&ctx, t).fill(t.bg_panel).inner_margin(3);
+            let frame = kit::window_frame(&ctx, t).fill(t.bg_panel);
             // first under the preview card, at the right
             let at = self.center_rect.map_or(egui::pos2(900.0, 80.0), |r| r.right_top() + egui::vec2(-300.0 - t.pad, 240.0));
             egui::Window::new("inspector")

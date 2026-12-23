@@ -52,7 +52,7 @@ impl App {
             let s = self.export_seconds(q).round() as u64;
             ui.label(RichText::new(format!("{w} × {h} · {} fps · {}:{:02}", c.fps.max(1), s / 60, s % 60)).font(Theme::mono(t.text_sm)).color(t.fg_text));
             let sound = if q.audio.is_some() { tr!("With the timeline's music.") } else { tr!("With what Velo hears while it plays.") };
-            ui.label(RichText::new(format!("{sound} {}", tr!("It plays through once from the start, on the output too, and takes as long as it lasts."))).font(t.small()).color(t.fg_muted));
+            kit::hint(ui, t, &format!("{sound} {}", tr!("It plays through once from the start, on the output too, and takes as long as it lasts.")));
             if kit::actions(ui, t, &[(kit::Variant::Primary, Some(icons::EXPORT), tr!("Export the movie"))])[0].clicked() {
                 self.start_export();
                 ui.close();

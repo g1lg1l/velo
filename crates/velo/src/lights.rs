@@ -371,11 +371,13 @@ impl App {
             }
             seen.map(|s| (s.colors.clone(), s.trouble.clone())).unwrap_or_default()
         };
-        let frame = kit::window_frame(ctx, &t).fill(t.bg_panel).inner_margin(3);
+        let frame = kit::window_frame(ctx, &t).fill(t.bg_panel);
         let at = self.center_rect.map_or(pos2(260.0, 80.0), |r| r.left_top() + vec2(t.pad, t.pad));
         let mut close = false;
         egui::Window::new("lights").title_bar(false).frame(frame).default_pos(at).resizable(false).constrain(true).show(ctx, |ui| {
             ui.set_width(360.0);
+            let spacing = ui.spacing().item_spacing;
+            kit::region(ui);
             kit::bar(ui, &t, |ui| {
                 kit::heading(ui, &t, icons::LIGHTBULB, tr!("LIGHTS"));
                 kit::right(ui, |ui| {
@@ -385,6 +387,7 @@ impl App {
                 });
             });
             self.lights_picture(ui, &t, &mut lights, &colors, &mut edit);
+            ui.spacing_mut().item_spacing = spacing;
             let tall = (ctx.content_rect().height() - 2.0 * t.control_h - 4.0 * t.pad - 230.0).max(120.0);
             egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(t.pad).show(ui, |ui| {
@@ -392,7 +395,7 @@ impl App {
                     if !lights.is_empty() {
                         self.light_settings(ui, &t, &mut lights, &mut edit);
                     }
-                    kit::section(ui, &t, icons::BROADCAST, "ART-NET", false, |ui| {
+                    kit::section(ui, &t, icons::BROADCAST, "Art-Net", false, |ui| {
                         let host = &mut self.settings.lights.host;
                         kit::input(ui, &t, Some(icons::MONITOR), host, "255.255.255.255", ui.available_width());
                         match trouble.filter(|_| self.settings.lights.send) {
@@ -521,7 +524,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = t.gap;
                     let kind = KINDS.iter().position(|k| k.1 == l.channels);
                     ui.allocate_ui(vec2(half, t.control_h), |ui| {
-                        let r = kit::select_named(ui, t, tr!("Kind of fixture"), kind.map_or(tr!("Custom"), |k| KINDS[k].0));
+                        let r = kit::select(ui, t, None, kind.map_or(tr!("Custom"), |k| KINDS[k].0)).on_hover_text(tr!("Kind of fixture"));
                         if let Some(k) = kit::choice_menu(ui, t, &r, kind, || KINDS.map(|k| k.0)) {
                             l.channels = KINDS[k].1.into();
                         }
@@ -553,27 +556,22 @@ impl App {
                     edit.dragged |= r.changed();
                     edit.done |= !egui::Popup::is_any_open(ui.ctx());
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = t.gap;
-                    let mut level = l.level * 100.0;
-                    let drag = egui::DragValue::new(&mut level).range(0.0..=200.0).speed(0.5).fixed_decimals(0).suffix(" %");
-                    let r = kit::scrub_with(ui, t, tr!("BRIGHTNESS"), drag, half);
-                    if r.changed() {
-                        l.level = level / 100.0;
-                    }
-                    edit.hear(&r);
-                    // what it pulses with: what Velo hears, or the shared signals
-                    let mut sources: Vec<(String, String)> = vec![(String::new(), tr!("Always on").into())];
-                    sources.extend(SOURCES.iter().map(|s| (s.to_string(), crate::source_label(s).to_string())));
-                    sources.extend(crate::shared_sources(&self.session.project));
-                    let now = sources.iter().position(|s| s.0 == l.source);
-                    ui.allocate_ui(vec2(half, t.control_h), |ui| {
-                        let r = kit::select_named(ui, t, tr!("Pulses with"), now.map_or(tr!("A signal that's gone"), |n| &sources[n].1));
-                        if let Some(n) = kit::choice_menu(ui, t, &r.on_hover_text(tr!("What makes it brighter and darker")), now, || sources.iter().map(|s| s.1.clone()).collect::<Vec<_>>()) {
-                            l.source = std::mem::take(&mut sources[n].0);
-                        }
-                    });
-                });
+                let mut level = l.level * 100.0;
+                let drag = egui::DragValue::new(&mut level).range(0.0..=200.0).speed(0.5).fixed_decimals(0).suffix(" %");
+                let r = kit::scrub_with(ui, t, tr!("BRIGHTNESS"), drag, ui.available_width());
+                if r.changed() {
+                    l.level = level / 100.0;
+                }
+                edit.hear(&r);
+                // what it pulses with: what Velo hears, or the shared signals
+                let mut sources: Vec<(String, String)> = vec![(String::new(), tr!("Always on").into())];
+                sources.extend(SOURCES.iter().map(|s| (s.to_string(), crate::source_label(s).to_string())));
+                sources.extend(crate::shared_sources(&self.session.project));
+                let now = sources.iter().position(|s| s.0 == l.source);
+                let r = kit::select_named(ui, t, tr!("Pulses with"), now.map_or(tr!("A signal that's gone"), |n| &sources[n].1));
+                if let Some(n) = kit::choice_menu(ui, t, &r.on_hover_text(tr!("What makes it brighter and darker")), now, || sources.iter().map(|s| s.1.clone()).collect::<Vec<_>>()) {
+                    l.source = std::mem::take(&mut sources[n].0);
+                }
             });
         });
         if l != lights[i] {

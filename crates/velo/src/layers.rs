@@ -25,7 +25,7 @@ impl App {
         let stack: Vec<Option<&Arc<Scene>>> = of(Layer::Top).rev().map(Some).chain([None]).chain(of(Layer::Bottom).map(Some)).collect();
         let on_air = self.live.as_ref().and_then(|l| l.live_scene()).and_then(|id| scenes.iter().find(|s| s.id == id));
         let at = self.center_rect.map_or(pos2(260.0, 80.0), |r| r.left_top() + vec2(t.pad, t.pad));
-        let frame = kit::window_frame(ctx, &t).fill(t.bg_panel).inner_margin(3);
+        let frame = kit::window_frame(ctx, &t).fill(t.bg_panel);
         let tall = (ctx.content_rect().height() - 4.0 * t.bar_h).max(2.0 * ROW);
         let (mut close, mut edit) = (false, Edit::default());
         egui::Window::new("layers").title_bar(false).frame(frame).default_pos(at).resizable(false).constrain(true).show(ctx, |ui| {
@@ -47,7 +47,7 @@ impl App {
                     }
                     rows.push(match scene {
                         Some(scene) => self.layer_row(ui, &t, scene, &mut edit),
-                        None => self.program_row(ui, &t, on_air),
+                        None => self.program_row(ui, &t, on_air, i > 0 && i + 1 == stack.len()),
                     });
                 }
                 self.layer_drop(ui, &t, &stack, &rows);
@@ -85,9 +85,11 @@ impl App {
     }
 
     /// The scene on air, where the layers go over and under it.
-    fn program_row(&self, ui: &mut Ui, t: &Theme, on_air: Option<&Arc<Scene>>) -> Rect {
+    /// (`last`: at the panel's foot, its tint rounded as its corners.)
+    fn program_row(&self, ui: &mut Ui, t: &Theme, on_air: Option<&Arc<Scene>>, last: bool) -> Rect {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-        ui.painter().rect_filled(r, 0, t.accent.gamma_multiply(0.08));
+        let foot = if last { t.radius_md.saturating_sub(1) } else { 0 };
+        ui.painter().rect_filled(r, egui::CornerRadius { sw: foot, se: foot, ..Default::default() }, t.accent.gamma_multiply(0.08));
         self.layer_picture(ui, t, r, on_air.map(|s| s.id.as_str()), true);
         let x = r.left() + t.pad + PICTURE.x + t.pad;
         let name = on_air.map_or(tr!("No scene on air"), |s| &s.name);

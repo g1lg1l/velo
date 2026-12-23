@@ -9,11 +9,11 @@ use crate::{
     theme::Theme,
     widgets,
 };
-use egui::{Key, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui, epaint::Mesh, pos2, vec2};
+use egui::{Key, Modifiers, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, epaint::Mesh, pos2, vec2};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use velo_audio::parts::{Kind, Part};
-use velo_core::{Layer, REPEATS, Repeat, STEP_BARS, STEPS, Scene, Sequence, Step, TIMELINES};
+use velo_core::{Layer, MACROS, REPEATS, Repeat, STEP_BARS, STEPS, Scene, Sequence, Step, TIMELINES};
 
 /// Beats in a bar.
 const BAR: f64 = 4.0;
@@ -33,7 +33,7 @@ const EDGE: f32 = 5.0;
 /// The tracks' panel at least, and what's left above it.
 const SHORT: f32 = 190.0 + TABS_H;
 /// The timelines' tabs over the tracks.
-pub const TABS_H: f32 = 34.0;
+pub const TABS_H: f32 = 36.0;
 const ABOVE: f32 = 180.0;
 /// Points a beat is wide at most.
 const CLOSEST: f32 = 160.0;
@@ -81,12 +81,12 @@ fn macro_name(scene: &Scene, m: usize) -> String {
 }
 
 /// A zone's title over the line under it: what it is, and which one.
-fn zone_head(ui: &mut Ui, t: &Theme, icon: &str, title: &str, which: Option<&str>) {
+fn zone_head(ui: &mut Ui, t: &Theme, icon: &str, title: &str, which: Option<(&str, egui::Color32)>) {
     let foot = ui.max_rect().top() + head_h(t);
     head(ui, t, |ui| {
         kit::heading(ui, t, icon, title);
-        if let Some(which) = which {
-            ui.add(egui::Label::new(RichText::new(which).size(t.text_md + 2.0).color(t.fg_text).strong()).truncate());
+        if let Some((which, color)) = which {
+            ui.add(egui::Label::new(RichText::new(which).size(t.text_md + 2.0).color(color).strong()).truncate());
         }
     });
     ui.painter().hline(ui.max_rect().x_range(), foot - 0.5, Stroke::new(1.0, t.line));
@@ -156,6 +156,12 @@ fn timeline_name(q: &Sequence, place: usize) -> String {
     if q.name.is_empty() { tr!("Timeline {}", place + 1) } else { q.name.clone() }
 }
 
+/// Where a click at `beat` puts the playhead: on the bar, over music on the beat.
+fn bar_near(beat: f64, end: f64, q: &Sequence) -> f64 {
+    let step = if q.audio.is_some() { 1.0 } else { BAR };
+    ((beat / step).round() * step).min(end)
+}
+
 /// Seconds as minutes and seconds.
 fn clock_text(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
@@ -201,7 +207,7 @@ impl App {
         egui::CentralPanel::default().frame(fill).show(ui, |ui| {
             kit::region(ui);
             let out = self.live.as_ref().and_then(|l| l.live_scene()).and_then(|id| self.session.project.scene(id)).map(|s| s.name.clone());
-            zone_head(ui, t, icons::BROADCAST, tr!("On air"), out.as_deref());
+            zone_head(ui, t, icons::BROADCAST, tr!("On air"), out.as_deref().map(|name| (name, t.accent)));
             let tall = ui.available_height();
             self.live_air(ui, t, Some(tall));
         });
@@ -227,7 +233,11 @@ impl App {
         let playing = self.settings.autopilot.on && self.sequence_leads();
         let busy = self.export.is_some() || self.sequence.take.is_some();
         kit::strip(ui, t, TABS_H, t.bg_panel, |ui| {
-            ui.add_enabled_ui(!busy, |ui| {
+            ui.painter().hline(ui.clip_rect().x_range(), ui.max_rect().bottom() - 0.5, Stroke::new(1.0, t.line));
+            // (a row of its own height: a scroll area doesn't center in its strip)
+            let row = Rect::from_center_size(ui.max_rect().center(), vec2(ui.max_rect().width(), t.control_h));
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::top_down(egui::Align::Min)));
+            row.add_enabled_ui(!busy, |ui| {
                 kit::hscroll(ui, "timeline tabs", |ui| {
                     for (i, name) in all.iter().enumerate() {
                         let r = kit::button(ui, t, (playing && i == open).then_some(icons::PLAY), name, i == open).on_hover_text(tr!("Click to open it · right-click to rename, copy, move or delete it"));
@@ -299,7 +309,7 @@ impl App {
         let picked = self.timeline.picked.and_then(|i| Some((i, q.steps.get(i)?.scene.clone())));
         let scene = picked.as_ref().and_then(|(_, id)| self.session.project.scenes.iter().find(|s| s.id == *id).cloned());
         match picked {
-            Some(_) => zone_head(ui, t, icons::STACK, tr!("Block"), Some(scene.as_ref().map_or("—", |s| s.name.as_str()))),
+            Some(_) => zone_head(ui, t, icons::STACK, tr!("Block"), Some((scene.as_ref().map_or("—", |s| s.name.as_str()), t.fg_text))),
             None => zone_head(ui, t, icons::MUSIC_NOTES, tr!("MUSIC"), None),
         }
         // each block's own numbers, whatever was picked before it
@@ -351,7 +361,7 @@ impl App {
     }
 
     fn play_key(&mut self, ui: &mut Ui, t: &Theme, playing: bool, on: bool) {
-        let tip = self.tip(if playing { tr!("Pause the timeline") } else { tr!("Play the timeline") }, "stage.sequence");
+        let tip = self.tip(if playing { tr!("Pause the timeline") } else { tr!("Play the timeline") }, if self.workspace == Workspace::Timeline { "stage.launch" } else { "stage.sequence" });
         if ui.add_enabled_ui(on, |ui| kit::icon_button(ui, t, if playing { icons::PAUSE } else { icons::PLAY }, &tip, playing)).inner.clicked() {
             self.command("stage.sequence");
         }
@@ -392,9 +402,11 @@ impl App {
         // where the playhead is, in bars and beats and in time, of how much there is
         let beat = self.sequence.head + 1e-6;
         let at = format!("{:03}.{}", (beat / BAR) as u32 + 1, (beat % BAR) as u32 + 1);
+        ui.spacing_mut().item_spacing.x = t.pad;
         ui.label(RichText::new(at).font(Theme::mono(t.text_lg)).color(if playing || taking { t.accent } else { t.fg_text }));
         ui.label(RichText::new(format!("{} / {}", clock_text(seconds(beat / BAR)), clock_text(seconds(q.bar_of(q.steps.len()).into())))).font(Theme::mono(t.text_sm)).color(t.fg_muted));
         kit::right(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = t.gap;
             if exporting {
                 self.export_running(ui, t);
             } else {
@@ -425,6 +437,14 @@ impl App {
         let picked = self.timeline.picked.filter(|_| !busy);
         // (not from behind a dialog, nor under a drag of the block they'd take away)
         let taken = ui.ctx().egui_wants_keyboard_input() || self.modal() || self.show_settings || ui.input(|i| i.pointer.any_down());
+        // the playhead by keys
+        if !busy && !taken && self.live.is_some() {
+            let (home, left, right) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Home), i.count_and_consume_key(Modifiers::NONE, Key::ArrowLeft), i.count_and_consume_key(Modifiers::NONE, Key::ArrowRight)));
+            if home || left != right {
+                let bar = (self.sequence.head / BAR).round() + right as f64 - left as f64;
+                self.sequence.seek(if home { 0.0 } else { bar.clamp(0.0, f64::from(q.bar_of(q.steps.len()))) * BAR });
+            }
+        }
         let pressed = |m, key| picked.is_some() && !taken && ui.input_mut(|i| i.consume_key(m, key));
         let remove = pressed(Modifiers::NONE, Key::Delete) || pressed(Modifiers::NONE, Key::Backspace);
         let double = pressed(Modifiers::COMMAND, Key::D);
@@ -438,9 +458,7 @@ impl App {
             if (ui.add_enabled_ui(room, |ui| kit::icon_button(ui, t, icons::COPY, tr!("Double the block picked"), false)).inner.clicked() || double && room)
                 && let Some(i) = picked.filter(|&i| i < q.steps.len())
             {
-                let block = q.steps[i].clone();
-                Arc::make_mut(q).insert(i + 1, block);
-                self.timeline.picked = Some(i + 1);
+                self.double_block(q, i);
             }
         });
         let bar = (self.sequence.head / BAR).round();
@@ -450,6 +468,17 @@ impl App {
         {
             Arc::make_mut(q).split(i, bar as u32 - from);
         }
+    }
+
+    fn double_block(&mut self, q: &mut Arc<Sequence>, i: usize) {
+        let block = q.steps[i].clone();
+        Arc::make_mut(q).insert(i + 1, block);
+        self.timeline.picked = Some(i + 1);
+    }
+
+    fn play_from(&mut self, q: &Sequence, i: usize) {
+        self.sequence.seek(f64::from(q.bar_of(i)) * BAR);
+        (self.settings.autopilot.on, self.settings.autopilot.sequence) = (true, true);
     }
 
     fn remove_block(&mut self, q: &mut Arc<Sequence>, i: usize) {
@@ -533,6 +562,10 @@ impl App {
             });
         }
 
+        let run = Rect::from_min_max(pos2(body.left() + t.pad, body.top() + RULER_H), pos2(split, top));
+        kit::icon_at(ui.painter(), pos2(run.left() + 7.0, run.center().y), icons::REPEAT, 11.0, t.fg_muted);
+        ui.painter().text(pos2(run.left() + 14.0 + t.gap, run.center().y), egui::Align2::LEFT_CENTER, tr!("Loop"), egui::FontId::proportional(t.text_sm - 1.0), t.fg_muted);
+
         // pinched, or scrolled with Ctrl: zoomed around the pointer
         if let Some(p) = ui.ctx().pointer_latest_pos().filter(|p| lanes.contains(*p) && ui.rect_contains_pointer(lanes)) {
             let k = ui.input(|i| i.zoom_delta());
@@ -554,7 +587,8 @@ impl App {
         child.set_clip_rect(lanes.intersect(ui.clip_rect()));
         let style = child.style_mut();
         style.always_scroll_the_only_direction = true;
-        style.spacing.scroll = egui::style::ScrollStyle { floating: true, floating_width: SCROLL_H - 4.0, floating_allocated_width: 0.0, ..style.spacing.scroll };
+        style.spacing.scroll =
+            egui::style::ScrollStyle { floating: true, floating_width: SCROLL_H - 4.0, floating_allocated_width: 0.0, fade: egui::style::ScrollFadeStyle { strength: 0.0, ..style.spacing.scroll.fade }, ..style.spacing.scroll };
         let area = egui::ScrollArea::horizontal()
             .id_salt("timeline")
             .auto_shrink(false)
@@ -613,9 +647,18 @@ impl App {
             painter.vline(at, ruler.bottom() - if strong { RULER_H } else { 5.0 }..=ruler.bottom(), Stroke::new(1.0, t.line));
             if strong {
                 let name = if bar.fract() == 0.0 { format!("{}", bar as u32 + 1) } else { format!("{}.{}", bar as u32 + 1, (bar.fract() * BAR) as u32 + 1) };
-                let r = painter.text(pos2(at + 5.0, ruler.center().y), egui::Align2::LEFT_CENTER, name, Theme::mono(t.text_sm), t.fg_text);
+                let name = painter.layout_no_wrap(name, Theme::mono(t.text_sm), t.fg_text);
+                let r = Rect::from_min_size(pos2(at + 8.0, ruler.center().y - name.size().y / 2.0), name.size());
+                if r.right() > seen.right() {
+                    continue;
+                }
+                painter.galley(r.min, name, t.fg_text);
                 if numbers as f32 * bar_px > 92.0 && bar.fract() == 0.0 {
-                    painter.text(pos2(r.right() + 6.0, ruler.center().y), egui::Align2::LEFT_CENTER, clock_text(bar * BAR * 60.0 / self.timeline_bpm()), Theme::mono(t.text_xs), t.fg_muted);
+                    let time = painter.layout_no_wrap(clock_text(bar * BAR * 60.0 / self.timeline_bpm()), Theme::mono(t.text_xs), t.fg_muted);
+                    let at = pos2(r.right() + 6.0, ruler.center().y - time.size().y / 2.0);
+                    if at.x + time.size().x <= seen.right() {
+                        painter.galley(at, time, t.fg_muted);
+                    }
                 }
             }
         }
@@ -631,6 +674,7 @@ impl App {
         if was.steps.is_empty() {
             painter.text(pos2(seen.left() + 2.0 * INSET + 4.0, lane(0).center().y), egui::Align2::LEFT_CENTER, tr!("Drag scenes here, or press Rec and play"), t.small(), t.fg_muted);
         }
+        let carried = egui::DragAndDrop::payload::<widgets::BlockDrag>(ui.ctx()).map(|d| d.0);
         for (i, (step, &rect)) in was.steps.iter().zip(&clips).enumerate() {
             if rect.right() < seen.left() || rect.left() > seen.right() {
                 continue;
@@ -644,6 +688,8 @@ impl App {
                 hue: widgets::hue_of(&step.scene),
                 picked: self.timeline.picked == Some(i),
                 on: self.sequence.rolling && self.sequence.at.as_ref().is_some_and(|a| a.step == i),
+                fade: scene.as_ref().filter(|s| i > 0 && was.steps[i - 1].scene != s.id && s.launch.transition != velo_core::Transition::Cut).map_or(0.0, |s| s.launch.duration * px),
+                carried: carried == Some(i),
             };
             let r = clip.show(ui, t, rect.shrink2(vec2(0.5, 0.0)), ui.scope_id().with(("clip", i)));
             if !busy {
@@ -652,8 +698,11 @@ impl App {
             if r.drag_started() && !busy {
                 egui::DragAndDrop::set_payload(ui.ctx(), widgets::BlockDrag(i));
             }
-            if r.clicked() {
+            if r.clicked() || r.secondary_clicked() {
                 self.timeline.picked = Some(i);
+            }
+            if !busy {
+                self.clip_menu(t, &r, i, q);
             }
             self.macro_lines(ui, t, Rect::from_x_y_ranges(rect.x_range(), lane(1).shrink2(vec2(0.0, 7.0)).y_range()), i, scene.as_deref(), was, q, edit, busy);
         }
@@ -694,13 +743,14 @@ impl App {
         painter.add(egui::Shape::convex_polygon(grip, color, Stroke::NONE));
         let r = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, tr!("Playhead")));
+        if let Some(p) = r.hover_pos().filter(|_| !busy && !r.dragged()) {
+            painter.vline(x(bar_near(beat_at(p.x), end, was)), ruler.top()..=edges[3], Stroke::new(1.0, color.gamma_multiply(0.4)));
+        }
         if !busy
             && (r.clicked() || r.dragged() || r.drag_stopped())
             && let Some(p) = r.interact_pointer_pos()
         {
-            // to the bar, over music to the beat
-            let step = if was.audio.is_some() { 1.0 } else { BAR };
-            let to = ((beat_at(p.x) / step).round() * step).min(end);
+            let to = bar_near(beat_at(p.x), end, was);
             if to != self.sequence.head || r.clicked() {
                 // (dragged while it plays, it lands where it's let go)
                 if self.sequence.rolling && !r.clicked() && !r.drag_stopped() {
@@ -710,6 +760,27 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A clip's right-click: what its settings and the keys above do, under the pointer.
+    fn clip_menu(&mut self, t: &Theme, r: &Response, i: usize, q: &mut Arc<Sequence>) {
+        kit::context_menu(t, r).show(|ui| {
+            let line = |icon, label| egui::Button::new(format!("{icon}  {label}"));
+            if ui.add(line(icons::PLAY, tr!("Play from here"))).clicked() {
+                self.play_from(q, i);
+            }
+            if ui.add_enabled(q.steps.len() < STEPS, line(icons::COPY, tr!("Double"))).clicked() {
+                self.double_block(q, i);
+            }
+            let looped = q.looped(i);
+            if kit::menu_tick(ui, t, looped, tr!("In the loop")).clicked() {
+                Arc::make_mut(q).set_looped(i, !looped);
+            }
+            ui.separator();
+            if ui.add(line(icons::TRASH, tr!("Remove"))).clicked() {
+                self.remove_block(q, i);
+            }
+        });
     }
 
     /// The repeated run: a bar over its blocks with how many times, its settings on a click; a
@@ -789,9 +860,16 @@ impl App {
         let Some(to) = step.macros else {
             // nothing set: a double click starts from where the knobs are
             if !busy && scene.macros.iter().any(|m| !m.targets.is_empty()) {
-                let r = ui.interact(lane, ui.scope_id().with(("macros", i)), Sense::click());
-                self.hint(&r, tr!("Double-click to set where its macros go, from where the knobs are now"));
-                if r.double_clicked() {
+                let r = ui.interact(lane, ui.scope_id().with(("macros", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr!("Set the macros")));
+                self.hint(&r, tr!("Click to set where its macros go, from where the knobs are now"));
+                let h = kit::hover(ui, t, &r);
+                if h > 0.0 {
+                    let room = lane.shrink2(vec2(2.0, 0.0));
+                    ui.painter().rect_filled(room, t.radius_sm, t.fg_text.gamma_multiply(0.05 * h));
+                    kit::icon_at(ui.painter(), room.intersect(ui.clip_rect()).center(), icons::PLUS, 14.0, t.fg_text.gamma_multiply(h));
+                }
+                if r.clicked() {
                     Arc::make_mut(q).steps[i].macros = Some(scene.macros.each_ref().map(|m| m.value));
                 }
             }
@@ -801,8 +879,10 @@ impl App {
         let from = left.filter(|_| step.glide).unwrap_or(to);
         let y = |v: f32| egui::lerp(lane.bottom()..=lane.top(), v);
         let painter = ui.painter().clone();
-        // two at the same height: each its own place along the clip's end
-        for (k, (m, _)) in scene.macros.iter().enumerate().filter(|(_, m)| !m.targets.is_empty()).enumerate() {
+        // their names, where a run of blocks that set them begins and there's room
+        let named = lane.width() > 90.0 && !(i > 0 && was.steps[i - 1].scene == step.scene && was.steps[i - 1].macros.is_some());
+        let (mut names, mut handles): (Vec<f32>, Vec<Pos2>) = Default::default();
+        for (m, _) in scene.macros.iter().enumerate().filter(|(_, m)| !m.targets.is_empty()) {
             let color = widgets::cap_color(t, m);
             painter.line_segment([pos2(lane.left(), y(from[m])), pos2(lane.right(), y(to[m]))], Stroke::new(1.5, color));
             // one that starts elsewhere than it was left, right after a block of the same scene
@@ -812,12 +892,26 @@ impl App {
             {
                 painter.vline(lane.left(), y(left[m])..=y(from[m]), Stroke::new(1.0, color.gamma_multiply(0.6)));
             }
-            let at = lane.right() - 7.0 - 11.0 * k as f32;
-            if busy || at < lane.left() + 4.0 {
+            if named {
+                // over its line, else under it: where no other line or name crosses it
+                let own = y(from[m]);
+                let lines = || scene.macros.iter().zip(from).filter(|(m, _)| !m.targets.is_empty()).map(|(_, v)| y(v)).filter(|l| *l != own);
+                if let Some(at) = [own - 6.0, own + 7.0].into_iter().find(|at| (lane.top()..=lane.bottom()).contains(at) && lines().all(|l| (l - at).abs() > 5.0) && names.iter().all(|n| (n - at).abs() > 9.0)) {
+                    let room = lane.width() * if step.glide { 0.4 } else { 0.7 };
+                    kit::fit_text(&painter, pos2(lane.left() + 5.0, at), egui::Align2::LEFT_CENTER, macro_name(scene, m), egui::FontId::proportional(t.text_xs), color, room);
+                    names.push(at);
+                }
+            }
+            if busy {
                 continue;
             }
-            let k = ((at - lane.left()) / lane.width()).clamp(0.0, 1.0);
-            let spot = pos2(at, y(egui::lerp(from[m]..=to[m], k)));
+            // at the clip's end, one beside the other only where they'd be one over the other
+            let place = |k: usize| {
+                let x = lane.right() - 7.0 - 11.0 * k as f32;
+                pos2(x, y(egui::lerp(from[m]..=to[m], ((x - lane.left()) / lane.width()).clamp(0.0, 1.0))))
+            };
+            let Some(spot) = (0..MACROS).map(place).take_while(|p| p.x > lane.left() + 4.0).find(|p| handles.iter().all(|h| h.distance(*p) > 9.5)) else { continue };
+            handles.push(spot);
             let r = ui.interact(Rect::from_center_size(spot, vec2(12.0, 14.0)), ui.scope_id().with(("macro", i, m)), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeVertical);
             if r.dragged()
                 && let (Some(p), Some(macros)) = (r.interact_pointer_pos(), &mut Arc::make_mut(q).steps[i].macros)
@@ -872,17 +966,21 @@ impl App {
             let bar = ((audio.second(beat_at(x)) - audio.at) * f64::from(audio.bpm) / 240.0 + 1e-3).floor();
             parts.iter().position(|p| bar >= p.bar as f64 && bar < (p.bar + p.bars) as f64)
         };
+        let from = seen.left().max(lane.left() + INSET).ceil();
         let (mut was_in, mut free) = (None, f32::NEG_INFINITY);
-        for column in seen.left().floor() as i32..seen.right().ceil() as i32 {
+        for column in from as i32..seen.right().ceil() as i32 {
             let x = column as f32;
             let now = part_at(x);
             if now == was_in {
                 continue;
             }
             was_in = now;
-            let (Some(part), true) = (now.map(|i| parts[i]), x >= lane.left() + INSET) else { continue };
+            let Some(part) = now.map(|i| parts[i]) else { continue };
             let color = if part.kind == Kind::Drop { t.accent } else { t.fg_text.gamma_multiply(0.75) };
-            painter.vline(x, lane.y_range(), Stroke::new(1.0, color.gamma_multiply(0.6)));
+            // (the first in sight may have begun out of it: its name alone, at the edge)
+            if x > from {
+                painter.vline(x, lane.y_range(), Stroke::new(1.0, color.gamma_multiply(0.6)));
+            }
             let label = painter.layout_no_wrap(part_name(part.kind).into(), t.small(), color);
             // (no room before the last one's end: its line alone)
             if x > free {
@@ -1053,8 +1151,7 @@ impl App {
             self.remove_block(q, i);
         }
         if r[1].clicked() {
-            self.sequence.seek(f64::from(q.bar_of(i)) * BAR);
-            (self.settings.autopilot.on, self.settings.autopilot.sequence) = (true, true);
+            self.play_from(q, i);
         }
     }
 }
@@ -1070,6 +1167,10 @@ struct Clip<'a> {
     picked: bool,
     /// It's the one playing.
     on: bool,
+    /// How long its scene takes to come in over the one before, in points.
+    fade: f32,
+    /// It's being dragged elsewhere.
+    carried: bool,
 }
 
 impl Clip<'_> {
@@ -1083,16 +1184,30 @@ impl Clip<'_> {
         let film = rect.with_min_y(title.bottom());
         painter.rect_filled(rect, t.radius_sm, dark);
         if let Some(shot) = self.shot {
-            // whole pictures side by side, the first ones out of sight left out
-            let wide = film.height() * 16.0 / 9.0;
+            // as many pictures as fit, each as wide as the next, cropped from the middle; the
+            // ones out of sight left out
+            const SHAPE: f32 = 16.0 / 9.0;
+            let many = (film.width() / (film.height() * SHAPE)).round().max(1.0);
+            let wide = film.width() / many;
+            let shape = wide / film.height();
+            let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2((shape / SHAPE).min(1.0), (SHAPE / shape).min(1.0)));
             let seen = painter.clip_rect();
-            let first = ((seen.left() - film.left()) / wide).floor().max(0.0);
-            let mut x = film.left() + first * wide;
-            while x < seen.right() {
-                painter.image(shot, Rect::from_min_size(pos2(x, film.top()), vec2(wide - 1.0, film.height())), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), t.picture_tint());
-                x += wide;
+            let of = |x: f32| ((x - film.left()) / wide).clamp(0.0, many);
+            for k in of(seen.left()).floor() as usize..of(seen.right()).ceil() as usize {
+                let x = film.left() + k as f32 * wide;
+                painter.image(shot, Rect::from_min_size(pos2(x, film.top()), vec2(wide, film.height())), uv, t.picture_tint());
+                if k > 0 {
+                    painter.vline(x, film.y_range(), Stroke::new(1.0, t.bg_base.gamma_multiply(0.7)));
+                }
             }
             painter.rect_filled(film, 0, egui::Color32::BLACK.gamma_multiply(if self.on || self.picked { 0.05 } else { 0.32 - 0.16 * h }));
+        }
+        // it comes in over the one before along this slope
+        let fade = self.fade.min(film.width());
+        if fade > 5.0 {
+            let (foot, top, end) = (film.left_bottom(), film.left_top(), pos2(film.left() + fade, film.top()));
+            painter.add(egui::Shape::convex_polygon(vec![foot, top, end], t.bg_base.gamma_multiply(0.72), Stroke::NONE));
+            painter.line_segment([foot, end], Stroke::new(1.0, t.fg_text.gamma_multiply(0.7)));
         }
         painter.rect_filled(title, egui::CornerRadius { nw: t.radius_sm, ne: t.radius_sm, sw: 0, se: 0 }, if self.on { t.accent } else { Theme::mix(light, dark, 0.25) });
         let ink = if self.on { t.bg_base } else { egui::Color32::WHITE };
@@ -1105,11 +1220,15 @@ impl Clip<'_> {
             room -= length.size().x + 8.0;
             painter.galley(pos2(inner.right() - length.size().x, inner.center().y - length.size().y / 2.0), length, ink);
         }
-        if room > 8.0 {
+        // (a couple of letters and an ellipsis say nothing: its picture does)
+        if room > 24.0 {
             kit::fit_text(&painter, inner.left_center(), egui::Align2::LEFT_CENTER, self.name, t.small(), ink, room);
         }
         let edge = if self.picked { Stroke::new(2.0, t.fg_text) } else { Stroke::new(1.0, if self.on { t.accent } else { Theme::mix(t.bg_base, t.fg_muted, h) }) };
         painter.rect_stroke(rect, t.radius_sm, edge, egui::StrokeKind::Inside);
+        if self.carried {
+            painter.rect_filled(rect, t.radius_sm, t.bg_base.gamma_multiply(0.6));
+        }
         kit::focus_ring(ui, t, &r, t.radius_sm);
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} · {}", self.name, bars_text(self.bars))));
         r

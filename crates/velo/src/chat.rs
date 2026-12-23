@@ -1008,13 +1008,11 @@ impl App {
                     ui.add(egui::Spinner::new().size(12.0));
                     ui.label(small(t, tr!("Trying {}…", who(&self.settings.ai, &self.chat.codex_models))).color(t.fg_muted));
                 }
-                Some(result) => {
-                    let (dot, said) = match result {
-                        Ok(s) => (t.lit(Theme::TONE_DONE), s),
-                        Err(e) => (t.error, e),
-                    };
+                // (the guide below says what's wrong, and what to do)
+                Some(Err(_)) => {}
+                Some(Ok(said)) => {
                     let (rect, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 3.5, dot);
+                    ui.painter().circle_filled(rect.center(), 3.5, t.lit(Theme::TONE_DONE));
                     ui.label(small(t, who(&self.settings.ai, &self.chat.codex_models)).color(t.fg_text));
                     ui.add(Label::new(small(t, said).color(t.fg_muted)).wrap());
                 }
@@ -1696,7 +1694,7 @@ impl App {
             ui.set_width(260.0);
             ui.spacing_mut().item_spacing.y = 2.0;
             if models.len() > 12 {
-                ui.add(kit::field(&mut self.chat.filter).hint_text(format!("{}  {}", icons::MAGNIFYING_GLASS, tr!("Search…"))).desired_width(ui.available_width()));
+                kit::input(ui, t, Some(icons::MAGNIFYING_GLASS), &mut self.chat.filter, tr!("Search…"), f32::INFINITY);
                 ui.add_space(t.gap);
             }
             let words = self.chat.filter.to_lowercase();
@@ -2450,7 +2448,10 @@ fn guide_card(ui: &mut Ui, t: &Theme, name: &str, status: &str, ready: Option<bo
         let caret = pos2(rect.right() - t.pad - 6.0, rect.center().y);
         kit::icon_turned(ui.painter(), caret, icons::CARET_DOWN, 13.0, t.fg_muted, if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 });
         let (named, _) = kit::fit_text(ui.painter(), pos2(x, rect.center().y), Align2::LEFT_CENTER, name, t.body(), t.fg_text, caret.x - 12.0 - x);
-        kit::fit_text(ui.painter(), pos2(named.right() + t.gap * 2.0, rect.center().y), Align2::LEFT_CENTER, status, Theme::mono(t.text_xs), t.fg_muted, caret.x - 12.0 - named.right() - t.gap * 2.0);
+        let (_, cut) = kit::fit_text(ui.painter(), pos2(named.right() + t.gap * 2.0, rect.center().y), Align2::LEFT_CENTER, status, Theme::mono(t.text_xs), t.fg_muted, caret.x - 12.0 - named.right() - t.gap * 2.0);
+        if cut {
+            r.on_hover_text(status);
+        }
         if open {
             Frame::new().inner_margin(egui::Margin { left: t.pad as i8, right: t.pad as i8, top: 0, bottom: t.pad as i8 }).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(t.gap, t.gap);

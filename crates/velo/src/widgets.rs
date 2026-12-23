@@ -1506,7 +1506,9 @@ pub fn scene_card(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, 
         let text = if over { tr!("ON TOP") } else { tr!("UNDER") }.to_string();
         let color = if on { Theme::mix(t.accent, t.fg_text, 0.65) } else { t.fg_muted };
         let w = painter.layout_no_wrap(text.clone(), Theme::mono(t.text_xs), color).size().x + 10.0;
-        chip(pos2(inner.right() - w - 28., inner.top() + 3.), text, color);
+        // (a pad has a note, a card of Studio's a button in that corner)
+        let corner = if state.note.is_some() { vec2(0.0, 0.0) } else { vec2(28.0, 3.0) };
+        chip(pos2(inner.right() - w - corner.x, inner.top() + corner.y), text, color);
     }
     // its emoji and its name, over the shade
     let mut x = inner.left();
@@ -1551,27 +1553,39 @@ pub fn scene_row(ui: &mut Ui, t: &Theme, index: usize, name: &str, icon: &str, h
             paint_gradient(&painter, thumb, CornerRadius::same(3), |p| Theme::mix(a, b, (p.x - thumb.left()) / thumb.width()));
         }
     }
-    // what it's doing, at the end
+    let mut x = thumb.right() + t.pad;
+    if !icon.is_empty() {
+        painter.text(pos2(x, y), Align2::LEFT_CENTER, icon, egui::FontId::proportional(13.0), egui::Color32::WHITE);
+        x += 20.0;
+    }
+    // what it's doing, at the end: a word goes there only where it leaves the name some room
+    let needs = painter.layout_no_wrap(name.to_string(), t.body(), t.fg_text).size().x.min(64.0);
+    let word = |right: f32, text: &str, color| {
+        let galley = painter.layout_no_wrap(text.to_string(), Theme::mono(t.text_xs), color);
+        let at = pos2(right - galley.size().x, y - galley.size().y / 2.0);
+        (at.x - t.gap - x >= needs).then(|| {
+            painter.galley(at, galley, color);
+            at.x - t.gap
+        })
+    };
     let mut right = rect.right() - if state.layer.is_some() { 34. } else { 10. };
     if let Some(pulse) = state.live {
         let dot = pos2(right - 3.0, y);
         painter.circle_filled(dot, 3.0 + 3.0 * pulse, t.accent.gamma_multiply(0.3 * pulse));
         painter.circle_filled(dot, 3.0, t.accent);
-        right = painter.text(pos2(right - 12.0, y), Align2::RIGHT_CENTER, tr!("LIVE"), Theme::mono(t.text_xs), t.accent).left() - t.gap;
+        right = word(right - 12.0, tr!("LIVE"), t.accent).unwrap_or(right - 12.0);
     } else if let Some(progress) = state.armed {
         ring(&painter, t, pos2(right - 8.0, y), progress);
         right -= 22.0;
     } else if let Some((over, on)) = state.layer {
         let text = if over { tr!("ON TOP") } else { tr!("UNDER") };
-        right = painter.text(pos2(right, y), Align2::RIGHT_CENTER, text, Theme::mono(t.text_xs), if on { Theme::mix(t.accent, t.fg_text, 0.55) } else { t.fg_muted }).left() - t.gap;
+        right = word(right, text, if on { Theme::mix(t.accent, t.fg_text, 0.55) } else { t.fg_muted }).unwrap_or(right);
     }
     if state.heavy {
-        right = painter.text(pos2(right, y), Align2::RIGHT_CENTER, tr!("HEAVY HERE"), Theme::mono(t.text_xs), t.warn).left() - t.gap;
-    }
-    let mut x = thumb.right() + t.pad;
-    if !icon.is_empty() {
-        painter.text(pos2(x, y), Align2::LEFT_CENTER, icon, egui::FontId::proportional(13.0), egui::Color32::WHITE);
-        x += 20.0;
+        right = word(right, tr!("HEAVY HERE"), t.warn).unwrap_or_else(|| {
+            kit::icon_at(&painter, pos2(right - 7.0, y), crate::icons::WARNING, 12.0, t.warn);
+            right - 14.0 - t.gap
+        });
     }
     kit::fit_text(&painter, pos2(x, y), Align2::LEFT_CENTER, name, t.body(), Theme::mix(t.fg_muted, t.fg_text, (0.55 + 0.45 * h.max(k)).min(1.0)), right - x);
     kit::focus_ring(ui, t, &resp, t.radius_sm);
@@ -1672,7 +1686,8 @@ fn ghost_card(painter: &Painter, t: &Theme, rect: Rect, angle: f32, key: usize, 
 }
 
 /// Fills a rounded `rect` with a color that varies over it (`at` each point), as a fan from its
-/// middle: exact for colors that change linearly across each half.
+/// middle: exact for colors that change linearly across each half (hence the points in the
+/// middle of its sides).
 fn paint_gradient(painter: &Painter, rect: Rect, radius: CornerRadius, at: impl Fn(Pos2) -> egui::Color32) {
     painter.add(Shape::mesh(gradient_mesh(rect, radius, at)));
 }
@@ -1683,10 +1698,18 @@ fn gradient_mesh(rect: Rect, radius: CornerRadius, at: impl Fn(Pos2) -> egui::Co
     egui::epaint::tessellator::path::rounded_rectangle(&mut outline, egui::epaint::RoundedRect::new(rect, radius));
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(rect.center(), at(rect.center()));
-    for &p in &outline {
+    let c = rect.center();
+    for (i, &p) in outline.iter().enumerate() {
         mesh.colored_vertex(p, at(p));
+        let q = outline[(i + 1) % outline.len()];
+        for (a, b) in [(p.x - c.x, q.x - c.x), (p.y - c.y, q.y - c.y)] {
+            if a * b < 0.0 {
+                let mid = p.lerp(q, a / (a - b));
+                mesh.colored_vertex(mid, at(mid));
+            }
+        }
     }
-    let n = outline.len() as u32;
+    let n = mesh.vertices.len() as u32 - 1;
     for i in 0..n {
         mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
     }
@@ -2136,6 +2159,23 @@ mod tests {
             let moved = frame(vec![egui::Event::PointerMoved(end)]).1;
             assert_eq!(moved, Some((upper, if upper { 0.25 } else { 0.75 })));
             frame(vec![button(end, false)]);
+        }
+    }
+
+    #[test]
+    fn a_slim_rows_badges_leave_its_name_room() {
+        let (ctx, t) = (egui::Context::default(), Theme::default());
+        crate::theme::install_fonts(&ctx);
+        for width in [174.0, 230.0] {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 60.0))), ..Default::default() };
+            let mut row = Rect::NOTHING;
+            let out = ctx.run_ui(input, |ui| row = scene_row(ui, &t, 0, "Kaleido Bloom", "", 0.3, CardState { live: Some(0.0), heavy: true, ..Default::default() }).rect);
+            let mut texts: Vec<Rect> = out.shapes.iter().filter_map(|s| if let Shape::Text(text) = &s.shape { Some(text.visual_bounding_rect()) } else { None }).collect();
+            out.drop_without_applying_deltas();
+            texts.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            assert!(texts.windows(2).all(|w| w[0].right() <= w[1].left() + 1.0), "{width}: {texts:?}");
+            // (its number, then the name past the picture)
+            assert!(texts[1].left() >= row.left() + 76.0 && texts[1].width() > 30.0, "{width}: {texts:?}");
         }
     }
 

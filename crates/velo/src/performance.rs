@@ -147,7 +147,7 @@ impl App {
     /// How tall what's next is under its title: three controls' height of picture and settings,
     /// the beats, the fader with its names, the two keys.
     fn next_h(&self, t: &Theme) -> f32 {
-        3.0 * t.control_h + 4.0 * t.gap + 6.0 + (t.text_sm + 2.0) + 40.0 + t.control_h + 8.0 * t.gap + 3.5 * t.pad
+        settings_h(t) + 6.0 + (t.text_sm + 2.0) + 40.0 + t.control_h + 8.0 * t.gap + 2.0 * t.pad
     }
 
     /// The mix zone's title: what's on air, and the two keys that save a show, where a hand
@@ -238,13 +238,13 @@ impl App {
         let c = self.session.project.canvas;
         let aspect = c.width.max(1) as f32 / c.height.max(1) as f32;
         let wide = ui.available_width() - 2.0 * t.pad;
-        let settings = 3.0 * t.control_h + 4.0 * t.gap;
+        let settings = settings_h(t);
         body(ui, t, |ui| {
             ui.horizontal_top(|ui| {
                 let live = self.live.as_ref();
                 let tex = live.and_then(|l| l.cue.as_ref()?.image.as_ref().map(|i| i.id()));
                 let empty = if stage.cue.is_none() { tr!("Choose another scene") } else { tr!("Waiting for video") };
-                self.live_monitor(ui, t, vec2((settings * aspect).min(wide * 0.5), settings), tex, t.warn, empty);
+                self.live_monitor(ui, t, vec2((settings * aspect).min(wide * 0.55), settings), tex, t.warn, empty);
                 ui.vertical(|ui| self.transition_settings(ui, t));
             });
             // the bar's four beats, over the fader they time
@@ -288,7 +288,6 @@ impl App {
                         if kit::icon_button(ui, t, icons::SLIDERS_HORIZONTAL, &self.tip(tr!("Their order, opacity and blend"), "stage.layers"), self.layers_open).clicked() {
                             self.command("stage.layers");
                         }
-                        ui.label(RichText::new(tr!("Click to toggle")).font(t.small()).color(t.fg_muted));
                     });
                 });
                 rule(ui, t);
@@ -340,7 +339,7 @@ impl App {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             for (s, i, m) in assigned {
-                                let drives = m.targets.iter().map(|x| x.param.as_str()).collect::<Vec<_>>().join(", ");
+                                let drives = self.drives(m);
                                 ui.allocate_ui_with_layout(vec2(slot, crate::MACROS_H + t.text_xs + 4.0), egui::Layout::top_down(egui::Align::Center), |ui| self.macro_knob(ui, &t, &s.id, i, m, &drives));
                             }
                         });
@@ -360,7 +359,7 @@ impl App {
             if kit::switch(ui, t, &mut auto, tr!("Autopilot")).changed() {
                 self.settings.autopilot.on = auto;
             }
-            self.autopilot_button(ui, t);
+            self.autopilot_button(ui, t, true);
         });
         ui.spacing_mut().item_spacing.y = t.gap * 2.0;
         let mixing = self.live.as_ref().is_some_and(|l| l.mix > 0.0);
@@ -399,7 +398,7 @@ impl App {
             if let Some(i) = kit::choice_menu(ui, t, &button, Some(at), || styles.iter().map(|s| i18n::t(s.label()))) {
                 l.mix_style = styles[i];
             }
-            kit::scrub(ui, t, tr!("Duration in beats"), &mut l.mix_beats, 1..=32, ui.available_width());
+            kit::scrub(ui, t, tr!("BEATS"), &mut l.mix_beats, 1..=32, ui.available_width()).on_hover_text(tr!("Duration in beats"));
             let times = [tr!("Now"), tr!("Beat"), tr!("Bar"), tr!("4 bars")];
             let at = Quantize::ALL.iter().position(|q| *q == l.mix_quantize).unwrap_or_default();
             let start = kit::select_named(ui, t, tr!("Starts on"), times[at]);
@@ -480,11 +479,17 @@ impl App {
             Quantize::Bars4 => tr!("4 bars"),
         };
         let note = match layer {
-            Some((_, true)) => tr!("ON").to_string(),
+            Some((_, true)) => match s.opacity {
+                Some(o) if o < 1.0 => format!("{} · {:.0}%", tr!("ON"), o * 100.0),
+                _ => tr!("ON").to_string(),
+            },
             Some((_, false)) => tr!("OFF").to_string(),
             None => format!("{} · {timing}", i18n::t(s.launch.transition.label())),
         };
-        let prepared = l.is_some_and(|l| l.cue.as_ref().is_some_and(|c| c.scene == s.id));
+        // (in the timeline's tab there's no next to set)
+        let to_drag = self.workspace == Workspace::Timeline;
+        let on_air = l.is_some_and(|l| l.live_scene() == Some(&s.id));
+        let prepared = !to_drag && l.is_some_and(|l| l.cue.as_ref().is_some_and(|c| c.scene == s.id));
         let state = widgets::CardState {
             layer,
             live: l.filter(|l| l.live_scene() == Some(&s.id)).map(|l| if t.disable_effects || t.motion == 0. { 0. } else { l.clock()[1] }),
@@ -492,12 +497,20 @@ impl App {
             shot: l.and_then(|l| l.shot(&s.id)),
             // a pad to hit, not a row to read: the picture's own shape
             height: Some((ui.available_width() * 9.0 / 16.0).clamp(96.0, 260.0)),
-            note: Some((&note, if prepared { t.warn } else { egui::Color32::WHITE.gamma_multiply(0.65) })),
+            note: Some((
+                &note,
+                if prepared {
+                    t.warn
+                } else if matches!(layer, Some((_, true))) {
+                    t.accent
+                } else {
+                    egui::Color32::WHITE.gamma_multiply(0.65)
+                },
+            )),
             ..Default::default()
         };
-        let can_prepare = layer.is_none() && l.is_some_and(|l| l.live_scene() != Some(&s.id) && l.mix == 0. && l.engine.status.armed().is_none());
+        let can_prepare = layer.is_none() && l.is_some_and(|l| l.mix == 0. && l.engine.status.armed().is_none());
         let r = widgets::scene_card(ui, t, i, &s.name, &s.icon, widgets::hue_of(&s.id), state).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let to_drag = self.workspace == Workspace::Timeline;
         let tip = match layer {
             Some(_) => tr!("Click to toggle"),
             None if to_drag => tr!("Drag it onto the timeline · click to launch it"),
@@ -509,10 +522,16 @@ impl App {
             egui::DragAndDrop::set_payload(ui.ctx(), widgets::SceneDrag(s.id.clone()));
         }
         let mut prepare = false;
-        if layer.is_none() {
+        if layer.is_none() && !to_drag && !on_air {
             let eye = Rect::from_min_max(r.rect.max - egui::Vec2::splat(t.control_h + t.gap), r.rect.max - egui::Vec2::splat(t.gap));
             let mut over = ui.new_child(egui::UiBuilder::new().max_rect(eye));
-            over.add_enabled_ui(can_prepare, |ui| prepare = kit::icon_button(ui, t, icons::EYE, &tr!("Preview {} without launching", s.name), prepared).clicked());
+            over.add_enabled_ui(can_prepare, |ui| {
+                // (next's own colour, as its border)
+                let label = tr!("Preview {} without launching", s.name);
+                let r = kit::icon_button_with(ui, t, icons::EYE, 0.0, &label, false, prepared.then_some(t.warn));
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, prepared, &label));
+                prepare = r.clicked();
+            });
         }
         if prepared {
             ui.painter().rect_stroke(r.rect, t.radius_md, egui::Stroke::new(1.5, t.warn), egui::StrokeKind::Inside);
@@ -527,6 +546,11 @@ impl App {
             }
         }
     }
+}
+
+/// How tall the next scene's three settings are, and its picture beside them.
+fn settings_h(t: &Theme) -> f32 {
+    3.0 * (t.control_h + 4.0) + 4.0 * t.gap
 }
 
 #[cfg(test)]

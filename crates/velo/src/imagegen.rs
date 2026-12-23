@@ -478,6 +478,7 @@ impl App {
                     }
                 }
             });
+            ui.add_space(t.pad);
             kit::divider(ui, t);
             kit::setting(ui, t, tr!("Model"), tr!("Empty: the one the server runs."), |ui| kit::input(ui, t, Some(icons::STACK), &mut p.model, "", 260.0));
             kit::divider(ui, t);

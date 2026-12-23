@@ -956,7 +956,7 @@ impl App {
         let (mut pattern, mut lead) = (live.pattern, self.settings.lead_ms);
         let done = self.tip(tr!("Done"), "stage.adjust");
         let pattern_tip = self.tip(tr!("A grid, a circle and color bars on the outputs, for lining up a projector"), "stage.pattern");
-        let frame = kit::window_frame(ctx, &t).fill(t.bg_panel).inner_margin(3);
+        let frame = kit::window_frame(ctx, &t).fill(t.bg_panel);
         // first at the canvas' left, clear of the preview card in its top-right corner
         let at = self.center_rect.map_or(egui::pos2(260.0, 80.0), |r| r.left_top() + egui::vec2(t.pad, t.pad));
         let edit = |change: &dyn Fn(&mut velo_engine::Projection)| {
@@ -2226,7 +2226,8 @@ impl App {
                 }
             });
             ui.add_space(t.gap);
-            ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), t.control_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = t.pad;
                 if ui.color_edit_button_srgb(&mut rgb).changed() {
                     choice = Some(rgb);
                 }
@@ -2370,46 +2371,49 @@ impl App {
             if keys.is_empty() {
                 continue;
             }
-            match groups.last_mut() {
-                Some((g, list)) if *g == c.group => list.push((keys, c.label)),
-                _ => groups.push((c.group, vec![(keys, c.label)])),
+            match groups.iter_mut().find(|g| g.0 == c.group) {
+                Some((_, list)) => list.push((keys, c.label)),
+                None => groups.push((c.group, vec![(keys, c.label)])),
             }
         }
         for (group, list) in keymap::FIXED {
             groups.push((group, list.iter().map(|(k, what)| (vec![k.to_string()], *what)).collect()));
         }
         let title = tr!("Keyboard shortcuts · {} layout", map.preset.name());
-        let width = (ctx.content_rect().width() - 48.0).min(720.0);
+        let width = (ctx.content_rect().width() - 48.0).min(860.0);
         let height = ctx.content_rect().height() - 140.0;
-        let ((), close) = kit::modal(ctx, &t, "shortcuts", &title, width, |ui| {
+        let ((), close) = kit::modal_flush(ctx, &t, "shortcuts", &title, width, |ui| {
             // a short window scrolls the sheet
             // (as tall as it needs up to that: a modal only knows last frame's size, so it can't grow into it)
             egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(ui, |ui| {
-                ui.columns(COLUMNS, |cols| {
-                    // fill the columns in order, each about as long as the others
-                    let total: usize = groups.iter().map(|g| g.1.len() + 2).sum();
-                    let (mut col, mut lines) = (0, 0);
-                    for (group, list) in &groups {
-                        if lines > total * (col + 1) / COLUMNS && col < COLUMNS - 1 {
-                            col += 1;
-                        }
-                        lines += list.len() + 2;
-                        let ui = &mut cols[col];
-                        kit::caps(ui, &t, &i18n::t(group).to_uppercase());
-                        for (keys, what) in list {
-                            ui.horizontal(|ui| {
-                                for (i, k) in keys.iter().enumerate() {
-                                    if i > 0 {
-                                        ui.label(RichText::new("/").small().color(t.fg_muted));
+                egui::Frame::new().inner_margin(t.pad + 4.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(t.gap * 2.0, t.gap * 2.0);
+                    ui.columns(COLUMNS, |cols| {
+                        // fill the columns in order, each about as long as the others
+                        let total: usize = groups.iter().map(|g| g.1.len() + 2).sum();
+                        let (mut col, mut lines) = (0, 0);
+                        for (group, list) in &groups {
+                            if lines > total * (col + 1) / COLUMNS && col < COLUMNS - 1 {
+                                col += 1;
+                            }
+                            lines += list.len() + 2;
+                            let ui = &mut cols[col];
+                            kit::caps(ui, &t, &i18n::t(group).to_uppercase());
+                            for (keys, what) in list {
+                                ui.horizontal(|ui| {
+                                    for (i, k) in keys.iter().enumerate() {
+                                        if i > 0 {
+                                            ui.label(RichText::new("/").small().color(t.fg_muted));
+                                        }
+                                        kbd(ui, &t, k);
                                     }
-                                    kbd(ui, &t, k);
-                                }
-                                ui.add(egui::Label::new(RichText::new(i18n::t(what)).color(t.fg_text)).truncate());
-                            });
+                                    ui.add(egui::Label::new(RichText::new(i18n::t(what)).color(t.fg_text)).truncate());
+                                });
+                            }
+                            ui.add_space(t.pad);
                         }
-                        ui.add_space(t.pad);
-                    }
-                })
+                    })
+                });
             });
         });
         if close {
@@ -2599,7 +2603,7 @@ pub(crate) fn audio_menu(ui: &mut Ui, t: &Theme, state: &AudioState, current: Op
     let (mut pick, mut help) = (None, false);
     // nothing arrives: the way to the permission first (macOS: the one that holds it)
     if cfg!(target_os = "macos") && matches!(state.hearing, Hearing::Nothing | Hearing::Waiting) {
-        help = ui.button(format!("{}  {}", icons::INFO, tr!("Let Velo hear the computer…"))).clicked();
+        help = ui.button(format!("{}  {}", icons::INFO, tr!("Allow computer audio…"))).clicked();
         ui.separator();
     }
     let mut inputs: Vec<(&str, Input, String)> = vec![("", Input::Computer, format!("{}  {}", icons::SPEAKER_HIGH, tr!("Computer audio"))), ("", Input::Default, format!("{}  {}", icons::MICROPHONE, tr!("Default input")))];

@@ -170,15 +170,19 @@ pub fn scrub_with(ui: &mut Ui, t: &Theme, label: &str, drag: egui::DragValue<'_>
     let fill = t.bg_field;
     let inner = Frame::new().fill(fill).corner_radius(CornerRadius::same(t.radius_sm)).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
         ui.set_width(width - 16.0);
-        ui.set_height(t.control_h);
+        // as tall as a select and a slider: they share columns
+        ui.set_height(t.control_h + 4.0);
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new(label).font(Theme::mono(t.text_xs)).color(t.fg_muted));
             ui.style_mut().override_font_id = Some(Theme::mono(t.text_sm));
             let v = ui.visuals_mut();
-            for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
-                (w.weak_bg_fill, w.bg_fill, w.bg_stroke) = (fill, fill, Stroke::NONE);
+            // (nothing under the number: switched off, a second faded fill would show as a box)
+            for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+                (w.weak_bg_fill, w.bg_fill, w.bg_stroke) = (Color32::TRANSPARENT, Color32::TRANSPARENT, Stroke::NONE);
             }
-            ui.add_sized(ui.available_size(), drag)
+            // on the right, as a select's choice and a slider's value; the whole field drags
+            ui.spacing_mut().button_padding.x = 0.0;
+            ui.with_layout(Layout::right_to_left(Align::Center).with_main_align(Align::Max).with_main_justify(true).with_cross_justify(true), |ui| ui.add(drag)).inner
         })
         .inner
     });
@@ -207,7 +211,7 @@ pub fn caps(ui: &mut Ui, t: &Theme, text: &str) -> Response {
 /// A label written in capitals (as the strings and their translations are) set in sentence
 /// case, read faster than tracked capitals: its first letter up, the rest down, acronyms kept.
 pub fn sentence(text: &str) -> String {
-    const KEPT: [&str; 19] = ["IA", "Velo", "macOS", "AI", "MCP", "MIDI", "OSC", "NDI", "BPM", "GPU", "CPU", "UI", "ISF", "WGSL", "FPS", "LFO", "HAP", "API", "URL"];
+    const KEPT: [&str; 20] = ["Art-Net", "IA", "Velo", "macOS", "AI", "MCP", "MIDI", "OSC", "NDI", "BPM", "GPU", "CPU", "UI", "ISF", "WGSL", "FPS", "LFO", "HAP", "API", "URL"];
     let mut out = String::with_capacity(text.len());
     for (i, word) in text.split(' ').enumerate() {
         if i > 0 {
@@ -215,15 +219,17 @@ pub fn sentence(text: &str) -> String {
         }
         // an acronym, bare or in brackets ("(MCP)")
         let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
-        if KEPT.contains(&bare) {
-            out.push_str(word);
-        } else if i == 0 {
-            let mut chars = word.chars();
+        // or after an apostrophe ("UN'IA")
+        let last = bare.rsplit(['\'', '’']).next().unwrap_or(bare);
+        let (plain, kept) = word.split_at(if KEPT.contains(&last) { word.rfind(last).unwrap_or(0) } else { word.len() });
+        if i == 0 {
+            let mut chars = plain.chars();
             out.extend(chars.next().into_iter().flat_map(char::to_uppercase));
             out.push_str(&chars.as_str().to_lowercase());
         } else {
-            out.push_str(&word.to_lowercase());
+            out.push_str(&plain.to_lowercase());
         }
+        out.push_str(kept);
     }
     out
 }
@@ -435,12 +441,16 @@ pub fn setting<R>(ui: &mut Ui, t: &Theme, title: &str, detail: &str, add: impl F
     let under = ui.painter().add(egui::Shape::Noop);
     let row = ui.horizontal_top(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            // (at least a control tall: a row of just its title sits in the middle of it)
+            ui.set_min_height(t.control_h);
+            let top = ui.min_rect().top();
             let out = add(ui);
+            let tall = (ui.min_rect().bottom() - top).clamp(t.control_h, t.control_h + 4.0);
             ui.add_space(t.pad * 2.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 // the title's line on the control's middle
-                ui.add_space((t.control_h - t.text_md - 4.0) / 2.0);
+                ui.add_space((tall - t.text_md - 4.0) / 2.0);
                 ui.label(RichText::new(title).font(t.body()).color(t.fg_text));
                 if !detail.is_empty() {
                     hint(ui, t, detail);
@@ -659,7 +669,8 @@ pub fn panel_toggle(ui: &mut Ui, t: &Theme, icon: &str, angle: f32, label: &str,
     resp
 }
 
-fn icon_button_with(ui: &mut Ui, t: &Theme, icon: &str, angle: f32, label: &str, on: bool, color: Option<Color32>) -> Response {
+/// An [`icon_button`] with its glyph turned, in a `color` of its own.
+pub fn icon_button_with(ui: &mut Ui, t: &Theme, icon: &str, angle: f32, label: &str, on: bool, color: Option<Color32>) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(t.control_h, t.control_h), Sense::click());
     let enabled = ui.is_enabled();
     let h = if enabled { hover(ui, t, &resp) } else { 0.0 };
@@ -1294,7 +1305,7 @@ pub fn choose(ui: &mut Ui, t: &Theme, items: &[(&str, impl AsRef<str>)], current
     let (mut query, mut at) = ui.data(|d| d.get_temp::<(u64, String, Option<usize>)>(id)).filter(|(seen, ..)| seen + 1 >= pass).map_or((String::new(), None), |(_, q, a)| (q, a));
     Frame::new().inner_margin(egui::Margin { left: t.pad as i8, right: t.pad as i8, top: 0, bottom: t.pad as i8 }).show(ui, |ui| {
         unmenu(ui);
-        let r = ui.add(field(&mut query).hint_text(format!("{}  {}", crate::icons::MAGNIFYING_GLASS, tr!("Search…"))).desired_width(f32::INFINITY));
+        let r = input(ui, t, Some(crate::icons::MAGNIFYING_GLASS), &mut query, tr!("Search…"), f32::INFINITY);
         r.request_focus();
         if r.changed() {
             at = Some(0);
@@ -1361,26 +1372,33 @@ pub fn choose(ui: &mut Ui, t: &Theme, items: &[(&str, impl AsRef<str>)], current
 // Light
 // ---------------------------------------------------------------------------
 
+/// How far the pointer's light goes on a card.
+const REACH: f32 = 160.0;
+
+/// How much of the pointer's light a card catches, 0 to 1: all of it under the pointer, none
+/// further away than half its reach.
+fn caught(ui: &Ui, t: &Theme, rect: Rect) -> f32 {
+    let Some(p) = ui.ctx().pointer_hover_pos().filter(|_| !t.disable_effects) else { return 0.0 };
+    (1.0 - rect.distance_to_pos(p) / (REACH * 0.5)).max(0.0)
+}
+
+/// A card's border in that light, for whatever draws a piece of it over the spotlight's own.
+pub fn lit_edge(ui: &Ui, t: &Theme, rect: Rect) -> Color32 {
+    Theme::mix(t.line, t.fg_muted, 0.7 * caught(ui, t, rect))
+}
+
 /// React Bits' Spotlight Card: a soft light that follows the pointer across a card and
 /// reaches cards nearby; the border catches it.
 pub fn spotlight(ui: &Ui, t: &Theme, rect: Rect, corner: CornerRadius) {
-    if t.disable_effects {
-        return;
-    }
-    let Some(p) = ui.ctx().pointer_hover_pos() else { return };
-    const REACH: f32 = 160.0;
-    let distance = rect.distance_to_pos(p);
-    if distance > REACH * 0.5 {
-        return;
-    }
-    let strength = 1.0 - distance / (REACH * 0.5);
+    let strength = caught(ui, t, rect);
+    let Some(p) = ui.ctx().pointer_hover_pos().filter(|_| strength > 0.0) else { return };
     // the glow is a radial texture laid over the card's own rounded shape: a clip rect would
     // leave it showing in the corners
     let glow = Rect::from_center_size(p, Vec2::splat(REACH * 2.0));
     let uv = Rect::from_min_max(((rect.min - glow.min) / glow.size()).to_pos2(), ((rect.max - glow.min) / glow.size()).to_pos2());
     let fill = t.fg_text.gamma_multiply(0.07 * strength);
     ui.painter().add(egui::epaint::RectShape::filled(rect, corner, fill).with_texture(glow_texture(ui.ctx()), uv));
-    ui.painter().rect_stroke(rect, corner, Stroke::new(1.0, Theme::mix(t.line, t.fg_muted, 0.7 * strength)), StrokeKind::Inside);
+    ui.painter().rect_stroke(rect, corner, Stroke::new(1.0, lit_edge(ui, t, rect)), StrokeKind::Inside);
 }
 
 /// A white disc fading to nothing at its edge (premultiplied), made once: the spotlight's glow.
@@ -1601,6 +1619,7 @@ mod tests {
         assert_eq!(sentence("MIDI LEARN"), "MIDI learn");
         assert_eq!(sentence("CONNECT AN AI"), "Connect an AI");
         assert_eq!(sentence("SORGENTI"), "Sorgenti");
+        assert_eq!(sentence("COLLEGA UN'IA"), "Collega un'IA");
     }
 
     /// A docked panel keeps the width it was given: egui stores a panel's size from what its
