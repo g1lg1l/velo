@@ -5298,9 +5298,13 @@ pub fn node_about(id: &str) -> Option<&'static str> {
     node_presentation(id).map(|(_, about)| about)
 }
 
+/// An engine for a test, and its turn on the GPU, held as long as the test runs: several devices
+/// driven at once can stall a driver (seen on Windows CI, a scene never going live).
 #[cfg(test)]
-fn test_engine() -> Option<velo_engine::Engine> {
-    velo_engine::Engine::start(None).inspect_err(|_| eprintln!("no GPU adapter here: skipped")).ok()
+fn test_engine() -> Option<(std::sync::MutexGuard<'static, ()>, velo_engine::Engine)> {
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    velo_engine::Engine::start(None).inspect_err(|_| eprintln!("no GPU adapter here: skipped")).ok().map(|engine| (turn, engine))
 }
 
 #[cfg(test)]
@@ -5308,7 +5312,7 @@ fn until_scene<H>(h: &mut H, what: &str, scene: &str, app: fn(&H) -> &App, frame
     // (a CI runner's software GPU takes seconds to build a scene)
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while app(h).live.as_ref().unwrap().live_scene() != Some(scene) {
-        assert!(std::time::Instant::now() < deadline, "{what} within 30 s");
+        assert!(std::time::Instant::now() < deadline, "{what} within 30 s: {}", app(h).live.as_ref().unwrap().mix_state());
         frame(h, Vec::new());
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -6283,7 +6287,7 @@ mod tests {
 
     #[test]
     fn quitting_while_an_output_shows_asks_once_even_with_work_unsaved() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         h.ctx.enable_accesskit();
         h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
@@ -6328,7 +6332,7 @@ mod tests {
 
     #[test]
     fn an_output_is_kept_for_the_next_start_until_closed_by_hand() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
         let shared = h.app.live.as_ref().expect("live").shared.clone();
@@ -7063,7 +7067,7 @@ mod tests {
 
     #[test]
     fn the_ai_panel_may_change_the_live_scene_outside_agents_may_not() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         let first = h.scene().id.clone();
         h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
@@ -7078,7 +7082,7 @@ mod tests {
 
     #[test]
     fn the_sequence_plays_gives_way_to_a_hand_and_is_written_down() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         h.ctx.enable_accesskit();
         let first = h.scene().id.clone();
@@ -7132,7 +7136,7 @@ mod tests {
 
     #[test]
     fn a_timeline_goes_on_to_the_next_and_its_tabs_open_and_undo() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         h.ctx.enable_accesskit();
         let first = h.scene().id.clone();
@@ -7195,7 +7199,7 @@ mod tests {
         let mut h = Harness::new();
         let status = |h: &Harness, what: &str| h.app.check_json().as_array().unwrap().iter().find(|r| r["what"].as_str().unwrap().contains(what)).map(|r| r["status"].as_str().unwrap().to_string());
         assert_eq!(status(&h, "Every file is there").as_deref(), Some("fine"));
-        h.app.run("sequence.set", json!({ "steps": [], "audio": { "path": "/nowhere/night.mp3", "bpm": 128.0, "at": 0.0 } }));
+        h.app.run("sequence.set", json!({ "steps": [], "audio": { "path": if cfg!(windows) { "C:/nowhere/night.mp3" } else { "/nowhere/night.mp3" }, "bpm": 128.0, "at": 0.0 } }));
         h.app.run("lights.set", json!({ "lights": [{ "name": "PAR" }] }));
         use velo_core::{Behavior, Binding, Control, MidiMsg, Target};
         h.app.session.project.bindings.push(Binding { control: Control::Midi { port: Some("APC mini".into()), channel: 0, msg: MidiMsg::Note(3) }, target: Target::Blackout, behavior: Behavior::Toggle });
@@ -7302,7 +7306,7 @@ mod tests {
 
     #[test]
     fn the_timelines_playhead_goes_by_keys_and_a_block_has_its_menu() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         h.ctx.enable_accesskit();
         let scene = h.scene().clone();
@@ -7343,7 +7347,7 @@ mod tests {
 
     #[test]
     fn the_timelines_music_leads_the_clock() {
-        let (Some(engine), Some(ffmpeg)) = (super::test_engine(), velo_engine::record::ffmpeg()) else { return };
+        let (Some((_gpu, engine)), Some(ffmpeg)) = (super::test_engine(), velo_engine::record::ffmpeg()) else { return };
         let file = std::env::temp_dir().join(format!("velo-timeline-{}.wav", std::process::id()));
         let made = std::process::Command::new(ffmpeg).args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=220:duration=12"]).arg(&file).status();
         assert!(made.is_ok_and(|s| s.success()));
@@ -7384,7 +7388,7 @@ mod tests {
 
     #[test]
     fn layer_visibility_leaves_the_selected_scene_alone() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         let first = h.scene().id.clone();
         h.app.run("scene.add", json!({"name":"Overlay"}));
@@ -7408,7 +7412,7 @@ mod tests {
 
     #[test]
     fn audio_header_opens_input_menu_and_kick_meters_adjust_thresholds() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         h.app.run("node.add", json!({"kind":velo_core::AUDIO,"pos":[-190,-215]}));
         h.app.run("node.add", json!({"kind":velo_core::BEAT_KICK,"pos":[40,-215]}));
@@ -7432,7 +7436,7 @@ mod tests {
 
     #[test]
     fn live_pads_launch_without_editing_the_studio_scene() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         let first = h.scene().id.clone();
         h.app.run("scene.add", json!({"name":"Second pad"}));
@@ -7471,7 +7475,7 @@ mod tests {
 
     #[test]
     fn number_keys_and_a_space_tap_launch_scenes_on_the_engine() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         let first = h.scene().id.clone();
         // a second scene that goes out at once, never built before its key is pressed
@@ -7854,7 +7858,7 @@ mod midi_tests {
 
     #[test]
     fn a_key_bound_to_a_scene_launches_it_where_the_keymap_would_launch_another() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Ui::new();
         let first = h.app.session.active().unwrap().id.clone();
         h.app.run("node.add", json!({ "kind": "velo.output" }));
@@ -7889,7 +7893,7 @@ mod midi_tests {
 
     #[test]
     fn a_stopped_loop_gives_the_macro_its_own_value_back() {
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Ui::new();
         let scene = h.app.session.active().unwrap().id.clone();
         h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
@@ -7911,7 +7915,7 @@ mod midi_tests {
     #[test]
     fn a_knob_osc_and_the_tempo_menu_set_the_master_speed() {
         use crate::osc::{Arg, Message};
-        let Some(engine) = super::test_engine() else { return };
+        let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Ui::new();
         h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
         let speed = |h: &Ui| h.app.live.as_ref().unwrap().speed;
