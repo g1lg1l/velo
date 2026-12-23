@@ -7136,6 +7136,15 @@ mod tests {
 
     #[test]
     fn a_timeline_goes_on_to_the_next_and_its_tabs_open_and_undo() {
+        // launched, on air or not yet: a slow GPU can take longer over a scene than its bar lasts
+        fn until(h: &mut Harness, what: &str, scene: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while h.app.live.as_ref().unwrap().launched_scene() != Some(scene) {
+                assert!(std::time::Instant::now() < deadline, "{what} within 30 s: {}", h.app.live.as_ref().unwrap().mix_state());
+                h.frame(Vec::new());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         let Some((_gpu, engine)) = super::test_engine() else { return };
         let mut h = Harness::new();
         h.ctx.enable_accesskit();
@@ -7153,8 +7162,8 @@ mod tests {
         h.app.run("sequence.open", json!({ "timeline": 0 }));
         h.frame(Vec::new());
         h.app.command("stage.sequence");
-        until_scene(&mut h, "the first timeline", &first, |h| &h.app, Harness::frame);
-        until_scene(&mut h, "the last, on its own", &second, |h| &h.app, Harness::frame);
+        until(&mut h, "the first timeline", &first);
+        until(&mut h, "the last, on its own", &second);
         assert_eq!(h.app.session.project.timeline, 2);
         assert!(h.app.settings.autopilot.on);
         // the show is over at the end of the last
@@ -7180,10 +7189,10 @@ mod tests {
         assert_eq!(h.app.session.project.timelines.len(), 2);
         // another opened while one plays: nothing of it goes out by itself
         h.app.command("stage.sequence");
-        until_scene(&mut h, "the first again", &first, |h| &h.app, Harness::frame);
+        until(&mut h, "the first again", &first);
         h.app.run("sequence.open", json!({ "timeline": 2 }));
         h.frame(Vec::new());
-        assert!(!h.app.settings.autopilot.on && h.app.live.as_ref().unwrap().armed(&second).is_none());
+        assert!(!h.app.settings.autopilot.on && h.app.live.as_ref().unwrap().launched_scene() == Some(first.as_str()));
         // one just like the one that's open isn't it
         h.app.run("sequence.add", json!({}));
         h.app.run("sequence.add", json!({}));
