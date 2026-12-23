@@ -30,7 +30,7 @@ Live visuals played by the music, for VJs, DJs and anyone with a projector.
 </tr>
 <tr>
 <td>🧩 <b>Patch</b><br>A graph per scene, any sound onto any value; shared signals the whole show reads once; any built-in opened as a shader to change</td>
-<td>🎛️ <b>Play live</b><br>Scenes launched on the beat with transitions, eight macros and variations a scene, an autopilot that turns on the music's sections, or a timeline of scenes, built by hand or recorded as you play, over your own track and exported as a movie; MIDI and keys learned, OSC</td>
+<td>🎛️ <b>Play live</b><br>Scenes launched on the beat with transitions, eight macros and variations a scene, an autopilot that turns on the music's sections, or a timeline of scenes, built by hand or recorded as you play, over your own track and exported as a movie; MIDI and keys learned, OSC, a remote in your phone's browser, DMX lights in the colours of the picture</td>
 </tr>
 <tr>
 <td>📽️ <b>Output</b><br>Fullscreen on as many displays as you have, each cropped, turned, corner-pinned, bent on a grid, edge-blended and masked; Spout, Syphon and NDI out</td>

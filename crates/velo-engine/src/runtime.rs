@@ -35,6 +35,10 @@ pub fn shot_size() -> [u32; 2] {
     if std::env::var_os("VELO_REEL").is_some() { [640, 360] } else { THUMB }
 }
 pub const THUMBS: [u32; 2] = [12, 8];
+/// What goes out, small, for the lights that take its colours: this often, about as fast as a
+/// DMX wire is refreshed.
+pub const GLANCE: [u32; 2] = [128, 72];
+const GLANCE_EVERY: Duration = Duration::from_millis(22);
 const THUMBS_EVERY: Duration = Duration::from_millis(100);
 /// How many frames a graph renders before its card's picture is taken: its feedback and its
 /// files' first frames in.
@@ -213,6 +217,10 @@ pub struct Graph {
 /// The key [`Command::Signals`] names the shared signal graph by (no scene graph has it).
 pub const SHARED_KEY: u64 = u64::MAX;
 
+/// A layer switched on: its graph's key, whether it goes over or under the program, how the two
+/// go together, and its opacity.
+pub type LayerOn = (u64, Layer, LayerBlend, f32);
+
 /// UI → render thread. Fire and forget. Graphs go by the key the UI installs them with (one
 /// per scene graph it keeps; 0 is none).
 pub enum Command {
@@ -264,6 +272,8 @@ pub enum Command {
     /// (rendering it too) while it isn't the live one.
     Edit(u64),
     Cue(Option<Cue>),
+    /// What goes out read back small, or no longer ([`Engine::glance`]).
+    Glance(Option<Glance>),
     Mix {
         from: u64,
         to: u64,
@@ -275,7 +285,7 @@ pub enum Command {
     Peek(u64),
     /// The layer scenes switched on, in scene order: each rendered every frame and put over or
     /// under the program the way its blend says.
-    Layers(Vec<(u64, Layer, LayerBlend)>),
+    Layers(Vec<LayerOn>),
     /// Tap tempo, a new tempo, a downbeat now: the beat clock (docs/control.md §4). Taps carry
     /// when they happened, so the time the command waits in the queue doesn't count.
     Tap(Instant),
@@ -570,6 +580,14 @@ impl Engine {
         cue
     }
 
+    /// What goes out from here on, small: to be taken on any thread, however busy the UI's is.
+    /// [`Command::Glance`] with none ends it.
+    pub fn glance(&self) -> Glance {
+        let glance = Glance(Arc::new(Preview::new(&self.device, GLANCE, PREVIEW_FORMAT)));
+        self.send(Command::Glance(Some(glance.clone())));
+        glance
+    }
+
     /// Hands the newest preview frame (RGBA8, sRGB, [`PREVIEW`] sized) to `show`, if one is ready.
     /// The copy happens here, on the caller's thread, never on the render thread.
     pub fn take_preview(&self, show: impl FnOnce(&[u8])) -> bool {
@@ -598,6 +616,17 @@ pub struct Cue {
 impl Cue {
     pub fn take(&self, show: impl FnOnce(&[u8])) -> bool {
         self.frames.take(show)
+    }
+}
+
+/// What goes out, small ([`GLANCE`], RGBA8, sRGB): black in a blackout, still in a freeze.
+#[derive(Clone)]
+pub struct Glance(Arc<Preview>);
+
+impl Glance {
+    /// Hands the newest one to `show`, if one came since the last.
+    pub fn take(&self, show: impl FnOnce(&[u8])) -> bool {
+        self.0.take(show)
     }
 }
 
@@ -969,8 +998,8 @@ impl Thread {
         let mut stage: Option<([u32; 2], [wgpu::TextureView; 2])> = None;
         // the layers switched on, and every layer showing with how far it is in (0..1): one
         // switched on fades in over LAYER_FADE, one switched off fades out and is then let go
-        let mut layers: Vec<(u64, Layer, LayerBlend)> = Vec::new();
-        let mut showing: Vec<(u64, Layer, LayerBlend, f32)> = Vec::new();
+        let mut layers: Vec<LayerOn> = Vec::new();
+        let mut showing: Vec<(LayerOn, f32)> = Vec::new();
         let mut faded_at = Instant::now();
         let (mut freeze, mut held, mut pattern) = (false, None, false);
         // the preview shows an output's projection landing while it's adjusted
@@ -1006,6 +1035,8 @@ impl Thread {
         let mut cue: Option<(Cue, wgpu::TextureView)> = None;
         let mut cue_blit = None;
         let mut last_cue = Instant::now();
+        let mut glance: Option<(Glance, wgpu::TextureView, Blit)> = None;
+        let mut last_glance = start;
         loop {
             for command in self.commands.try_iter() {
                 if matches!(&command, Command::Install { key, .. } if *key == edit) {
@@ -1095,6 +1126,12 @@ impl Thread {
                     Command::Edit(key) => {
                         edit = key;
                         rates = RateWindow::new(Instant::now());
+                    }
+                    Command::Glance(next) => {
+                        glance = next.map(|g| {
+                            let view = g.0.texture.create_view(&Default::default());
+                            (g, view, Blit::new(&self.device, PREVIEW_FORMAT))
+                        });
                     }
                     Command::Cue(next) => {
                         aside = Aside::default();
@@ -1279,7 +1316,7 @@ impl Thread {
             let mut encoder = self.device.create_command_encoder(&Default::default());
             // the edited scene that isn't going out rests while the show needs the frames
             let side = cue.as_ref().map_or(edit, |(c, _)| c.key);
-            let apart = side != 0 && side != show.live && side != fading && !showing.iter().any(|l| l.0 == side);
+            let apart = side != 0 && side != show.live && side != fading && !showing.iter().any(|l| l.0.0 == side);
             if !apart {
                 aside = Aside::default();
             }
@@ -1296,7 +1333,7 @@ impl Thread {
                 *left = 1;
             }
             let peeked = peek.map_or(0, |p| p.0);
-            let renders = |key: &u64| !(resting && *key == side) && ([show.live, fading, side].contains(key) || showing.iter().any(|l| l.0 == *key)) || (*key == peeked && peeked != 0);
+            let renders = |key: &u64| !(resting && *key == side) && ([show.live, fading, side].contains(key) || showing.iter().any(|l| l.0.0 == *key)) || (*key == peeked && peeked != 0);
             if graphs.iter().any(|(key, g)| renders(key) && g.programs.iter().any(|p| p.node.audio)) {
                 self.wave.load(&mut wave);
                 for (bytes, value) in wave_bytes.as_chunks_mut::<4>().0.iter_mut().zip(wave.iter().flatten()) {
@@ -1512,12 +1549,12 @@ impl Thread {
             let step = faded_at.elapsed().as_secs_f32() / LAYER_FADE;
             faded_at = Instant::now();
             let was = std::mem::take(&mut showing);
-            showing.extend(layers.iter().map(|&(key, layer, blend)| (key, layer, blend, (was.iter().find(|l| l.0 == key).map_or(0.0, |l| l.3) + step).min(1.0))));
-            showing.extend(was.iter().filter(|l| !layers.iter().any(|on| on.0 == l.0)).map(|&(key, layer, blend, fade)| (key, layer, blend, fade - step)).filter(|l| l.3 > 0.0));
+            showing.extend(layers.iter().map(|&on| (on, (was.iter().find(|l| l.0.0 == on.0).map_or(0.0, |l| l.1) + step).min(1.0))));
+            showing.extend(was.iter().filter(|l| !layers.iter().any(|on| on.0 == l.0.0)).map(|&(off, fade)| (off, fade - step)).filter(|l| l.1 > 0.0));
             // the layers switched on: those under the program, then those over it (one that is
             // the live scene shows once, as the scene)
-            let shown: Vec<_> = showing.iter().filter(|l| ![show.live, fading].contains(&l.0)).filter_map(|&(key, layer, blend, fade)| Some((picture(key)?, layer, blend, fade, key))).collect();
-            let size = size.or_else(|| showing.iter().find_map(|l| graphs.iter().find(|g| g.0 == l.0).map(|(_, g)| g.runner.size())));
+            let shown: Vec<_> = showing.iter().filter(|l| ![show.live, fading].contains(&l.0.0)).filter_map(|&((key, layer, blend, opacity), fade)| Some((picture(key)?, layer, blend, fade * opacity, key))).collect();
+            let size = size.or_else(|| showing.iter().find_map(|l| graphs.iter().find(|g| g.0 == l.0.0).map(|(_, g)| g.runner.size())));
             // the graphs that read what plays under them (a layer on top with a Live node on the
             // program), and what each is given this frame; with none built, nothing here costs
             let given = |key: u64| under(key, [show.live, fading], &showing, [side, peeked]);
@@ -1642,6 +1679,19 @@ impl Thread {
                     self.preview.copy(&mut encoder, i);
                 }
             }
+            let mut glance_into = None;
+            if let Some((g, view, blit)) = &mut glance
+                && now - last_glance >= GLANCE_EVERY
+                && let Some(i) = g.0.free()
+            {
+                last_glance = now;
+                match program {
+                    Some((a, b, p)) if !blackout => blit.draw(&self.device, &self.queue, &mut encoder, [a, b], (p, style), view, None),
+                    _ => clear(&mut encoder, view),
+                }
+                g.0.copy(&mut encoder, i);
+                glance_into = Some((&g.0, i));
+            }
             let mut cue_into = None;
             if let Some((c, target)) = &cue
                 && !resting
@@ -1718,7 +1768,7 @@ impl Thread {
             if let Some(i) = copy_into {
                 self.preview.mapped(i);
             }
-            if let Some((frames, i)) = cue_into {
+            for (frames, i) in cue_into.into_iter().chain(glance_into) {
                 frames.mapped(i);
             }
             if let Some(i) = thumbs_into {
@@ -1851,11 +1901,11 @@ enum Under {
 /// What the graph `key` is given: `on_air` are the live scene and the one fading out, `showing`
 /// the layers on or fading, `aside` the edited scene and the one being pictured. None for a
 /// graph that only waits (warm): nothing reads its picture.
-fn under(key: u64, on_air: [u64; 2], showing: &[(u64, Layer, LayerBlend, f32)], aside: [u64; 2]) -> Option<Under> {
+fn under(key: u64, on_air: [u64; 2], showing: &[(LayerOn, f32)], aside: [u64; 2]) -> Option<Under> {
     if on_air.contains(&key) {
         return Some(Under::Black);
     }
-    match showing.iter().find(|l| l.0 == key) {
+    match showing.iter().map(|l| l.0).find(|l| l.0 == key) {
         Some(l) if l.1 == Layer::Top => Some(Under::Stage),
         // (a layer just moved underneath, until its graph is built again without the picture)
         Some(_) => Some(Under::Black),
@@ -2564,7 +2614,7 @@ mod tests {
     fn each_graph_is_given_what_plays_under_it() {
         let (live, fading, top, upper, bottom, edited, warm) = (1, 2, 3, 4, 5, 6, 7);
         // the upper one is fading out: still showing
-        let showing = [(bottom, Layer::Bottom, LayerBlend::Screen, 1.0), (top, Layer::Top, LayerBlend::Over, 1.0), (upper, Layer::Top, LayerBlend::Over, 0.3)];
+        let showing = [((bottom, Layer::Bottom, LayerBlend::Screen, 1.0), 1.0), ((top, Layer::Top, LayerBlend::Over, 1.0), 1.0), ((upper, Layer::Top, LayerBlend::Over, 1.0), 0.3)];
         let given = |key| under(key, [live, fading], &showing, [edited, 0]);
         assert_eq!((given(top), given(upper)), (Some(Under::Stage), Some(Under::Stage)), "every layer on top, what is under itself");
         assert_eq!((given(live), given(fading)), (Some(Under::Black), Some(Under::Black)), "the scene going out never reads itself");
@@ -3092,6 +3142,28 @@ mod tests {
     }
 
     #[test]
+    fn a_glance_is_what_goes_out_and_black_in_a_blackout() {
+        crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
+        engine.send(Command::Install { key: 1, graph: flat(&engine, [1.0, 0.0, 0.0]) });
+        engine.send(Command::Launch { scene: 1, transition: Transition::Cut, duration_beats: 0.0, quantize: Quantize::Off });
+        let glance = engine.glance();
+        let wait = |red: u8| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut seen = Vec::new();
+            while !seen.as_chunks::<4>().0.first().is_some_and(|p: &[u8; 4]| p[0].abs_diff(red) < 3) {
+                assert!(Instant::now() < deadline, "red {red} within 20 s: {:?}", seen.get(..4));
+                glance.take(|rgba| seen = rgba.to_vec());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(seen.len(), (GLANCE[0] * GLANCE[1] * 4) as usize);
+            assert!(seen.as_chunks::<4>().0.iter().all(|p| p[0].abs_diff(red) < 3 && p[1] < 3 && p[2] < 3));
+        };
+        wait(255);
+        engine.send(Command::Blackout(true));
+        wait(0);
+    }
+
+    #[test]
     fn a_layer_on_top_processes_what_plays_under_it() {
         crate::gpu_or_skip!(Ok(engine) = Engine::start(None));
         let compiler = crate::compile::Compiler::new(engine.device().clone(), engine.queue().clone(), engine.wave_texture().clone());
@@ -3110,7 +3182,7 @@ mod tests {
         };
         wait("the program yellow", &|[r, b]| r > 250.0 && b < 5.0);
         // the layer on, blend Over: the picture under it turned, in its place, once its fade is through
-        engine.send(Command::Layers(vec![(first, Layer::Top, LayerBlend::Over)]));
+        engine.send(Command::Layers(vec![(first, Layer::Top, LayerBlend::Over, 1.0)]));
         let part_way = std::cell::Cell::new(false);
         wait("yellow turned magenta", &|[r, b]| {
             part_way.set(part_way.get() || (b > 20.0 && b < 235.0));
@@ -3118,8 +3190,11 @@ mod tests {
         });
         assert!(part_way.get(), "it fades in: a picture part of the way was seen");
         // a second one over it reads the first's picture, not the scene's: turned twice
-        engine.send(Command::Layers(vec![(first, Layer::Top, LayerBlend::Over), (second, Layer::Top, LayerBlend::Over)]));
+        engine.send(Command::Layers(vec![(first, Layer::Top, LayerBlend::Over, 1.0), (second, Layer::Top, LayerBlend::Over, 1.0)]));
         wait("magenta turned cyan", &|[r, b]| r < 5.0 && b > 250.0);
+        // the second at nothing: what the first makes of it, alone
+        engine.send(Command::Layers(vec![(first, Layer::Top, LayerBlend::Over, 1.0), (second, Layer::Top, LayerBlend::Over, 0.0)]));
+        wait("magenta again", &|[r, b]| r > 250.0 && b > 250.0);
         // both off: the scene as it is, and nothing left of them
         engine.send(Command::Layers(Vec::new()));
         wait("yellow again", &|[r, b]| r > 250.0 && b < 5.0);
@@ -3183,7 +3258,7 @@ mod tests {
         }
         engine.send(Command::Shared { signals, keys });
         engine.send(Command::Launch { scene: red, transition: Transition::Cut, duration_beats: 0.0, quantize: Quantize::Off });
-        engine.send(Command::Layers(vec![(blue, Layer::Top, LayerBlend::Add)]));
+        engine.send(Command::Layers(vec![(blue, Layer::Top, LayerBlend::Add, 1.0)]));
         engine.send(Command::Tempo(30.0));
         engine.features.store([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         // the layer faded in, then two beats of pictures: red is the program's, blue the layer's

@@ -82,7 +82,7 @@ pub struct Launch { pub transition: Transition, pub duration: f32, pub quantize:
 
 ## 4. The timeline
 
-The show's scenes as blocks played in order, laid out on a timeline in a tab of its own, **Timeline**, beside Live. It is a third order of the autopilot, beside in order and at random (its popover, Live's deck, or `Q`), and one per project. In the model and in the operators it is the `sequence`.
+The show's scenes as blocks played in order, laid out on a timeline in a tab of its own, **Timeline**, beside Live. It is a third order of the autopilot, beside in order and at random (its popover, Live's deck, or `Q`). In the model and in the operators it is the `sequence`.
 
 **The tab.** Above, the scenes to drag in (left out of a window under 860 points, where the scenes' track has a +), what's on air, and the inspector: what the block picked is set to, or the music with none picked. Below, across the window, the tracks, from top to bottom: the bar (play, back to the start, next block, hold, start over, Rec, the playhead's bar and time, cut, double and remove for the block picked, zoom out, in and fit, Export), a ruler in bars and in time, the loop, and three tracks: the scenes, their macros and the music. The top edge drags; a double click on it puts it back. It zooms from the whole timeline down to single beats, about the pointer (pinch, or Ctrl and scroll) or the playhead (the keys), and while it plays the view follows the playhead. Its height is kept with the preferences. Del removes the block picked, Cmd/Ctrl+D doubles it. Live has its play and Rec keys over the pads, with the block it's on.
 
@@ -107,6 +107,10 @@ A scene dragged from the list lands between two blocks; a block drags to another
 
 The project keeps the file's path, not the file; exported with its media, it carries the track. One that's gone is asked for on opening like any other media; until it's found the timeline plays without music.
 
+**Parts.** The music's parts are found from its samples, bar by bar on its grid ([audio.md](audio.md) §4), and drawn on its track: intro, build, drop, groove, break, outro. With no block picked the inspector offers two ways to a show on them. **Lay out my scenes** puts the scenes the autopilot would take on the parts, in place of the blocks there are (one undo step): each kind of part begins with a scene of its own, so every drop looks like the drop, and a long part goes on to the next scene every 16 bars. **Ask the AI for a show** opens Chat with the parts written down, and sends nothing: the mood is the person's to say.
+
+**Several timelines.** A project holds up to 64 (a song each, an act each), as tabs over the tracks: a click opens one, + adds one, its menu renames, doubles, moves and deletes it. The one open is the one shown, edited and played. At its end a timeline starts over, stops, or **goes on to the next**, whose first scene and music are made ready ahead; the end key by Hold picks among the three. The operators are `sequence.add`, `sequence.open`, `sequence.move` and `sequence.remove`; opening one adds no undo step. An export makes the movie of the open one alone.
+
 **Rec** writes down what's played, bar by bar: launch scenes, turn macros, recall variations, then press it again and the blocks are added at the end, in one undo step. Over music, the music plays from where the blocks end. What changes in the second half of a bar counts from the next one. Macros that move evenly become one block that glides, a curve becomes several, and a jump (a variation) starts a block. Macros no node follows are left out. A morph (Shift+click on a variation) is written as a change at once, and a turn that lasts one bar alone keeps only where it ended.
 
 **Export** makes a movie of it (MP4, [the recording](../site/guide/outputs.md#recording)'s format): the timeline plays through once from its start, its loop repeated, and the movie begins and ends with it, with the timeline's music or, without any, with what Velo hears. It's a recording, so it takes as long as the timeline lasts, plays on the output too and drops the frames the GPU can't draw in time. Stop keeps what was recorded.
@@ -124,6 +128,12 @@ The model is `Project.sequence`, set whole by one operator, `sequence.set`, whic
 
 Controllers drive the scene on the output, not the selected one: macros and variations from MIDI go to the live scene. After a launch a knob that no longer matches its macro is in **pickup** until it crosses the value (or jumps, per binding); see [control.md](control.md) §2.
 
-## 6. Not yet
+## 6. Layers and My scenes
 
-Several timelines in a project; an export faster than real time; durations in seconds and 8-bar quantize; transitions of your own (shaders with two inputs and a `progress`); a manual T-bar; launch thumbnails; scene import and export between projects.
+**Layers** (Cmd+Alt+J, the scenes' header or Live's Layers) shows what goes out as a stack, the uppermost on top, the scene on air in its place among the layers. A layer is dragged over or under it, faded (`Scene::opacity`, 0 to 1, left out at 1), blended and switched off; a scene dropped there from the list becomes a layer. `scene.stack` puts the layers in order in one step: they share the places they had in the scenes' list, so no other scene's number changes. A layer's opacity is a control like a macro: learned on a knob or a pad (`Target::Layer`), or `/velo/layer/<number or name>` over OSC.
+
+**My scenes** is a folder of Velo's data (`scenes`) of scenes kept for every show: a scene's menu, **Keep in My scenes**, writes it there as a project of its own with its files and its picture (`cover.png`), and the scenes' + offers them all. A scene file someone gives you goes in that folder, or is dropped on the window. Kept twice, a scene is two files: nothing there is written over.
+
+## 7. Not yet
+
+An export faster than real time; durations in seconds and 8-bar quantize; transitions of your own (shaders with two inputs and a `progress`); a manual T-bar; launch thumbnails.

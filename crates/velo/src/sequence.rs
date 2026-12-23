@@ -3,6 +3,7 @@
 
 use crate::{App, shell::Tone};
 use serde_json::json;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use velo_core::{Launch, Layer, MACROS, Quantize, STEP_BARS, STEPS, Sequence, Step};
 
@@ -155,7 +156,8 @@ impl Player {
         } else if next.is_some() && beats >= end - 1.0 {
             // a beat early, so the launch lands on the block's bar
             return self.go(q, next, beats, launched, Quantize::Bar);
-        } else if beats >= end {
+        } else if beats >= end - if q.goes_on && !music { 1.0 } else { 0.0 } {
+            // (a beat early with a timeline to go on to, so that one starts on the bar)
             return self.stop(Stop::End);
         }
         if at.set || beats < self.line.from {
@@ -565,12 +567,56 @@ impl App {
         {
             live.launch_with(scene, launch.unwrap_or(Launch { quantize, ..scene.launch }));
         }
+        if act.stop == Some(Stop::End) && q.goes_on && !q.again && self.export.is_none() && self.next_timeline() {
+            return;
+        }
         if let Some(why) = act.stop {
             self.settings.autopilot.on = false;
             self.say(Tone::Action, if why == Stop::End { tr!("The timeline is over") } else { tr!("Timeline paused: you launched another scene") });
         }
         if act.hand {
             self.say(Tone::Action, tr!("Your scene stays until the next block: the music goes on"));
+        }
+    }
+
+    /// The one after the timeline that ended, playing on; false when none after it has blocks.
+    fn next_timeline(&mut self) -> bool {
+        let p = &self.session.project;
+        // (those after the open one are at its place on)
+        let Some(place) = (p.timeline..p.timelines.len()).find(|&i| !p.timelines[i].steps.is_empty()) else { return false };
+        self.run("sequence.open", json!({ "timeline": place + 1 }));
+        self.enter_timeline();
+        true
+    }
+
+    /// Another timeline is open (its tab, an undo, an agent): it waits at its start, and nothing
+    /// of the last one plays on. Before the autopilot has its say in the frame.
+    pub fn sync_timeline(&mut self) {
+        let p = &self.session.project;
+        let was = &self.timeline_open;
+        if (was.0, was.1) == (p.timeline, p.timelines.len()) {
+            self.timeline_open.2 = p.sequence.clone();
+        } else if Arc::ptr_eq(&was.2, &p.sequence) {
+            // (only its place among them changed)
+            self.timeline_open = (p.timeline, p.timelines.len(), p.sequence.clone());
+        } else {
+            self.settings.autopilot.on &= !self.settings.autopilot.sequence;
+            self.enter_timeline();
+        }
+    }
+
+    /// The timeline just opened, from its start.
+    pub fn enter_timeline(&mut self) {
+        let p = &self.session.project;
+        self.timeline_open = (p.timeline, p.timelines.len(), p.sequence.clone());
+        self.sequence = Player::default();
+        self.timeline = crate::timeline::View::default();
+        // (a file still being read for the last one was picked for that one)
+        if self.music.as_ref().is_some_and(crate::music::Music::on_its_way) {
+            self.music = None;
+        }
+        if let Some(live) = &mut self.live {
+            live.audio.end();
         }
     }
 
@@ -674,7 +720,7 @@ mod tests {
 
     #[test]
     fn blocks_go_out_a_beat_early_and_repeat() {
-        let q = Sequence { steps: vec![block("a", 2), block("layer", 4), block("b", 1)], repeat: Some(Repeat { from: 0, to: 2, times: 2 }), again: false, audio: None };
+        let q = Sequence { steps: vec![block("a", 2), block("layer", 4), block("b", 1)], repeat: Some(Repeat { from: 0, to: 2, times: 2 }), again: false, ..Sequence::default() };
         let (mut p, mut out) = (Player::default(), None);
         let acts = play(&mut p, &q, &mut out, 1.0, 40.0);
         // out on bar 1 (beat 4), then every launch in the beat before its bar; the layer passed over
@@ -790,7 +836,7 @@ mod tests {
 
     #[test]
     fn the_playhead_is_where_it_was_left_and_goes_where_its_put() {
-        let q = Sequence { steps: vec![block("a", 2), block("b", 2)], repeat: Some(Repeat { from: 0, to: 0, times: 2 }), again: true, audio: None };
+        let q = Sequence { steps: vec![block("a", 2), block("b", 2)], repeat: Some(Repeat { from: 0, to: 0, times: 2 }), again: true, ..Sequence::default() };
         let (mut p, mut out) = (Player::default(), None);
         play(&mut p, &q, &mut out, 0.0, 3.0);
         assert_eq!(p.head, 0.0, "still until its bar");

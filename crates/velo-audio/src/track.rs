@@ -117,11 +117,30 @@ impl Track {
             .collect()
     }
 
+    /// When the kicks hit in the 16 seconds where the bass is loudest, by the drum model.
+    fn kicks(&self) -> Vec<f64> {
+        const KICKS_S: f64 = 16.0;
+        let long = (KICKS_S / crate::parts::HOP_S) as usize;
+        let bass: Vec<f32> = self.bands().iter().map(|b| b[0]).collect();
+        let loud = |from: usize| bass[from..].iter().take(long).sum::<f32>();
+        let from = (0..bass.len()).step_by(long / 2).max_by(|&a, &b| loud(a).total_cmp(&loud(b))).unwrap_or(0) as f64 * crate::parts::HOP_S;
+        let mut heard = vec![0.0; (KICKS_S.min(self.seconds() - from).max(0.0) * f64::from(self.rate)) as usize];
+        self.mono((from * f64::from(self.rate)) as i64, &mut heard);
+        let mut kicks = Vec::new();
+        crate::Analyzer::with(self.rate, crate::Settings { mode: crate::Mode::Model, ..Default::default() }).push(&heard, |hop| {
+            if hop.onsets[0].is_some() {
+                kicks.push(from + hop.heard);
+            }
+        });
+        kicks
+    }
+
     /// Its tempo and the second of its first beat once the music is in, from its first minutes;
     /// none when no steady beat is heard. The bar's first beat is a guess: most tracks begin on it.
     pub fn grid(&self) -> Option<(f32, f64)> {
         const HEARD_S: f64 = 120.0;
-        let mut analyzer = crate::Analyzer::new(self.rate);
+        // (the drums told apart by the model cost ten times the rest, and the tempo needs none of it)
+        let mut analyzer = crate::Analyzer::with(self.rate, crate::Settings { mode: crate::Mode::Simple, ..Default::default() });
         let mut tempo = crate::Tempo::new(self.rate);
         let (mut chunk, mut heard) = (vec![0.0f32; 4096], Vec::<(f32, f64)>::new());
         let mut first = None;
@@ -172,7 +191,13 @@ impl Track {
         // on the beat most of them were heard on
         let on = |quarter: i64| points.iter().filter(move |p| (p.0 * 4.0) as i64 % 4 == quarter).count();
         let quarter = (0..4).max_by_key(|&q| on(q)).unwrap_or(0) as f64 / 4.0;
-        let (phase, first) = (y + (quarter - x) * beat, first.unwrap_or(0.0));
+        let (mut phase, first) = (y + (quarter - x) * beat, first.unwrap_or(0.0));
+        // unless the kicks are clearly on another quarter: loud off-beat hats or an off-beat bass
+        // pull the beat onto them
+        let kicks = self.kicks();
+        let count = |quarter: f64| kicks.iter().filter(|&&k| (((k - phase) / beat - quarter + 0.5).rem_euclid(1.0) - 0.5).abs() < 0.125).count();
+        let quarter = [0.0, 0.25, 0.5, 0.75].into_iter().max_by_key(|&q| count(q)).filter(|&q| 2 * count(q) > 3 * count(0.0));
+        phase += quarter.unwrap_or(0.0) * beat;
         Some((bpm as f32, (phase + ((first - phase) / beat - 0.25).ceil() * beat).max(0.0)))
     }
 }

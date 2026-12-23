@@ -64,12 +64,18 @@ impl Soundtrack {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sequence {
+    /// What it's called among the show's timelines.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub steps: Vec<Step>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat: Option<Repeat>,
     /// It starts over after its last block; else that scene stays out.
     #[serde(default = "yes")]
     pub again: bool,
+    /// One that doesn't start over goes on to the show's next timeline.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub goes_on: bool,
     /// What it plays to; none, whatever the room hears.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<Soundtrack>,
@@ -85,7 +91,7 @@ fn yes() -> bool {
 
 impl Default for Sequence {
     fn default() -> Self {
-        Self { steps: Vec::new(), repeat: None, again: true, audio: None }
+        Self { name: String::new(), steps: Vec::new(), repeat: None, again: true, goes_on: false, audio: None }
     }
 }
 
@@ -180,6 +186,13 @@ impl Sequence {
             (Some(r), false) if r.from < step && step <= r.to => Some(Repeat { to: step - 1, ..r }),
             (r, false) => r,
         };
+    }
+
+    /// Without the blocks of a scene that's gone.
+    pub fn without(&mut self, scene: &str) {
+        while let Some(step) = self.steps.iter().position(|b| b.scene == scene) {
+            self.remove(step);
+        }
     }
 
     /// Whether `step` is in the repeated run.

@@ -5298,9 +5298,10 @@ fn test_engine() -> Option<velo_engine::Engine> {
 
 #[cfg(test)]
 fn until_scene<H>(h: &mut H, what: &str, scene: &str, app: fn(&H) -> &App, frame: fn(&mut H, Vec<egui::Event>)) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // (a CI runner's software GPU takes seconds to build a scene)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while app(h).live.as_ref().unwrap().live_scene() != Some(scene) {
-        assert!(std::time::Instant::now() < deadline, "{what} within 10 s");
+        assert!(std::time::Instant::now() < deadline, "{what} within 30 s");
         frame(h, Vec::new());
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -7094,6 +7095,129 @@ mod tests {
     }
 
     #[test]
+    fn a_timeline_goes_on_to_the_next_and_its_tabs_open_and_undo() {
+        let Some(engine) = super::test_engine() else { return };
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        let first = h.scene().id.clone();
+        h.app.run("scene.duplicate", json!({}));
+        let second = h.scene().id.clone();
+        h.app.live = Some(crate::live::Live::new(std::rc::Rc::new(engine), std::rc::Rc::default()));
+        h.app.live.as_ref().unwrap().set_bpm(240.0);
+        h.app.workspace = crate::Workspace::Timeline;
+        h.app.run("sequence.set", json!({ "steps": [{ "scene": first, "bars": 1 }], "again": false, "goes_on": true }));
+        // an empty one between them is passed over
+        h.app.run("sequence.add", json!({}));
+        h.app.run("sequence.add", json!({ "name": "Encore" }));
+        h.app.run("sequence.set", json!({ "steps": [{ "scene": second, "bars": 1 }], "again": false }));
+        h.app.run("sequence.open", json!({ "timeline": 0 }));
+        h.frame(Vec::new());
+        h.app.command("stage.sequence");
+        until_scene(&mut h, "the first timeline", &first, |h| &h.app, Harness::frame);
+        until_scene(&mut h, "the last, on its own", &second, |h| &h.app, Harness::frame);
+        assert_eq!(h.app.session.project.timeline, 2);
+        assert!(h.app.settings.autopilot.on);
+        // the show is over at the end of the last
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while h.app.settings.autopilot.on {
+            assert!(std::time::Instant::now() < deadline, "over within 30 s");
+            h.frame(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // a tab opens another, which waits at its start; an undo of an edit there stays there
+        h.app.command("stage.sequence");
+        h.frame(Vec::new());
+        h.click(h.widget("Timeline 1").expect("its tab").center());
+        h.frame(Vec::new());
+        assert_eq!(h.app.session.project.timeline, 0);
+        assert!(!h.app.settings.autopilot.on && h.app.sequence.at.is_none());
+        // the key at the end of the row makes one more
+        h.click(h.widget("Another timeline: the next song, another act").expect("the +").center());
+        h.frame(Vec::new());
+        assert_eq!((h.app.session.project.timelines.len(), h.app.session.project.sequence.steps.len()), (3, 0));
+        h.app.run("edit.undo", json!({}));
+        h.frame(Vec::new());
+        assert_eq!(h.app.session.project.timelines.len(), 2);
+        // another opened while one plays: nothing of it goes out by itself
+        h.app.command("stage.sequence");
+        until_scene(&mut h, "the first again", &first, |h| &h.app, Harness::frame);
+        h.app.run("sequence.open", json!({ "timeline": 2 }));
+        h.frame(Vec::new());
+        assert!(!h.app.settings.autopilot.on && h.app.live.as_ref().unwrap().armed(&second).is_none());
+        // one just like the one that's open isn't it
+        h.app.run("sequence.add", json!({}));
+        h.app.run("sequence.add", json!({}));
+        h.frame(Vec::new());
+        h.app.sequence.head = 3.0;
+        h.app.run("sequence.open", json!({ "timeline": 3 }));
+        h.frame(Vec::new());
+        assert_eq!(h.app.sequence.head, 0.0, "at its start");
+    }
+
+    #[test]
+    fn the_show_check_names_what_would_go_wrong() {
+        let mut h = Harness::new();
+        let status = |h: &Harness, what: &str| h.app.check_json().as_array().unwrap().iter().find(|r| r["what"].as_str().unwrap().contains(what)).map(|r| r["status"].as_str().unwrap().to_string());
+        assert_eq!(status(&h, "Every file is there").as_deref(), Some("fine"));
+        h.app.run("sequence.set", json!({ "steps": [], "audio": { "path": "/nowhere/night.mp3", "bpm": 128.0, "at": 0.0 } }));
+        h.app.run("lights.set", json!({ "lights": [{ "name": "PAR" }] }));
+        use velo_core::{Behavior, Binding, Control, MidiMsg, Target};
+        h.app.session.project.bindings.push(Binding { control: Control::Midi { port: Some("APC mini".into()), channel: 0, msg: MidiMsg::Note(3) }, target: Target::Blackout, behavior: Behavior::Toggle });
+        for (what, how) in [("Files missing: 1", "broken"), ("APC mini isn't connected", "broken"), ("The lights are off", "look"), ("Scenes never tried", "look")] {
+            assert_eq!(status(&h, what).as_deref(), Some(how), "{what}");
+        }
+        // its dialog, and a row's button
+        h.ctx.enable_accesskit();
+        h.app.command("stage.check");
+        for _ in 0..3 {
+            h.frame(Vec::new());
+        }
+        h.click(h.widget("Open").expect("the lights' button").center());
+        h.frame(Vec::new());
+        assert!(!h.app.check.open && h.app.lights.open);
+    }
+
+    #[test]
+    fn the_layers_panel_stacks_fades_and_takes_scenes() {
+        let mut h = Harness::new();
+        let first = h.scene().id.clone();
+        h.app.run("scene.duplicate", json!({}));
+        h.app.run("scene.rename", json!({ "name": "Haze" }));
+        let haze = h.scene().id.clone();
+        h.app.run("scene.set_layer", json!({ "layer": "Top" }));
+        h.app.run("scene.select", json!({ "scene": first }));
+        h.ctx.enable_accesskit();
+        h.app.command("stage.layers");
+        for _ in 0..4 {
+            h.frame(Vec::new());
+        }
+        let fader = h.widget("Opacity of Haze").unwrap();
+        h.drag(fader.right_center() - vec2(1.0, 0.0), fader.center());
+        let opacity = h.app.session.project.scene(&haze).unwrap().opacity;
+        assert!(opacity.is_some_and(|o| (o - 0.5).abs() < 0.02), "{opacity:?}");
+        // dragged by its picture under the scene on air: one undo step each
+        let row = h.widget("Opacity of Haze").unwrap().left_center() - vec2(50.0, 10.0);
+        h.drag(row, row + vec2(0.0, 95.0));
+        h.frame(Vec::new());
+        let layer = |h: &Harness| h.app.session.project.scene(&haze).unwrap().layer;
+        assert_eq!(layer(&h), velo_core::Layer::Bottom);
+        h.app.run("edit.undo", json!({}));
+        assert_eq!(layer(&h), velo_core::Layer::Top);
+        h.app.run("edit.undo", json!({}));
+        assert_eq!(h.app.session.project.scene(&haze).unwrap().opacity, None);
+        // one from the list, let go under them all
+        h.app.run("scene.add", json!({ "name": "Floor" }));
+        let floor = h.scene().id.clone();
+        h.app.run("scene.select", json!({ "scene": first }));
+        h.frame(Vec::new());
+        let under = h.widget("Opacity of Haze").unwrap().left_center() + vec2(-50.0, 70.0);
+        egui::DragAndDrop::set_payload(&h.ctx, crate::widgets::SceneDrag(floor.clone()));
+        h.drag(under, under + vec2(0.0, 6.0));
+        h.frame(Vec::new());
+        assert_eq!(h.app.session.project.scene(&floor).unwrap().layer, velo_core::Layer::Bottom);
+    }
+
+    #[test]
     fn the_timelines_tracks_pull_taller_and_take_scenes() {
         let mut h = Harness::new();
         let scene = h.scene().clone();
@@ -7102,7 +7226,8 @@ mod tests {
         for _ in 0..3 {
             h.frame(Vec::new());
         }
-        let top = h.widget("Export").unwrap().center().y - h.app.theme.bar_h / 2.0;
+        let (tabs, bar) = (crate::timeline::TABS_H, h.app.theme.bar_h);
+        let top = h.widget("Export").unwrap().center().y - bar / 2.0 - tabs;
         h.move_to(pos2(700.0, top + 2.0));
         h.button(pos2(700.0, top + 2.0), true, NONE);
         // slowly: no step is a whole point
@@ -7112,7 +7237,7 @@ mod tests {
         h.button(pos2(700.0, top - 60.0), false, NONE);
         h.frame(Vec::new());
         let track = h.widget("Playhead").unwrap();
-        assert!((track.top() - (top - 60.0 + h.app.theme.bar_h)).abs() < 3.0, "as far as it was pulled");
+        assert!((track.top() - (top - 60.0 + tabs + bar)).abs() < 3.0, "as far as it was pulled");
         // a scene's card, from the list onto the tracks
         let card = h.widget(&scene.name).unwrap();
         h.drag(card.center(), track.center() + vec2(0.0, 80.0));
@@ -7248,7 +7373,7 @@ mod tests {
         assert!(h.app.live.as_ref().unwrap().program_monitor);
         let start = std::time::Instant::now();
         while !h.app.live.as_ref().unwrap().mix_ready() {
-            assert!(start.elapsed().as_secs() < 10, "waiting for cue: {}", h.app.live.as_ref().unwrap().mix_state());
+            assert!(start.elapsed().as_secs() < 30, "waiting for cue: {}", h.app.live.as_ref().unwrap().mix_state());
             h.frame(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

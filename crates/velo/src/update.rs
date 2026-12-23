@@ -306,7 +306,7 @@ impl App {
             if !ready && !self.updates.checking {
                 self.check_updates(ui.ctx());
             }
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("preferences page"), 5usize));
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("preferences page"), 0usize));
             self.show_settings = true;
         }
     }

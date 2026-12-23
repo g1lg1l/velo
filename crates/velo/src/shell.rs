@@ -118,13 +118,19 @@ pub struct Renaming {
     pub scene: String,
     pub node: Option<String>,
     pub macro_index: Option<usize>,
+    /// A timeline, by its place.
+    timeline: Option<usize>,
     pub text: String,
     focused: bool,
 }
 
 impl Renaming {
     pub fn new(scene: impl Into<String>, text: impl Into<String>) -> Self {
-        Self { scene: scene.into(), node: None, macro_index: None, text: text.into(), focused: false }
+        Self { scene: scene.into(), node: None, macro_index: None, timeline: None, text: text.into(), focused: false }
+    }
+
+    pub fn timeline(place: usize, text: &str) -> Self {
+        Self { timeline: Some(place), ..Self::new("", text) }
     }
 
     pub fn node(scene: &str, node: &str, text: &str) -> Self {
@@ -829,7 +835,7 @@ impl App {
         if r.clicked() {
             shared.borrow_mut().requests.push(Request::Displays);
         }
-        let (mut request, mut stage, mut share) = (None, None, None);
+        let (mut request, mut stage, mut share, mut phone) = (None, None, None, false);
         let (recording, replaying, mut mute) = (self.recording.is_some(), self.replay.is_some(), self.settings.record_mute);
         let (sharing, frozen) = (live.sharing, live.frozen);
         let keys = |id| self.settings.keymap.keys(id).first().map(keymap::text).unwrap_or_default();
@@ -885,6 +891,18 @@ impl App {
             if r.on_hover_text(tr!("Crop, rotation, corners and masks of each output, and the test pattern, in a panel that stays open while you look at the wall")).clicked() {
                 stage = Some("stage.adjust");
             }
+            let r = ui.add(egui::Button::new(format!("{}  {}", icons::LIGHTBULB, tr!("Lights…"))).shortcut_text(keys("stage.lights")));
+            if r.on_hover_text(tr!("DMX lights over Art-Net, in the colours of the picture and on the music")).clicked() {
+                stage = Some("stage.lights");
+            }
+            let r = ui.add(egui::Button::new(format!("{}  {}", icons::LIST_CHECKS, tr!("Check the show…"))).shortcut_text(keys("stage.check")));
+            if r.on_hover_text(tr!("Files, shaders, sound, outputs, controllers and lights: what would go wrong tonight")).clicked() {
+                stage = Some("stage.check");
+            }
+            let r = ui.add(egui::Button::new(format!("{}  {}", icons::DEVICE_MOBILE, tr!("Play from a phone…"))));
+            if r.on_hover_text(tr!("The scenes, layers and macros in the browser of a phone or a tablet on this network. Nothing to install.")).clicked() {
+                phone = true;
+            }
             // the bar has no room for Record, Freeze and Blackout: here instead
             if blackout {
                 ui.separator();
@@ -914,6 +932,10 @@ impl App {
         }
         if let Some(id) = stage {
             self.command(id);
+        }
+        if phone {
+            ui.ctx().data_mut(|d| d.insert_temp(Id::unique("preferences page"), 5usize));
+            self.show_settings = true;
         }
     }
 
@@ -1800,7 +1822,7 @@ impl App {
             (icons::GAUGE, tr!("Performance"), vec![tr!("Background effects"), tr!("Cable effects"), tr!("Interface effects"), tr!("Reduce motion"), tr!("Half-resolution Blur"), tr!("Adaptive node FPS")]),
             (icons::SPEAKER_HIGH, tr!("Audio"), vec![tr!("Follow the music's tempo"), tr!("Open System Settings")]),
             (icons::ROBOT, tr!("AI and agents"), vec!["MCP", tr!("Let agents use Velo"), tr!("AI IMAGE")]),
-            (icons::BROADCAST, tr!("Control"), vec!["OSC", "MIDI", tr!("Listen for OSC"), tr!("Send OSC"), tr!("Light the controllers")]),
+            (icons::BROADCAST, tr!("Control"), vec!["OSC", "MIDI", tr!("Listen for OSC"), tr!("Send OSC"), tr!("Play from a phone"), tr!("Light the controllers")]),
             (icons::KEYBOARD, tr!("Shortcuts"), vec![]),
             (icons::INFO, tr!("About"), vec![tr!("IF VELO CRASHES"), "GitHub"]),
         ];
@@ -2481,6 +2503,7 @@ impl App {
         let title = match (&r.node, r.macro_index) {
             (Some(_), _) => tr!("Rename node"),
             (None, Some(_)) => tr!("Rename macro"),
+            (None, None) if r.timeline.is_some() => tr!("Rename timeline"),
             (None, None) => tr!("Rename scene"),
         };
         let (confirm, close) = kit::modal(ctx, &t, "rename", title, 340.0, |ui| {
@@ -2498,6 +2521,11 @@ impl App {
         });
         if confirm && let Some(r) = self.rename.take() {
             let name = r.text.trim().to_string();
+            if let Some((place, q)) = r.timeline.and_then(|i| Some((i, self.session.project.all_timelines().nth(i)?.clone()))) {
+                let mut props = json!(q);
+                (props["timeline"], props["name"]) = (json!(place), json!(name));
+                return self.run("sequence.set", props);
+            }
             match (name.is_empty(), r.node, r.macro_index) {
                 // an empty macro name is its number again
                 (_, None, Some(index)) => self.run("macro.rename", json!({ "scene": r.scene, "index": index, "name": name })),

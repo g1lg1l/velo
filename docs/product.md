@@ -30,7 +30,7 @@ The first two set the defaults, the third the extension model.
 - **A projection-mapping suite.** The output keeps the picture's shape on any display, and its four corners can be pinned to a screen that isn't square to the projector, with black masks over it, a 3 × 3 grid to bend it onto a curved screen and edge blending for projectors that overlap; fine meshes and domes are for MadMapper.
 - **A general programming environment.** No tables, no Python, no DATs. Logic beyond modulation goes to outside tools over OSC or MCP.
 - **A video editor.** The timeline (scenes.md §4) puts scenes and their macros in an order, over a track if you like, and exports them as a movie. Its blocks are live scenes drawn as they play, not clips: no cutting of footage, no layers of video, no effects between them beyond the scenes' transitions.
-- **A lighting desk.** DMX and Art-Net out are planned ([roadmap](../ROADMAP.md)), so lights can follow the same music as the pictures; no fixture library or cue programming.
+- **A lighting desk.** Fixtures take their colours from the picture and their brightness from the music over Art-Net ([control.md](control.md) §8); no fixture library, moving heads or cue programming.
 - **A host for legacy plugins.** No FFGL (OpenGL), no Quartz Composer.
 
 ## 4. Principles

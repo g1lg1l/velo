@@ -15,6 +15,10 @@
 //! /velo/tempo/resync                      a downbeat now
 //! /velo/blackout                 [i|f|T|F] on or off; nothing flips it
 //! /velo/speed                    f 0..4   the master speed: how fast every look's time runs
+//! /velo/layer/<layer>            f 0..1   how much of a layer shows; by its scene's number (1…) or name
+//! /velo/timeline/play                     plays the timeline, or pauses it
+//! /velo/timeline/hold                     holds it on its block, or lets it go on
+//! /velo/drop                              the autopilot's next scene now, through a flash
 //! /velo/op/<operator>            [s]      any operator, its props as JSON (only when allowed)
 //! /any/other/address             [f]      what a binding learned for it does
 //! ```
@@ -37,7 +41,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use velo_core::{Behavior, Binding, Control, MidiMsg, Takeover, Target};
+use velo_core::{Behavior, Binding, Control, Layer, MidiMsg, Takeover, Target};
 
 use crate::shell::Tone;
 use crate::theme::Theme;
@@ -282,7 +286,7 @@ impl Osc {
 }
 
 /// This computer's address on the local network (what a phone sends to), when it has one.
-fn local_ip() -> Option<String> {
+pub fn local_ip() -> Option<String> {
     // connecting a UDP socket sends nothing; it only picks the interface a packet would leave by
     let s = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     s.connect(("192.0.2.1", 9)).ok()?;
@@ -291,7 +295,7 @@ fn local_ip() -> Option<String> {
 
 /// A continuous address (its last value in a frame is all that matters).
 fn continuous(address: &str) -> bool {
-    address.starts_with("/velo/scene/macro/") || address.starts_with("/velo/param/") || address == "/velo/tempo/bpm"
+    address.starts_with("/velo/scene/macro/") || address.starts_with("/velo/param/") || address.starts_with("/velo/layer/") || address == "/velo/tempo/bpm"
 }
 
 impl App {
@@ -311,6 +315,16 @@ impl App {
             }
         }
         let messages: Vec<Message> = self.osc.as_ref().map(|o| o.rx.try_iter().collect()).unwrap_or_default();
+        let last = self.play_osc(messages, now);
+        if let (Some(last), Some(osc)) = (last, &mut self.osc) {
+            osc.last = Some(last);
+        }
+        self.send_osc(ctx, now);
+    }
+
+    /// Applies a frame's messages; says the last one's address, when it came and whether it
+    /// meant something.
+    pub fn play_osc(&mut self, messages: Vec<Message>, now: f64) -> Option<(String, Instant, bool)> {
         // a fader's last position in the frame is all that matters; triggers all count
         let keep: Vec<bool> = messages.iter().enumerate().map(|(i, m)| !continuous(&m.address) || !messages[i + 1..].iter().any(|n| n.address == m.address)).collect();
         let mut last = None;
@@ -320,10 +334,7 @@ impl App {
                 last = Some((m.address, m.at, known));
             }
         }
-        if let (Some(last), Some(osc)) = (last, &mut self.osc) {
-            osc.last = Some(last);
-        }
-        self.send_osc(ctx, now);
+        last
     }
 
     /// OSC out (docs/control.md §6): the values the preferences list to their host and port,
@@ -386,6 +397,7 @@ impl App {
             ["velo", "tempo", "bpm"] => level(live?.clock()[0]),
             ["velo", "tempo", "beat"] => Arg::Int(live?.beats().floor() as i64),
             ["velo", "scene", "macro", n] => level(self.travel(&Target::Macro(n.parse::<u8>().ok()?.checked_sub(1)?))?),
+            ["velo", "layer", layer] => level(self.travel(&self.layer(layer)?)?),
             ["velo", "param", node, param] => level(self.travel(&Target::Param { node: self.node_id(node)?, param: param.to_string() })?),
             ["velo", "signal", node, port @ ..] => level(live?.signal(&self.node_id(node)?, port.first().map_or(Ok(0), |p| p.parse()).ok()?)?),
             _ => return None,
@@ -396,6 +408,16 @@ impl App {
     fn node_id(&self, node: &str) -> Option<String> {
         let wanted = node.replace('_', " ");
         self.session.project.graphs().flat_map(|s| &s.nodes).find(|n| n.id == node || n.name.eq_ignore_ascii_case(&wanted)).map(|n| n.id.clone())
+    }
+
+    /// A layer's opacity, by its scene's number (1…) or its name with spaces as underscores, any case.
+    fn layer(&self, named: &str) -> Option<Target> {
+        let (scenes, wanted) = (&self.session.project.scenes, named.replace('_', " "));
+        let scene = match named.parse::<usize>() {
+            Ok(n) => scenes.get(n.checked_sub(1)?),
+            Err(_) => scenes.iter().find(|s| s.name.eq_ignore_ascii_case(&wanted)),
+        };
+        scene.filter(|s| s.layer != Layer::Scene).map(|s| Target::Layer(s.id.clone()))
     }
 
     /// One message: true when the address means something to Velo.
@@ -468,6 +490,13 @@ impl App {
                 (Some(speed), Some(live)) if speed.is_finite() => live.set_speed(speed as f32),
                 _ => return false,
             },
+            ["velo", "layer", layer] => match (number, self.layer(layer)) {
+                (Some(k), Some(target)) => self.set_travel(&target, k.clamp(0.0, 1.0) as f32, now),
+                _ => return false,
+            },
+            ["velo", "timeline", "play"] => self.command("stage.sequence"),
+            ["velo", "timeline", "hold"] => self.command("stage.hold"),
+            ["velo", "drop"] => self.command("stage.drop"),
             ["velo", "op", id] => {
                 if !self.settings.osc.ops {
                     return false;
@@ -568,6 +597,7 @@ impl App {
                 ui.add_space(t.pad);
             }
         });
+        self.prefs_remote(ui, t);
         kit::card(ui, t, "MIDI", |ui| {
             let detail = tr!("Send scene and control states to the matching MIDI output. Set pads to momentary mode so Velo handles toggles.");
             kit::setting(ui, t, tr!("Light the controllers"), detail, |ui| kit::switch(ui, t, &mut self.settings.midi_feedback, tr!("Light the controllers")));
@@ -592,6 +622,10 @@ impl App {
                     ("/velo/blackout [f]", tr!("Flips blackout, or 1 on and 0 off")),
                     ("/velo/freeze [f]", tr!("Flips freeze, or 1 on and 0 off")),
                     ("/velo/speed f", tr!("The master speed, 0 (still) to 4")),
+                    ("/velo/layer/<layer> f", tr!("How much of a layer shows, by its scene's number or name")),
+                    ("/velo/timeline/play", tr!("Plays the timeline, or pauses it")),
+                    ("/velo/timeline/hold", tr!("Holds the timeline on its block, or lets it go on")),
+                    ("/velo/drop", tr!("The autopilot's next scene now, through a flash")),
                     ("/velo/op/<operator> s", tr!("Runs an operator, its settings as JSON")),
                     ("/any/address f", tr!("Any other: learned on a control, as MIDI is")),
                 ];

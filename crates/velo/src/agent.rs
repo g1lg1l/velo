@@ -486,6 +486,7 @@ impl App {
                     "next": "a new scene, selected: tune it (node.set_param, mapping.add, more nodes) and look with snapshot",
                 }))
             }
+            "show_check" => Ok(self.check_json()),
             "shader_errors" => Ok(json!(self.live.as_ref().map(|l| l.errors.iter().map(|(node, e)| json!({ "node": node, "error": e.to_string(), "line": e.line })).collect::<Vec<_>>()).unwrap_or_default())),
             "snapshot" => self.snapshot_frame().and_then(snapshot_png),
             "listen" => {
@@ -550,6 +551,10 @@ impl App {
                     "wires": s.project.shared.edges.iter().map(|e| json!({ "from": e.from, "to": e.to })).collect::<Vec<_>>(),
                 }),
                 "sequence": s.project.sequence,
+                // the show's timelines in order, and the one `sequence` is
+                "timelines": s.project.all_timelines().map(|q| &q.name).collect::<Vec<_>>(),
+                "timeline": s.project.timeline,
+                "lights": s.project.lights,
                 "bindings": s.project.bindings.len(),
                 "undo": s.undo_label(),
             }),

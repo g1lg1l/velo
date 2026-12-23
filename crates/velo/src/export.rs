@@ -158,8 +158,9 @@ impl App {
 
     /// The sequence while it's exported: it ends at its end.
     pub(crate) fn exported(&self, mut q: Arc<Sequence>) -> Arc<Sequence> {
-        if self.export.is_some() && q.again {
-            Arc::make_mut(&mut q).again = false;
+        if self.export.is_some() && (q.again || q.goes_on) {
+            let q = Arc::make_mut(&mut q);
+            (q.again, q.goes_on) = (false, false);
         }
         q
     }

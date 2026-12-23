@@ -121,6 +121,22 @@ Blackout and Freeze have their own buttons in the top bar (in Live, large ones b
 
 **Speaker lag.** Bluetooth speakers play the computer's sound 100 to 300 ms after Velo hears it, so the pictures run ahead of the music. In the audio menu (the sound's chip, top left), set **Speaker lag** to that delay: what Velo hears of the computer's sound, of one app or of an audio file waits that long, and everything the music moves lands with the sound. Raise it until a kick's flash is on the kick you hear. A microphone hears the room as it is and isn't held back. The setting stays with this computer too.
 
+## Lights
+
+Velo can light the room in the colours of the picture. You need DMX fixtures on an Art-Net node, on the same network as this computer.
+
+1. **Output → Lights…** (<kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>L</kbd>), and **+** for each fixture.
+2. Set its universe, its address and its kind (RGB, RGBW, with a dimmer or not), as on the fixture itself. **Hold** the bulb to light it white and find it in the room.
+3. Drag its square on the picture: it takes the colour of what's under it. Or give it one colour of its own.
+4. **Pulses with** makes it follow the kick, the bass, the beat or any shared signal.
+5. Turn on **Send to the lights**.
+
+Blackout and Freeze hold the lights too. Whether to send, and where, stays with this computer; the lights are saved with the show.
+
+## Before the show
+
+**Output → Check the show…** (<kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>C</kbd>) goes through everything that could go wrong tonight, worst first: files that are gone, shaders that don't build, scenes too heavy for this computer, no sound, no output open, a controller that isn't plugged in, lights it can't reach, a laptop on its battery. Each comes with the button that fixes it.
+
 ## The Output's grade
 
 The **Output** node, last in every scene, grades what goes out: the displays, the shares and the preview alike. Select it to see its values in the inspector, or open them on its card with the chevron in its footer.

@@ -22,7 +22,7 @@ const fn cmd(group: &'static str, id: &'static str, label: &'static str) -> Comm
 }
 
 /// In the shortcut sheet's order: the canvas first, it's where you work.
-pub const COMMANDS: [Command; 68] = [
+pub const COMMANDS: [Command; 71] = [
     cmd("Nodes", "canvas.add", "Add a node"),
     cmd("Nodes", "canvas.find", "Find a node"),
     cmd("Nodes", "canvas.home", "Zoom to fit"),
@@ -44,6 +44,9 @@ pub const COMMANDS: [Command; 68] = [
     cmd("Stage", "stage.freeze", "Freeze"),
     cmd("Stage", "stage.pattern", "Test pattern"),
     cmd("Stage", "stage.adjust", "Set up the outputs"),
+    cmd("Stage", "stage.lights", "Set up the lights"),
+    cmd("Stage", "stage.layers", "Show or hide the layers"),
+    cmd("Stage", "stage.check", "Check the show: what would go wrong tonight"),
     cmd("Stage", "stage.record", "Record the output"),
     cmd("Stage", "stage.still", "Save a still of the output"),
     cmd("Stage", "stage.replay", "Save the replay: the output's last minute"),
@@ -169,6 +172,9 @@ impl Preset {
             (Preset::Velo, "stage.freeze") => vec![k(N, Key::F)],
             (Preset::Velo, "stage.pattern") => vec![k(CS, Key::T)],
             (Preset::Velo, "stage.adjust") => vec![k(CS, Key::K)],
+            (Preset::Velo, "stage.lights") => vec![k(CA, Key::L)],
+            (Preset::Velo, "stage.layers") => vec![k(CA, Key::J)],
+            (Preset::Velo, "stage.check") => vec![k(CA, Key::C)],
             (Preset::Velo, "stage.record") => vec![k(CS, Key::R)],
             // beside Record: S for still, R for replay
             (Preset::Velo, "stage.still") => vec![k(CA, Key::S)],

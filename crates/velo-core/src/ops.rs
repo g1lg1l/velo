@@ -34,6 +34,16 @@ fn props<T: DeserializeOwned>(v: Value) -> Result<T, String> {
     serde_json::from_value(v).map_err(|e| format!("bad props: {e}"))
 }
 
+/// The timeline the props name, if it's one of `all`.
+fn timeline_at(all: &[Arc<Sequence>], v: Value) -> Result<usize, String> {
+    #[derive(Deserialize)]
+    struct At {
+        timeline: usize,
+    }
+    let At { timeline } = props(v)?;
+    if timeline < all.len() { Ok(timeline) } else { Err(format!("no timeline {timeline}")) }
+}
+
 fn always(_: &Session) -> bool {
     true
 }
@@ -315,6 +325,14 @@ struct SetLayer {
     scene: Option<String>,
     layer: Option<Layer>,
     blend: Option<LayerBlend>,
+    opacity: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Restack {
+    top: Vec<String>,
+    bottom: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -506,9 +524,12 @@ pub static OPERATORS: &[Operator] = &[
             if s.active_scene.as_ref() == Some(&gone.id) {
                 s.active_scene = scenes.get(i.min(scenes.len().saturating_sub(1))).map(|c| c.id.clone());
             }
-            while let Some(step) = s.project.sequence.steps.iter().position(|b| b.scene == gone.id) {
-                Arc::make_mut(&mut s.project.sequence).remove(step);
+            for q in s.project.timelines.iter_mut().chain([&mut s.project.sequence]) {
+                if q.steps.iter().any(|b| b.scene == gone.id) {
+                    Arc::make_mut(q).without(&gone.id);
+                }
             }
+            s.project.bindings.retain(|b| b.target != Target::Layer(gone.id.clone()));
             Ok(())
         },
     },
@@ -581,18 +602,47 @@ pub static OPERATORS: &[Operator] = &[
     Operator {
         id: "scene.set_layer",
         label: "Set Layer",
-        description: "Make a scene (the selected one unless scene has an id) a layer that shows over (Top) or under (Bottom) whichever scene goes out, or a Scene launched like the others again; blend Over, Add, Screen (lights on black, the default) or Multiply says how it goes with the rest.",
-        example: r#"{"layer": "Top", "blend": "Screen"}"#,
+        description: "Make a scene (the selected one unless scene has an id) a layer that shows over (Top) or under (Bottom) whichever scene goes out, or a Scene launched like the others again; blend Over, Add, Screen (lights on black, the default) or Multiply says how it goes with the rest; opacity (0 to 1) how much of it shows.",
+        example: r#"{"layer": "Top", "blend": "Screen", "opacity": 0.6}"#,
         undo: true,
         poll: has_scenes,
         exec: |s, v| {
-            let SetLayer { scene, layer, blend } = props(v)?;
+            let SetLayer { scene, layer, blend, opacity } = props(v)?;
             let scene = s.scene_mut(scene.as_deref())?;
             if let Some(layer) = layer {
                 scene.layer = layer;
             }
             if let Some(blend) = blend {
                 scene.blend = blend;
+            }
+            if let Some(opacity) = opacity {
+                scene.opacity = Some(opacity.clamp(0.0, 1.0)).filter(|&o| o < 1.0);
+            }
+            Ok(())
+        },
+    },
+    Operator {
+        id: "scene.stack",
+        label: "Order the Layers",
+        description: "Put the layers in order, each list from the uppermost down: top the scene ids shown over whichever scene goes out, bottom those shown under it. A scene that wasn't a layer becomes one. They share the places they had in the scenes' list, so no other scene's number changes.",
+        example: r#"{"top": ["s_7Kq2", "s_9kAf"], "bottom": []}"#,
+        undo: true,
+        poll: has_scenes,
+        exec: |s, v| {
+            let Restack { top, bottom } = props(v)?;
+            // the engine draws the list's first layer nearest the program
+            let order: Vec<(String, Layer)> = top.into_iter().rev().map(|id| (id, Layer::Top)).chain(bottom.into_iter().map(|id| (id, Layer::Bottom))).collect();
+            let mut places = order.iter().map(|(id, _)| s.scene_index(Some(id))).collect::<Result<Vec<_>, _>>()?;
+            let mut scenes: Vec<_> = places.iter().map(|&i| s.project.scenes[i].clone()).collect();
+            places.sort_unstable();
+            if places.windows(2).any(|w| w[0] == w[1]) {
+                return Err("a layer is there twice".into());
+            }
+            for ((place, scene), (_, layer)) in places.into_iter().zip(&mut scenes).zip(&order) {
+                if scene.layer != *layer {
+                    Arc::make_mut(scene).layer = *layer;
+                }
+                s.project.scenes[place] = scene.clone();
             }
             Ok(())
         },
@@ -1726,13 +1776,124 @@ pub static OPERATORS: &[Operator] = &[
     Operator {
         id: "sequence.set",
         label: "Set Sequence",
-        description: "The show's scenes as blocks played in order, the whole of it at once (query_project has the one there is). steps: each a scene's id, bars (1 to 64), optional until_drop (it waits for the music's drop instead), macros (where the scene's eight go, 0 to 1; left out, they stay where they are) and glide (they travel there over the block). repeat plays the blocks from to to, both in and counted from 0, that many times; again starts over at the end. audio is the music they're laid over: a file's path, its bpm, and at, the second of it where bar 1 starts; with it nothing waits for a drop.",
+        description: "The show's scenes as blocks played in order, the whole of it at once (query_project has the one there is). steps: each a scene's id, bars (1 to 64), optional until_drop (it waits for the music's drop instead), macros (where the scene's eight go, 0 to 1; left out, they stay where they are) and glide (they travel there over the block). repeat plays the blocks from to to, both in and counted from 0, that many times; again starts over at the end. audio is the music they're laid over: a file's path, its bpm, and at, the second of it where bar 1 starts; with it nothing waits for a drop. name is what it's called; goes_on, when it doesn't start over, plays the show's next timeline after it. It sets the timeline that's open, or the one timeline counts from 0.",
         example: r#"{"steps": [{"scene": "s_7Kq2", "bars": 8}, {"scene": "s_9xYz", "bars": 16, "macros": [1, 0.5, 0, 0, 0, 0, 0, 0], "glide": true}], "repeat": {"from": 0, "to": 1, "times": 2}, "again": true}"#,
         undo: true,
         poll: always,
         exec: |s, v| {
-            let sequence: Sequence = props(v)?;
-            s.project.sequence = Arc::new(sequence.check(&s.project.scenes)?);
+            #[derive(Deserialize)]
+            struct Props {
+                timeline: Option<usize>,
+                #[serde(flatten)]
+                sequence: Sequence,
+            }
+            let Props { timeline, sequence } = props(v)?;
+            let project = &mut s.project;
+            let mut sequence = sequence.check(&project.scenes)?;
+            let place = timeline.unwrap_or(project.timeline);
+            let q = if place == project.timeline { &mut project.sequence } else { project.timelines.get_mut(place - usize::from(place > project.timeline)).ok_or_else(|| format!("no timeline {place}"))? };
+            if sequence.name.is_empty() {
+                sequence.name.clone_from(&q.name);
+            }
+            *q = Arc::new(sequence);
+            Ok(())
+        },
+    },
+    Operator {
+        id: "sequence.add",
+        label: "Add Timeline",
+        description: "Another timeline in the show (a song of the set, an act), after the one that's open, and open it: empty, or with copy a copy of the one that's open.",
+        example: r#"{"name": "Second act"}"#,
+        undo: true,
+        poll: always,
+        exec: |s, v| {
+            #[derive(Default, Deserialize)]
+            #[serde(default)]
+            struct Props {
+                name: String,
+                copy: bool,
+            }
+            let Props { name, copy } = props(v)?;
+            let mut all: Vec<_> = s.project.all_timelines().cloned().collect();
+            if all.len() >= TIMELINES {
+                return Err(format!("{TIMELINES} timelines at most"));
+            }
+            let from = if copy { (*s.project.sequence).clone() } else { Sequence::default() };
+            let place = s.project.timeline + 1;
+            all.insert(place, Arc::new(Sequence { name, ..from }));
+            s.project.set_timelines(all, place);
+            Ok(())
+        },
+    },
+    Operator {
+        id: "sequence.open",
+        label: "Open Timeline",
+        description: "Open another of the show's timelines, counted from 0: the one shown, edited and played.",
+        example: r#"{"timeline": 1}"#,
+        undo: false,
+        poll: always,
+        exec: |s, v| {
+            let all: Vec<_> = s.project.all_timelines().cloned().collect();
+            let place = timeline_at(&all, v)?;
+            s.project.set_timelines(all, place);
+            Ok(())
+        },
+    },
+    Operator {
+        id: "sequence.move",
+        label: "Move Timeline",
+        description: "Put a timeline, counted from 0, at another place among the show's: to is its place after the move.",
+        example: r#"{"timeline": 2, "to": 0}"#,
+        undo: true,
+        poll: always,
+        exec: |s, v| {
+            #[derive(Deserialize)]
+            struct To {
+                to: usize,
+            }
+            let mut all: Vec<_> = s.project.all_timelines().cloned().collect();
+            let from = timeline_at(&all, v.clone())?;
+            let To { to } = props(v)?;
+            let to = to.min(all.len() - 1);
+            let mut places: Vec<usize> = (0..all.len()).collect();
+            let (moved, place) = (all.remove(from), places.remove(from));
+            all.insert(to, moved);
+            places.insert(to, place);
+            let open = places.iter().position(|&p| p == s.project.timeline).unwrap_or(0);
+            s.project.set_timelines(all, open);
+            Ok(())
+        },
+    },
+    Operator {
+        id: "sequence.remove",
+        label: "Delete Timeline",
+        description: "Delete one of the show's timelines, counted from 0; if it was the open one, the next opens. The last one left is emptied.",
+        example: r#"{"timeline": 1}"#,
+        undo: true,
+        poll: always,
+        exec: |s, v| {
+            let mut all: Vec<_> = s.project.all_timelines().cloned().collect();
+            let place = timeline_at(&all, v)?;
+            all.remove(place);
+            let open = s.project.timeline;
+            s.project.set_timelines(all, open - usize::from(place < open));
+            Ok(())
+        },
+    },
+    // ---- the lights (docs/control.md §8) ----
+    Operator {
+        id: "lights.set",
+        label: "Set Lights",
+        description: "The show's DMX lights, all of them at once (query_project has the ones there are). Each: a name, its universe (from 0) and address (its first channel, 1 to 512), its channels in order as letters, D dimmer, R, G, B, W, or a number for one that stays at it (\"D R G B 0\"); zone, the part of the picture it takes its colour from (left, top, width, height, 0 to 1), or color, one of its own (red, green, blue, 0 to 1); level, how bright, 1 as its colour is, up to 2; source, what it's as bright as: kick, bass, snare, hat, level, beat… or an output of the shared signals (\"shared:n_ab12/0\"), left out, as its colour. Sending them is the person's to switch on, in the Lights panel.",
+        example: r#"{"lights": [{"name": "Left", "universe": 0, "address": 1, "channels": "D R G B", "zone": [0, 0.25, 0.3, 0.5]}, {"name": "Blinder", "address": 10, "channels": "D", "color": [1, 1, 1], "source": "kick"}]}"#,
+        undo: true,
+        poll: always,
+        exec: |s, v| {
+            #[derive(Deserialize)]
+            struct Props {
+                lights: Vec<Light>,
+            }
+            s.project.lights = Arc::new(lights::check(props::<Props>(v)?.lights)?);
             Ok(())
         },
     },
@@ -1740,7 +1901,7 @@ pub static OPERATORS: &[Operator] = &[
     Operator {
         id: "binding.add",
         label: "Bind Control",
-        description: "Make a controller's knob, key or pad do something: a macro, a parameter, the master speed (\"Speed\": how fast every look's time runs, 0 to 4), launching a scene, a variation, blackout, tap tempo. A key of the computer's keyboard is a control too: {\"Key\": \"4\"} (a letter, a digit, F1 to F12), with Trigger or Toggle; so is an OSC address outside /velo/: {\"Osc\": \"/1/fader1\"}. Momentary holds a macro, a parameter, the master speed, blackout or freeze at its top end while a note, a CC or an OSC address is held. It replaces that control's and that target's old binding.",
+        description: "Make a controller's knob, key or pad do something: a macro, a parameter, the master speed (\"Speed\": how fast every look's time runs, 0 to 4), a layer's opacity ({\"Layer\": its scene's id}), launching a scene, a variation, blackout, tap tempo. A key of the computer's keyboard is a control too: {\"Key\": \"4\"} (a letter, a digit, F1 to F12), with Trigger or Toggle; so is an OSC address outside /velo/: {\"Osc\": \"/1/fader1\"}. Momentary holds a macro, a parameter, a layer's opacity, the master speed, blackout or freeze at its top end while a note, a CC or an OSC address is held. It replaces that control's and that target's old binding.",
         example: r#"{"control": {"Midi": {"port": null, "channel": 0, "msg": {"Cc": 21}}}, "target": {"Macro": 0}, "behavior": {"Absolute": {"takeover": "Pickup"}}}"#,
         undo: true,
         poll: always,
@@ -1778,14 +1939,17 @@ pub static OPERATORS: &[Operator] = &[
                 }
             }
             let held = matches!(b.control, Control::Midi { msg: MidiMsg::Note(_) | MidiMsg::Cc(_), .. } | Control::Osc(_));
-            if b.behavior == Behavior::Momentary && !(held && matches!(b.target, Target::Macro(_) | Target::Param { .. } | Target::Speed | Target::Blackout | Target::Freeze)) {
-                return Err("Momentary holds a macro, a parameter, the master speed, blackout or freeze, from a note, a CC or an OSC address".into());
+            if b.behavior == Behavior::Momentary && !(held && matches!(b.target, Target::Macro(_) | Target::Param { .. } | Target::Layer(_) | Target::Speed | Target::Blackout | Target::Freeze)) {
+                return Err("Momentary holds a macro, a parameter, a layer's opacity, the master speed, blackout or freeze, from a note, a CC or an OSC address".into());
             }
             if matches!(b.behavior, Behavior::Relative { step, .. } if !(step > 0.0 && step <= 1.0)) {
                 return Err("an encoder's step is a share of the travel, above 0 and at most 1".into());
             }
             if matches!(b.target, Target::Macro(i) if usize::from(i) >= MACROS) {
                 return Err(format!("there are {MACROS} macros"));
+            }
+            if matches!(&b.target, Target::Layer(id) if s.project.scenes.iter().all(|c| c.id != *id)) {
+                return Err("Layer names a scene by its id, and none has that one".into());
             }
             s.project.bindings.retain(|x| x.control != b.control && x.target != b.target);
             s.project.bindings.push(b);

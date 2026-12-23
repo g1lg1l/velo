@@ -1,6 +1,6 @@
 # MIDI and OSC
 
-Any knob, fader or pad can drive Velo, and so can any app or phone that sends OSC.
+Any knob, fader or pad can drive Velo, and so can your phone and any app that sends OSC.
 
 ## MIDI learn
 
@@ -58,6 +58,14 @@ Velo can light your controller to match what it's doing. Turn on **Light the con
 
 Velo sends to the controller's output with the same name as its input, and only when something changes. It never sends a control back what you just did with it. Set your controller's pads to momentary (not toggle) in its own editor: Velo keeps the on and off.
 
+## From your phone
+
+Play the show from a phone or a tablet, with nothing to install: **Preferences → Control → Play from a phone** (or **Output → Play from a phone…**), then point the phone's camera at the code. The phone has to be on the same network as this computer.
+
+You get the scenes with their pictures, the macros and variations of the one on air, the layers, the timeline, the tempo, **Drop**, **Freeze** and **Blackout**. Faders move from where they are, so a touch never makes the picture jump.
+
+Whoever has the code can play the show, but not change or delete anything in it. **New code** shuts out the phones that have the old one. On a venue's shared Wi-Fi prefer a network of your own, such as the phone's hotspot. If the page doesn't open, allow Velo in this computer's firewall.
+
 ## OSC
 
 Turn OSC on in **Preferences → Control**. It shows this computer's address and the port to send to (9000 unless you change it) and the last address it heard. Velo listens on every network interface, so a phone with TouchOSC on the same network can drive it.
@@ -75,6 +83,9 @@ Turn OSC on in **Preferences → Control**. It shows this computer's address and
 | `/velo/blackout` | on or off, or nothing to flip | Blackout |
 | `/velo/freeze` | on or off, or nothing to flip | Freeze |
 | `/velo/speed` | 0 to 4 | The master speed: how fast every look moves |
+| `/velo/layer/<layer>` | 0 to 1 | How much of a layer shows; by its scene's number or name |
+| `/velo/timeline/play`, `/velo/timeline/hold` | | Plays or pauses the timeline, holds it on its block |
+| `/velo/drop` | | The autopilot's next scene now, through a flash |
 | `/velo/op/<operator>` | the operator's settings as JSON | Runs any operator, once allowed |
 
 `/velo/op/` reaches every command in Velo: the same operators the command palette (<kbd>Ctrl</kbd> <kbd>K</kbd>) runs. That makes OSC the simplest way to script Velo from another language or a live-coding setup.

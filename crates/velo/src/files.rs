@@ -22,7 +22,9 @@ pub const EXTENSION: &str = "velo";
 const PROJECT: &str = "project.ron";
 const SHADERS: &str = "shaders";
 /// In a project exported to share: the files its nodes show (pictures, movies, fonts).
-const MEDIA: &str = "media";
+pub const MEDIA: &str = "media";
+/// A scene's picture in its file, among My scenes.
+pub const COVER: &str = "cover.png";
 const AUTOSAVE_SECONDS: f64 = 60.0;
 /// Unsaved work from a session that didn't close cleanly, waiting for "restore?": set aside, so
 /// no session's autosave writes over it.
@@ -247,7 +249,7 @@ fn package_dir(kind: &str, path: &Path) -> Option<PathBuf> {
 
 /// A one-file project: `project.ron`, the shaders' code from `shaders/`, and what `media/` holds
 /// written out under `media` (its own folder in Velo's data folder), its nodes pointed there.
-fn read_package(path: &Path, media: Option<&Path>) -> Result<(Project, Vec<String>), String> {
+pub fn read_package(path: &Path, media: Option<&Path>) -> Result<(Project, Vec<String>), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| err(&e))?).map_err(|e| err(&e))?;
     let text = |zip: &mut zip::ZipArchive<std::fs::File>, name: &str| {
@@ -272,32 +274,51 @@ fn read_package(path: &Path, media: Option<&Path>) -> Result<(Project, Vec<Strin
         let written = to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::File::create(&to)).and_then(|mut out| std::io::copy(&mut entry, &mut out));
         written.map_err(|e| format!("{}: {e}", to.display()))?;
     }
-    for path in media_paths(&mut project) {
-        let own = Path::new(path.as_str());
-        if own.starts_with(MEDIA) && own.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-            *path = media.join(own).to_string_lossy().into_owned();
-        }
+    for paths in media_paths(&mut project) {
+        *paths = each_line(paths, |path| {
+            let own = Path::new(path);
+            let ours = own.starts_with(MEDIA) && own.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+            Ok(ours.then(|| media.join(own).to_string_lossy().into_owned()))
+        })?;
     }
     Ok((project, missing))
 }
 
-/// The files a project shows and plays: its nodes', and its timeline's music.
+/// The files a project shows and plays: its nodes', and its timelines' music.
 fn media_paths(project: &mut Project) -> impl Iterator<Item = &mut String> {
     let nodes = project.scenes.iter_mut().flat_map(|s| &mut Arc::make_mut(s).nodes).filter_map(|n| n.media.as_mut());
-    nodes.chain(Arc::make_mut(&mut project.sequence).audio.as_mut().map(|a| &mut a.path))
+    let timelines = project.timelines.iter_mut().chain([&mut project.sequence]).filter(|q| q.audio.is_some());
+    nodes.chain(timelines.filter_map(|q| Arc::make_mut(q).audio.as_mut().map(|a| &mut a.path)))
+}
+
+/// `paths` (a file, or a Media List's, one a line) with each that `change` gives another for put
+/// in its place.
+fn each_line(paths: &str, mut change: impl FnMut(&str) -> Result<Option<String>, String>) -> Result<String, String> {
+    let lines: Result<Vec<String>, String> = paths.lines().map(|line| Ok(change(line.trim())?.unwrap_or_else(|| line.to_string()))).collect();
+    Ok(lines?.join("\n"))
 }
 
 /// Writes a one-file project: a zip of `project.ron` and each Shader node's code in `shaders/`.
 /// With `media`, the files its nodes show go in `media/` too, their paths made its own: it opens
-/// on any computer.
-pub fn write_package(path: &Path, project: &Project, media: bool) -> Result<(), String> {
-    use zip::write::SimpleFileOptions;
+/// on any computer. `cover`: its picture, a PNG.
+pub fn write_package(path: &Path, project: &Project, media: bool, cover: Option<&[u8]>) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let mut zip = zip::ZipWriter::new(std::fs::File::create(&tmp).map_err(|e| err(&e))?);
+    let written = pack(&tmp, &err, project, media, cover).and_then(|()| std::fs::rename(&tmp, path).map_err(|e| err(&e)));
+    if written.is_err() {
+        // (half a copy of gigabytes, on a disk that is full)
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn pack(tmp: &Path, err: &dyn Fn(&dyn std::fmt::Display) -> String, project: &Project, media: bool, cover: Option<&[u8]>) -> Result<(), String> {
+    use zip::write::SimpleFileOptions;
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(tmp).map_err(|e| err(&e))?);
     let text = SimpleFileOptions::default();
+    let stored_as_is = text.compression_method(zip::CompressionMethod::Stored);
     let mut stored = project.clone();
     let mut written = std::collections::HashSet::new();
     for node in stored.scenes.iter_mut().flat_map(|s| &mut Arc::make_mut(s).nodes) {
@@ -313,41 +334,43 @@ pub fn write_package(path: &Path, project: &Project, media: bool) -> Result<(), 
         // each file (or folder of frames) once, under a name of its own; pictures and movies are
         // packed already, so they go in as they are
         let mut names: HashMap<PathBuf, String> = HashMap::new();
-        for path in media_paths(&mut stored) {
-            let from = PathBuf::from(path.as_str());
-            if !from.exists() {
-                continue;
-            }
-            if let Some(name) = names.get(&from) {
-                path.clone_from(name);
-                continue;
-            }
-            let file = from.file_name().map_or_else(|| "media".to_string(), |f| f.to_string_lossy().into_owned());
-            let (stem, ext) = file.rsplit_once('.').filter(|_| from.is_file()).map_or((file.as_str(), String::new()), |(s, e)| (s, format!(".{e}")));
-            let taken = |n: &String| names.values().any(|v| v == n);
-            let name = std::iter::once(format!("{MEDIA}/{stem}{ext}")).chain((2..).map(|k| format!("{MEDIA}/{stem}-{k}{ext}"))).find(|n| !taken(n)).expect("a free name");
-            for file in if from.is_dir() { walk(&from) } else { vec![from.clone()] } {
-                // a folder's files under its name, as they sit in it
-                let at = match file.strip_prefix(&from) {
-                    Ok(rest) if !rest.as_os_str().is_empty() => format!("{name}/{}", rest.to_string_lossy().replace('\\', "/")),
-                    _ => name.clone(),
-                };
-                let size = std::fs::metadata(&file).map_or(0, |m| m.len());
-                let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(size >= u64::from(u32::MAX));
-                zip.start_file(at, options).map_err(|e| err(&e))?;
-                std::io::copy(&mut std::fs::File::open(&file).map_err(|e| format!("{}: {e}", file.display()))?, &mut zip).map_err(|e| err(&e))?;
-            }
-            names.insert(from, name.clone());
-            *path = name;
+        for paths in media_paths(&mut stored) {
+            *paths = each_line(paths, |path| {
+                let from = PathBuf::from(path);
+                if !from.exists() {
+                    return Ok(None);
+                }
+                if let Some(name) = names.get(&from) {
+                    return Ok(Some(name.clone()));
+                }
+                let file = from.file_name().map_or_else(|| "media".to_string(), |f| f.to_string_lossy().into_owned());
+                let (stem, ext) = file.rsplit_once('.').filter(|_| from.is_file()).map_or((file.as_str(), String::new()), |(s, e)| (s, format!(".{e}")));
+                let taken = |n: &String| names.values().any(|v| v == n);
+                let name = std::iter::once(format!("{MEDIA}/{stem}{ext}")).chain((2..).map(|k| format!("{MEDIA}/{stem}-{k}{ext}"))).find(|n| !taken(n)).expect("a free name");
+                for file in if from.is_dir() { walk(&from) } else { vec![from.clone()] } {
+                    // a folder's files under its name, as they sit in it
+                    let at = match file.strip_prefix(&from) {
+                        Ok(rest) if !rest.as_os_str().is_empty() => format!("{name}/{}", rest.to_string_lossy().replace('\\', "/")),
+                        _ => name.clone(),
+                    };
+                    let size = std::fs::metadata(&file).map_or(0, |m| m.len());
+                    zip.start_file(at, stored_as_is.large_file(size >= u64::from(u32::MAX))).map_err(|e| err(&e))?;
+                    std::io::copy(&mut std::fs::File::open(&file).map_err(|e| format!("{}: {e}", file.display()))?, &mut zip).map_err(|e| err(&e))?;
+                }
+                names.insert(from, name.clone());
+                Ok(Some(name))
+            })?;
         }
+    }
+    if let Some(png) = cover {
+        zip.start_file(COVER, stored_as_is).map_err(|e| err(&e))?;
+        zip.write_all(png).map_err(|e| err(&e))?;
     }
     let ron = ron::ser::to_string_pretty(&stored, ron::ser::PrettyConfig::default().compact_arrays(true)).map_err(|e| e.to_string())?;
     zip.start_file(PROJECT, text).map_err(|e| err(&e))?;
     zip.write_all(ron.as_bytes()).map_err(|e| err(&e))?;
     let file = zip.finish().map_err(|e| err(&e))?;
-    file.sync_all().map_err(|e| err(&e))?;
-    drop(file);
-    std::fs::rename(&tmp, path).map_err(|e| err(&e))
+    file.sync_all().map_err(|e| err(&e))
 }
 
 /// Every file under `dir`, in its folders too.
@@ -367,11 +390,11 @@ fn gone(path: &str) -> bool {
     path.is_absolute() && !path.exists()
 }
 
-/// The files the project's nodes show, and its timeline's music, that aren't there (a list's one
+/// The files the project's nodes show, and its timelines' music, that aren't there (a list's one
 /// by one), each once.
 pub fn missing_media(project: &Project) -> Vec<String> {
     let mut missing: Vec<String> = Vec::new();
-    let music = project.sequence.audio.as_ref().map(|a| a.path.as_str());
+    let music = project.all_timelines().filter_map(|q| Some(q.audio.as_ref()?.path.as_str()));
     for media in project.graphs().flat_map(|g| &g.nodes).filter_map(|n| n.media.as_deref()).chain(music) {
         for path in media.lines().map(str::trim).filter(|p| gone(p)) {
             if !missing.iter().any(|m| m == path) {
@@ -596,9 +619,8 @@ impl App {
         }
         // (what was read or played for the one before isn't this one's)
         self.settings.autopilot.on &= !self.settings.autopilot.sequence;
-        self.music = None;
-        self.sequence = crate::sequence::Player::default();
-        self.timeline = crate::timeline::View::default();
+        (self.music, self.music_ahead) = (None, None);
+        self.enter_timeline();
         if let Some(live) = &mut self.live {
             live.restart();
         }
@@ -637,12 +659,14 @@ impl App {
         for props in edits {
             self.run_merge("node.set_media", props, "relink");
         }
-        let mut q = (*self.session.project.sequence).clone();
-        if let Some(audio) = &mut q.audio {
+        let timelines: Vec<_> = self.session.project.all_timelines().cloned().collect();
+        for (i, q) in timelines.iter().enumerate() {
+            let Some(audio) = &q.audio else { continue };
             let new = relinked(&audio.path, &found);
             if new != audio.path {
-                audio.path = new;
-                self.run_merge("sequence.set", json!(q), "relink");
+                let mut props = json!(q);
+                (props["timeline"], props["audio"]["path"]) = (json!(i), json!(new));
+                self.run_merge("sequence.set", props, "relink");
             }
         }
         self.session.close_merge();
@@ -752,7 +776,7 @@ impl App {
         } else if path.is_file() && !is_package(&path) {
             write_ron(&path, project)
         } else {
-            write_package(&path, project, false)
+            write_package(&path, project, false, None)
         };
         match written {
             Ok(()) => {
@@ -784,41 +808,30 @@ impl App {
     /// undoable step.
     pub fn import_dialog(&mut self) {
         let Some(path) = self.project_dialog().add_filter(tr!("Velo project"), &[EXTENSION, "ron"]).pick_file() else { return };
-        let path = bundle(&path).unwrap_or(path);
-        let (project, missing) = match read(&path) {
-            Ok(read) => read,
-            Err(e) => return self.say(Tone::Error, e),
-        };
-        let name = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-        // all at once with that show's shared signals: what they read comes along, once
-        if !project.scenes.is_empty()
-            && let Err(e) = self.session.run("scene.import", json!({ "scenes": project.scenes, "shared": project.shared }))
-        {
-            return self.say(Tone::Error, e);
-        }
-        match (project.scenes.as_slice(), missing.is_empty()) {
-            ([], _) => self.say(Tone::Error, tr!("{} has no scenes", name)),
-            (_, false) => self.say(Tone::Error, tr!("Imported from {}, but these shader files are missing: {}", name, missing.join(", "))),
-            ([one], true) => self.say(Tone::Done, tr!("Imported {} from {}", one.name, name)),
-            (all, true) => self.say(Tone::Done, tr!("Imported {} scenes from {}", all.len(), name)),
-        }
+        self.import_scenes(&path, false);
+    }
+
+    /// That scene alone, as a project.
+    pub fn one_scene(&self, id: &str) -> Project {
+        let mut project = self.session.project.clone();
+        project.scenes.retain(|s| s.id == id);
+        // what controllers do belongs to the show it came from
+        project.bindings.clear();
+        (project.sequence, project.lights) = Default::default();
+        project.timelines.clear();
+        project.timeline = 0;
+        project.name = project.scenes.first().map_or_else(String::new, |s| s.name.clone());
+        project
     }
 
     /// Writes the project, or one scene of it as a project of its own, to one file with the
     /// files its nodes show: what to hand to someone else.
     pub fn export_dialog(&mut self, scene: Option<&str>) {
-        let mut project = self.session.project.clone();
-        if let Some(id) = scene {
-            project.scenes.retain(|s| s.id == id);
-            // what controllers do belongs to the show it came from
-            project.bindings.clear();
-            project.sequence = std::sync::Arc::default();
-            project.name = project.scenes.first().map_or_else(String::new, |s| s.name.clone());
-        }
+        let project = scene.map_or_else(|| self.session.project.clone(), |id| self.one_scene(id));
         let name = if scene.is_some() { project.name.clone() } else { self.file_name() };
         let Some(path) = self.project_dialog().add_filter(tr!("Velo project"), &[EXTENSION]).set_file_name(format!("{name}.{EXTENSION}")).save_file() else { return };
         let path = path.with_extension(EXTENSION);
-        match write_package(&path, &project, true) {
+        match write_package(&path, &project, true, None) {
             Ok(()) => self.toast = Some(crate::shell::Toast::file(tr!("Exported {}: one file with its media, ready to share", path.file_name().unwrap_or_default().to_string_lossy()), &path)),
             Err(e) => self.say(Tone::Error, e),
         }
@@ -1135,23 +1148,30 @@ mod tests {
             session.run("node.add", json!({ "kind": velo_core::IMAGE })).unwrap();
             Arc::make_mut(&mut session.project.scenes[0]).nodes.last_mut().unwrap().media = Some(media.to_string_lossy().into_owned());
         }
+        // a Media List: a file a line, one of them gone
+        let clip = dir.join("clip.mp4");
+        std::fs::write(&clip, b"a clip").unwrap();
+        session.run("node.add", json!({ "kind": velo_core::IMAGE })).unwrap();
+        Arc::make_mut(&mut session.project.scenes[0]).nodes.last_mut().unwrap().media = Some(format!("{}\n/gone/away.png\n{}", clip.display(), picture.display()));
         let song = dir.join("song.mp3");
         std::fs::write(&song, b"a song").unwrap();
         session.run("sequence.set", json!({ "steps": [], "audio": { "path": song, "bpm": 128.0 } })).unwrap();
         let project = session.project.clone();
         // saved: one file, the code in it, the media where they are
         let path = dir.join("Show.velo");
-        write_package(&path, &project, false).unwrap();
+        write_package(&path, &project, false, None).unwrap();
         assert!(is_package(&path) && !dir.join("Show.velo.tmp").exists());
         assert_eq!(read_package(&path, None).unwrap(), (project.clone(), Vec::new()));
         // exported: the media go in too, each once, and come out somewhere else
         let shared = dir.join("Shared.velo");
-        write_package(&shared, &project, true).unwrap();
+        write_package(&shared, &project, true, None).unwrap();
         std::fs::remove_file(&picture).unwrap();
         let (opened, missing) = read_package(&shared, Some(&dir.join("out"))).unwrap();
         assert!(missing.is_empty());
         let shown: Vec<PathBuf> = opened.scenes[0].nodes.iter().filter_map(|n| n.media.as_deref().map(PathBuf::from)).collect();
-        assert_eq!(shown.len(), 3);
+        assert_eq!(shown.len(), 4);
+        let list: Vec<PathBuf> = opened.scenes[0].nodes.last().unwrap().media.as_ref().unwrap().lines().map(PathBuf::from).collect();
+        assert_eq!((std::fs::read(&list[0]).unwrap(), &list[1], &list[2]), (b"a clip".to_vec(), &PathBuf::from("/gone/away.png"), &shown[0]));
         assert!(shown.iter().all(|m| m.starts_with(dir.join("out"))), "{shown:?}");
         assert_eq!(shown[0], shown[1], "one file for the two nodes that show it");
         assert_eq!(std::fs::read(&shown[0]).unwrap(), b"png bytes");

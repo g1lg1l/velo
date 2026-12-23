@@ -9,6 +9,7 @@ pub mod apps;
 pub mod capture;
 pub mod drums;
 pub mod features;
+pub mod parts;
 pub mod spectrum;
 pub mod synth;
 pub mod tempo;

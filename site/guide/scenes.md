@@ -13,6 +13,7 @@ A **scene** is one look you can launch: "Intro", "Build", "Drop". Each scene has
 - Double-click a card to rename it, or press <kbd>F2</kbd>.
 - Right-click a card for more: launch it, duplicate it, give it an icon, delete it (<kbd>Ctrl</kbd> <kbd>Backspace</kbd>).
 - The green **Shared signals** entry at the top isn't a scene: it holds the signal nodes every scene can use, such as one kick for the whole show ([Signals](./signals#shared-signals)). It never goes out on its own.
+- **Keep in My scenes**, on a card's right-click menu, keeps the scene and its files for every show: it's in the **+** menu from then on, with its picture. A scene file from someone else goes in that folder too (**Show the folder**), or drop it on Velo's window.
 - **File → Import Scenes** brings every scene of another show into this one, with the shared signals they use.
 - A card that says **HEAVY HERE** was too much for this computer's GPU the last time you edited it: it took more than three quarters of a frame at the output's refresh rate, so it may drop frames. Hover it for the numbers. This is kept per computer, not in the show. To check a whole show on a new computer, right-click any card and pick **Measure every scene** (<kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>M</kbd>): each scene goes into the editor for a second or two while the output plays on, then you're back where you were, with a count of the heavy ones. <kbd>Esc</kbd> stops it.
 
@@ -84,6 +85,10 @@ The **Timeline** tab, in the top bar beside Live, plays your scenes in an order 
 - **Put a track under it:** pick an audio file in the **Music** track. Velo finds its tempo and its first beat; if bar 1 isn't on the beat, drag the wave until it is. The timeline then plays the track and stays on it.
 - **Or record it:** press the round **Rec** key, launch scenes and turn macros, then press it again. What you played becomes blocks at the end, ready to adjust.
 
+**A show from the music.** With a track under it, the timeline marks its parts: intro, build, drop, break. Click the **Music** track's settings, then **Lay out my scenes**: your scenes go on the parts, the same one at every drop, ready to adjust. Or **Ask the AI for a show**: Chat opens with the parts written down; add the mood you want and send.
+
+**More timelines.** The tabs over the tracks are timelines: one a song, one an act. **+** adds one; right-click a tab to rename, double, move or delete it. The key beside Hold says what happens at the end: start over, stop, or go on to the next timeline.
+
 Click the ruler to put the playhead somewhere. Pinch, or hold <kbd>Ctrl</kbd> and scroll, to zoom; the arrows key fits the whole timeline again. Drag the top edge of the tracks to make them taller.
 
 Play and pause it with <kbd>Q</kbd>, from Live too, where its keys are over the scenes. You always lead: launch another scene and the timeline pauses, and <kbd>Q</kbd> picks up the block it was on. Over a track the music goes on instead, and your scene stays until the next block. <kbd>K</kbd> holds the current block for as long as you want.
@@ -93,6 +98,14 @@ The timeline is saved with the project; the track stays where it is on your disk
 ### Make a movie of it
 
 Press **Export**, choose the framing (whole, 9:16, 1:1 or 4:5) and **Export the movie**. The timeline plays through once from the start, on the output too, so it takes as long as it lasts. The movie starts and ends with it and has your track as its sound. It lands where [recordings](/guide/outputs#recording) do, and needs ffmpeg like they do.
+
+## Layers
+
+A layer is a scene that stays over or under whichever one goes out: a logo, a texture, a haze. The **Layers** panel (<kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>J</kbd>, or the stack at the top of the scenes) shows them as they pile up, with the scene on air in the middle.
+
+- Drag a scene from the list into it to make it a layer; drag layers over or under each other.
+- Each has a fader for how much of it shows, a blend (Over, Add, Screen, Multiply) and an eye to switch it off.
+- Right-click a fader to learn it on a knob of your controller.
 
 ## Never a hitch
 

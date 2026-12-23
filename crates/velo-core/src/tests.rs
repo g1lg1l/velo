@@ -839,10 +839,26 @@ fn momentary_holds_what_has_two_ends_and_an_osc_address_is_a_control() {
     }
     assert!(s.run("binding.add", bind(&json!({ "Osc": "/enc" }), json!({ "Macro": 2 }), json!({ "Relative": { "mode": "TwosComplement", "step": 0.1 } }))).is_err());
     assert_eq!(s.project, before);
-    // saved and loaded, in a format a format-7 Velo refuses by its number
+    // saved and loaded, in a format an older Velo refuses by its number
     let text = ron::ser::to_string(&s.project).unwrap();
-    assert!(text.starts_with("(format:8,") && text.contains(r#"control:Osc("/1/fader1")"#) && text.contains("behavior:Momentary"), "{text}");
+    assert!(text.starts_with(&format!("(format:{FORMAT},")) && text.contains(r#"control:Osc("/1/fader1")"#) && text.contains("behavior:Momentary"), "{text}");
     assert_eq!(ron::from_str::<Project>(&text).unwrap(), s.project);
+}
+
+#[test]
+fn a_layers_opacity_is_a_control_until_its_scene_goes() {
+    let mut s = session();
+    ok(&mut s, "scene.add", json!({}));
+    let id = s.project.scenes.last().unwrap().id.clone();
+    let knob = |scene: &str| json!({ "control": { "Midi": { "port": null, "channel": 0, "msg": { "Cc": 21 } } }, "target": { "Layer": scene }, "behavior": { "Absolute": { "takeover": "Pickup" } } });
+    assert!(s.run("binding.add", knob("s_gone")).is_err());
+    ok(&mut s, "binding.add", knob(&id));
+    let text = ron::ser::to_string(&s.project).unwrap();
+    assert_eq!(ron::from_str::<Project>(&text).unwrap(), s.project);
+    ok(&mut s, "scene.remove", json!({ "scene": id }));
+    assert!(s.project.bindings.is_empty());
+    ok(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project.bindings.len(), 1, "back with its scene");
 }
 
 #[test]
@@ -1660,4 +1676,84 @@ fn a_sequence_is_saved_checked_and_follows_its_scenes() {
     s.play_macros(&ids[1], [0.5; MACROS], 16.0);
     assert_eq!((s.project.scenes[1].macros[7].value, s.morph.take(), s.undo_label()), (0.5, Some((ids[1].clone(), 16.0)), label));
     assert_ne!(s.revision(), revision, "the engine hears of it");
+}
+
+#[test]
+fn a_show_has_several_timelines_and_one_is_open() {
+    let mut s = Session::default();
+    ok(&mut s, "scene.add", json!({}));
+    ok(&mut s, "scene.add", json!({}));
+    let ids: Vec<String> = s.project.scenes.iter().map(|c| c.id.clone()).collect();
+    let names = |s: &Session| s.project.all_timelines().map(|q| q.name.clone()).collect::<Vec<_>>().join(" ");
+    ok(&mut s, "sequence.set", json!({ "name": "a", "steps": [{ "scene": ids[0] }] }));
+    ok(&mut s, "sequence.add", json!({ "name": "b", "copy": true }));
+    ok(&mut s, "sequence.add", json!({ "name": "c" }));
+    assert_eq!((names(&s).as_str(), s.project.timeline, s.project.sequence.steps.len()), ("a b c", 2, 0));
+    // one set without its name keeps it; another than the open one by its place
+    ok(&mut s, "sequence.set", json!({ "steps": [{ "scene": ids[1] }] }));
+    ok(&mut s, "sequence.set", json!({ "timeline": 0, "steps": [{ "scene": ids[1] }, { "scene": ids[0] }], "goes_on": true, "again": false }));
+    assert_eq!((names(&s).as_str(), s.project.timelines[0].steps.len(), s.project.sequence.steps.len()), ("a b c", 2, 1));
+    ok(&mut s, "sequence.open", json!({ "timeline": 0 }));
+    assert!(s.project.sequence.goes_on && s.project.sequence.steps.len() == 2);
+    // moved past each other, the open one stays open
+    ok(&mut s, "sequence.move", json!({ "timeline": 0, "to": 9 }));
+    assert_eq!((names(&s).as_str(), s.project.timeline, s.project.sequence.name.as_str()), ("b c a", 2, "a"));
+    let back: Project = ron::from_str(&ron::to_string(&s.project).unwrap()).unwrap();
+    assert_eq!(back, s.project);
+    // a scene deleted leaves every one of them
+    ok(&mut s, "scene.remove", json!({ "scene": ids[1] }));
+    assert_eq!(s.project.all_timelines().map(|q| q.steps.len()).collect::<Vec<_>>(), [1, 0, 1]);
+    // one before the open one gone, then the open one, then all
+    ok(&mut s, "sequence.remove", json!({ "timeline": 0 }));
+    assert_eq!((names(&s).as_str(), s.project.timeline), ("c a", 1));
+    ok(&mut s, "sequence.remove", json!({ "timeline": 1 }));
+    assert_eq!((names(&s).as_str(), s.project.timeline), ("c", 0));
+    ok(&mut s, "sequence.remove", json!({ "timeline": 0 }));
+    assert_eq!((s.project.sequence.as_ref(), s.project.timelines.len()), (&Sequence::default(), 0));
+    for (op, bad) in [("sequence.open", json!({ "timeline": 1 })), ("sequence.set", json!({ "timeline": 1, "steps": [] })), ("sequence.remove", json!({ "timeline": 1 }))] {
+        assert!(s.run(op, bad).is_err(), "{op}");
+    }
+}
+
+#[test]
+fn layers_are_stacked_in_their_own_places() {
+    let mut s = Session::default();
+    let ids: Vec<String> = (0..5)
+        .map(|_| {
+            s.run("scene.add", json!({})).unwrap();
+            s.project.scenes.last().unwrap().id.clone()
+        })
+        .collect();
+    let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(|i| ids[i].as_str());
+    // b over d over what goes out, e under it: the engine draws the list's first nearest to it
+    s.run("scene.stack", json!({ "top": [b, d], "bottom": [e] })).unwrap();
+    let list = |s: &Session| s.project.scenes.iter().map(|s| (s.id.clone(), s.layer)).collect::<Vec<_>>();
+    let is = |order: [(&str, Layer); 5]| order.map(|(id, l)| (id.to_string(), l)).to_vec();
+    assert_eq!(list(&s), is([(a, Layer::Scene), (d, Layer::Top), (c, Layer::Scene), (b, Layer::Top), (e, Layer::Bottom)]));
+    assert!(s.run("scene.stack", json!({ "top": [b], "bottom": [b] })).is_err());
+    assert!(s.run("scene.stack", json!({ "top": ["s_none"] })).is_err());
+    s.run("scene.set_layer", json!({ "scene": b, "opacity": 3.0 })).unwrap();
+    assert_eq!(s.project.scene(b).unwrap().opacity, None, "all of it is nothing to write down");
+    s.run("scene.set_layer", json!({ "scene": b, "opacity": 0.25 })).unwrap();
+    assert_eq!(s.project.scene(b).unwrap().opacity, Some(0.25));
+}
+
+#[test]
+fn lights_are_kept_to_what_the_wire_takes() {
+    let mut s = Session::default();
+    ok(&mut s, "lights.set", json!({ "lights": [{ "name": "wash", "address": 511, "channels": "D R G B W 255", "zone": [0.9, -1, 0.5, 0], "level": 7 }, {}] }));
+    let l = &s.project.lights[0];
+    assert_eq!((l.address, l.zone, l.level), (507, [0.5, 0.0, 0.5, 0.02], 2.0));
+    assert_eq!(channels(&l.channels).unwrap()[4..], [Channel::White, Channel::Fixed(255)]);
+    assert_eq!(s.project.lights[1], Light::default());
+    for bad in ["", "R G X", "R 256"] {
+        assert!(s.run("lights.set", json!({ "lights": [{ "channels": bad }] })).is_err(), "{bad:?}");
+    }
+    let back: Project = ron::from_str(&ron::to_string(&s.project).unwrap()).unwrap();
+    assert_eq!(back, s.project);
+    // one a hand broke in the file goes, the rest stay
+    let mut hand = back;
+    std::sync::Arc::make_mut(&mut hand.lights)[0].channels = "?".into();
+    hand.migrate();
+    assert_eq!(hand.lights.len(), 1);
 }

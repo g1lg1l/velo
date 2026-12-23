@@ -5,6 +5,7 @@ use crate::{App, ffmpeg, shell::Tone};
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
+use velo_audio::parts::{Part, parts};
 use velo_audio::track::{Peak, Track};
 use velo_core::{Sequence, Soundtrack};
 
@@ -19,6 +20,8 @@ pub struct Song {
     pub peaks: Vec<Peak>,
     /// The highest of them: a quiet track is drawn as tall as a loud one.
     pub loudest: f32,
+    /// How its bass, mids and highs go, for its parts.
+    bands: Vec<[f32; 3]>,
     /// Its tempo and the second of its first beat, when it was asked for and one was heard.
     grid: Option<(f32, f64)>,
 }
@@ -30,10 +33,17 @@ pub enum State {
 }
 
 pub struct Music {
-    path: String,
+    pub path: String,
     pub state: State,
     /// Picked by hand: it goes under the blocks once it's read.
     picked: bool,
+}
+
+impl Music {
+    /// Picked, and still being read.
+    pub fn on_its_way(&self) -> bool {
+        self.picked
+    }
 }
 
 impl App {
@@ -51,17 +61,21 @@ impl App {
             let path = path.to_string();
             return self.offer_ffmpeg(move |app| app.read_music(&path, true));
         }
+        self.music = Some(Self::reading(path, picked, ffmpeg));
+    }
+
+    fn reading(path: &str, picked: bool, ffmpeg: Option<std::path::PathBuf>) -> Music {
         let (to, from) = mpsc::channel();
         let file = path.to_string();
         let spawned = std::thread::Builder::new().name("velo music".into()).spawn(move || {
             let song = Track::decode(Path::new(&file), ffmpeg.as_deref()).map(|t| {
                 let peaks = t.peaks(PEAK);
-                Song { loudest: peaks.iter().map(|p| p[0]).max().unwrap_or(0).max(1).into(), peaks, grid: picked.then(|| t.grid()).flatten(), track: Arc::new(t) }
+                Song { bands: t.bands(), loudest: peaks.iter().map(|p| p[0]).max().unwrap_or(0).max(1).into(), peaks, grid: picked.then(|| t.grid()).flatten(), track: Arc::new(t) }
             });
             let _ = to.send(song);
         });
         let state = spawned.map_or_else(|e| State::Failed(e.to_string()), |_| State::Reading(from));
-        self.music = Some(Music { path: path.into(), state, picked });
+        Music { path: path.into(), state, picked }
     }
 
     /// The file the project's blocks are laid over is the one read, every frame; one picked goes
@@ -102,9 +116,31 @@ impl App {
         }
         match audio {
             None => self.music = None,
-            Some(a) if self.music.as_ref().is_none_or(|m| m.path != a.path) => self.read_music(&a.path, false),
+            Some(a) if self.music.as_ref().is_none_or(|m| m.path != a.path) => {
+                let read = self.music_ahead.take_if(|m| m.path == a.path).unwrap_or_else(|| Self::reading(&a.path, false, ffmpeg::find()));
+                // (the one it was is as likely to be next again)
+                self.music_ahead = self.music.replace(read);
+            }
             _ => {}
         }
+        // the next timeline's, once this one's is in: a show goes from one to the other at once
+        let p = &self.session.project;
+        let ahead = p.timelines.get(p.timeline).and_then(|q| q.audio.as_ref()).map(|a| a.path.as_str());
+        let busy = self.music.as_ref().is_some_and(|m| matches!(m.state, State::Reading(_)));
+        if let Some(path) = ahead.filter(|path| !busy && [&self.music, &self.music_ahead].iter().all(|m| m.as_ref().is_none_or(|m| m.path != *path))) {
+            self.music_ahead = Some(Self::reading(path, false, ffmpeg::find()));
+        }
+    }
+
+    /// The parts of the music under the open timeline, on its bars; none until it's read.
+    pub fn track_parts(&mut self) -> Arc<[Part]> {
+        let audio = self.session.project.sequence.audio.as_ref();
+        if let (Some(audio), Some(song)) = (audio, self.song())
+            && self.track_parts.0.as_ref() != Some(audio)
+        {
+            self.track_parts = (Some(audio.clone()), parts(&song.bands, audio.bpm, audio.at).into());
+        }
+        if audio.is_some() && audio == self.track_parts.0.as_ref() { self.track_parts.1.clone() } else { Arc::default() }
     }
 
     /// The music under the blocks, once it's read.

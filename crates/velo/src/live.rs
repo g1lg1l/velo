@@ -224,7 +224,7 @@ pub struct Live {
     /// The edited scene's nodes, small, in a grid (the engine's [`velo_engine::runtime::THUMBS`]).
     thumbs: Option<egui::TextureHandle>,
     /// Each scene's picture as it last went out while it was the one edited (its card's).
-    shots: HashMap<String, egui::TextureHandle>,
+    shots: HashMap<String, Shot>,
     /// The scene rendering a moment for its card's picture (one at a time), and the scenes
     /// that had their turn: one with nothing to show keeps its wash.
     peek: Option<Peek>,
@@ -242,7 +242,7 @@ pub struct Live {
     pub held: (usize, u64),
     /// Layer scenes switched off (launching one switches it), and the layers as last sent.
     pub off: std::collections::HashSet<String>,
-    layers: Vec<(u64, velo_core::Layer, velo_core::LayerBlend)>,
+    layers: Vec<velo_engine::runtime::LayerOn>,
     pub blackout: bool,
     /// The output held on one frame (Freeze), and the test pattern on it instead.
     pub frozen: bool,
@@ -262,6 +262,8 @@ pub struct Live {
     pub tapped: std::cell::Cell<Option<Instant>>,
     /// Where the program is shared besides the outputs (Spout, NDI), if anywhere.
     pub sharing: Option<velo_engine::share::Share>,
+    /// The lights, while they're sent or set up.
+    pub lights: Option<crate::lights::Rig>,
     /// Shader nodes whose code didn't compile in their scene's latest build, by node id: they
     /// run their last good code meanwhile.
     pub errors: HashMap<String, ShaderError>,
@@ -328,6 +330,7 @@ impl Live {
             still: None,
             tapped: std::cell::Cell::new(None),
             sharing: None,
+            lights: None,
             errors: HashMap::new(),
             frame: Vec::new(),
             keep_frame: false,
@@ -405,7 +408,7 @@ impl Live {
         }
         // the layers switched on, held and rendered every frame
         let on: Vec<&Scene> = project.scenes.iter().map(std::sync::Arc::as_ref).filter(|s| s.layer != velo_core::Layer::Scene && !self.off.contains(&s.id)).collect();
-        let layers: Vec<_> = on.into_iter().map(|s| (self.slot(&s.id).key, s.layer, s.blend)).collect();
+        let layers: Vec<_> = on.into_iter().map(|s| (self.slot(&s.id).key, s.layer, s.blend, s.opacity.unwrap_or(1.0))).collect();
         if layers != self.layers {
             self.engine.send(Command::Layers(layers.clone()));
             self.layers = layers;
@@ -625,7 +628,8 @@ impl Live {
                 for y in y0..y0 + cell_h {
                     cell.extend_from_slice(&rgba[(y * width + x0) * 4..(y * width + x0 + cell_w) * 4]);
                 }
-                set_shot(&mut self.shots, ctx, &scene, egui::ColorImage::from_rgba_premultiplied([cell_w, cell_h], &cell));
+                let image = egui::ColorImage::from_rgba_premultiplied([cell_w, cell_h], &cell);
+                set_shot(&mut self.shots, ctx, &scene, image);
             }
         });
         let (at, frames) = self.counted;
@@ -764,9 +768,13 @@ impl Live {
         self.preview.as_ref().filter(|_| self.showing).map(egui::TextureHandle::id)
     }
 
-    /// A scene's picture as it last went out while it was edited (its card's), if it has been.
+    /// A scene's card's picture, its pixels, and how many it has had.
+    pub fn picture_of(&self, scene: &str) -> Option<(&Arc<egui::ColorImage>, u64)> {
+        self.shots.get(scene).map(|s| (&s.image, s.turn))
+    }
+
     pub fn shot(&self, scene: &str) -> Option<egui::TextureId> {
-        self.shots.get(scene).map(egui::TextureHandle::id)
+        self.shots.get(scene).map(|s| s.texture.id())
     }
 
     /// Where the engine was last told a scene's macros are.
@@ -851,6 +859,11 @@ impl Live {
     /// publish them.
     pub fn modulated(&self, node: &str) -> Option<[f32; 32]> {
         self.engine.status.watch(self.slots.iter().find(|s| s.key == self.edit)?.at.get(node).copied()?)
+    }
+
+    /// Where the engine keeps an output of the shared signals.
+    pub fn shared_slot(&self, node: &str, port: u8) -> Option<usize> {
+        self.signals.keys.iter().position(|k| *k == format!("{node}/{port}"))
     }
 
     /// What a signal node's output reads now: in the shared signals (node ids are unique in the
@@ -1147,13 +1160,26 @@ const PEEK_WAIT: Duration = Duration::from_secs(10);
 const SHOT_EVERY: Duration = Duration::from_secs(2);
 
 /// A scene's card's picture, new or replaced.
-fn set_shot(shots: &mut HashMap<String, egui::TextureHandle>, ctx: &egui::Context, scene: &str, image: egui::ColorImage) {
+fn set_shot(shots: &mut HashMap<String, Shot>, ctx: &egui::Context, scene: &str, image: egui::ColorImage) {
+    let image = Arc::new(image);
     match shots.get_mut(scene) {
-        Some(t) => t.set(image, egui::TextureOptions::LINEAR),
+        Some(s) => {
+            s.texture.set(image.clone(), egui::TextureOptions::LINEAR);
+            (s.image, s.turn) = (image, s.turn + 1);
+        }
         None => {
-            shots.insert(scene.to_string(), ctx.load_texture(format!("shot {scene}"), image, egui::TextureOptions::LINEAR));
+            let texture = ctx.load_texture(format!("shot {scene}"), image.clone(), egui::TextureOptions::LINEAR);
+            shots.insert(scene.to_string(), Shot { texture, image, turn: 0 });
         }
     }
+}
+
+/// A scene's card's picture: drawn here, and its pixels for what is read elsewhere (a phone, a
+/// kept scene's cover).
+struct Shot {
+    texture: egui::TextureHandle,
+    image: Arc<egui::ColorImage>,
+    turn: u64,
 }
 
 /// How much the warm cache may hold, the graphs in use included: so many graphs, or so many

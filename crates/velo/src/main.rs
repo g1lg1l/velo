@@ -14,6 +14,7 @@ mod agent;
 mod ai;
 mod canvas;
 mod chat;
+mod check;
 mod code;
 mod dock;
 mod export;
@@ -24,6 +25,8 @@ mod icons;
 mod imagegen;
 mod keymap;
 mod kit;
+mod layers;
+mod lights;
 #[cfg(feature = "link")]
 mod link;
 mod live;
@@ -35,7 +38,9 @@ mod orb;
 mod osc;
 mod performance;
 mod reel;
+mod remote;
 mod sequence;
+mod shelf;
 mod shell;
 mod specimen;
 mod templates;
@@ -305,6 +310,9 @@ struct Settings {
     imagegen: imagegen::Prefs,
     /// OSC in (on or off, its port) and out.
     osc: osc::Prefs,
+    remote: remote::Prefs,
+    /// Whether the lights are sent, and where.
+    lights: lights::Prefs,
     /// MIDI feedback: the controllers' lights follow Velo (opt-in: an output is the app's alone on Windows).
     midi_feedback: bool,
     /// Auto-BPM: the beat clock follows the music's tempo while it's sure of it.
@@ -589,6 +597,12 @@ struct App {
     sequence: sequence::Player,
     /// The timeline's music, read or on its way.
     music: Option<music::Music>,
+    /// The next timeline's, read ahead.
+    music_ahead: Option<music::Music>,
+    /// The music's parts, and what they were found for.
+    track_parts: (Option<velo_core::Soundtrack>, Arc<[velo_audio::parts::Part]>),
+    /// The timeline open last frame: its place, how many there are, and it.
+    timeline_open: (usize, usize, Arc<velo_core::Sequence>),
     timeline: timeline::View,
     /// The timeline being made into a movie.
     export: Option<export::Export>,
@@ -619,8 +633,15 @@ struct App {
     gens: imagegen::Gens,
     /// The OSC port, while it's on.
     osc: Option<osc::Osc>,
+    remote: Option<remote::Remote>,
     /// OSC out, while it sends, and each address of the sender's own as it last came (0..1).
     osc_out: osc::Out,
+    lights: lights::Panel,
+    shelf: shelf::Shelf,
+    /// The layers' panel is open.
+    layers_open: bool,
+    /// What would go wrong tonight, looked over.
+    check: check::Check,
     osc_heard: HashMap<String, f32>,
     /// Auto-BPM's last estimate taken, the one before, and when it last set the clock.
     auto: shell::Auto,
@@ -712,7 +733,12 @@ impl App {
             chat: chat::Chat::default(),
             gens: imagegen::Gens::default(),
             osc: None,
+            remote: None,
             osc_out: osc::Out::default(),
+            lights: lights::Panel::default(),
+            shelf: shelf::Shelf::default(),
+            layers_open: false,
+            check: check::Check::default(),
             osc_heard: HashMap::new(),
             auto: shell::Auto::default(),
             frame_times: std::collections::VecDeque::new(),
@@ -731,6 +757,9 @@ impl App {
             pilot: Pilot::default(),
             sequence: sequence::Player::default(),
             music: None,
+            music_ahead: None,
+            track_parts: Default::default(),
+            timeline_open: Default::default(),
             timeline: timeline::View::default(),
             export: None,
             measure: None,
@@ -1316,6 +1345,9 @@ impl App {
                     self.say(Tone::Error, tr!("Open an output first: its projection is adjusted on it"));
                 }
             }
+            "stage.lights" => self.lights.open ^= true,
+            "stage.layers" => self.layers_open ^= true,
+            "stage.check" => self.check.open ^= true,
             "stage.launch" => {
                 if let Some(scene) = self.session.active_scene.clone() {
                     self.launch(&scene);
@@ -1398,7 +1430,7 @@ impl App {
 
     /// A dialog or menu has the keyboard.
     fn modal(&self) -> bool {
-        self.palette.is_some() || self.pending.is_some() || self.recovery.is_some() || self.rename.is_some() || self.show_help || self.canvas.menu.is_some()
+        self.palette.is_some() || self.pending.is_some() || self.recovery.is_some() || self.rename.is_some() || self.show_help || self.check.open || self.canvas.menu.is_some()
     }
 
     // ---- input --------------------------------------------------------------
@@ -1503,6 +1535,9 @@ impl App {
                     self.command("app.toggle_scenes");
                 }
                 if !chat {
+                    if kit::icon_button(ui, &t, icons::STACK, &self.tip(tr!("Layers: what stays over and under the scene on air"), "stage.layers"), self.layers_open).clicked() {
+                        self.command("stage.layers");
+                    }
                     self.autopilot_button(ui, &t);
                     // cards with their pictures large, or slim rows: more of them in view
                     let compact = self.settings.scenes_compact;
@@ -1528,6 +1563,8 @@ impl App {
                             self.session.close_merge();
                         }
                     }
+                    ui.separator();
+                    self.shelf_menu(ui, &t, plus.clicked());
                 });
                 dock::Pane::Scenes.handle(ui, title.with_max_x(ui.available_rect_before_wrap().right()));
             });
@@ -1705,6 +1742,9 @@ impl App {
             });
             if ui.button(format!("{}  {}", icons::FLOPPY_DISK, tr!("Export as a project…"))).on_hover_text(tr!("One file with this scene and its media, to share or to start a show from")).clicked() {
                 self.export_dialog(Some(&scene.id));
+            }
+            if ui.button(format!("{}  {}", icons::BOOKMARK_SIMPLE, tr!("Keep in My scenes"))).on_hover_text(tr!("With its files, for every show: it's in the + of the scenes")).clicked() {
+                self.keep_scene(ui.ctx(), &scene.id);
             }
             // a layer: always over or under whichever scene goes out
             ui.menu_button(format!("{}  {}", icons::STACK, tr!("Layer")), |ui| {
@@ -3130,6 +3170,7 @@ impl App {
     /// The measuring over (done or stopped): the scene edited before back in the editor, and
     /// how many of those measured are heavy here.
     fn measured(&mut self, m: Measure) {
+        self.check.open |= std::mem::take(&mut self.check.back);
         if let Some(back) = m.back.filter(|id| id == velo_core::SHARED || self.session.project.scene(id).is_some()) {
             self.run("scene.select", json!({ "scene": back }));
         }
@@ -3143,6 +3184,7 @@ impl App {
 
     fn sync_live(&mut self, ctx: &egui::Context) {
         self.watch_engine(ctx.input(|i| i.time));
+        self.sync_timeline();
         self.autopilot(ctx.input(|i| i.stable_dt).min(0.1), ctx.input(|i| i.time));
         self.keep_music();
         self.export_step();
@@ -5408,6 +5450,10 @@ impl App {
         for path in dropped.iter().filter(|p| p.extension().is_some_and(|e| ["fs", "frag", "glsl"].iter().any(|x| e.eq_ignore_ascii_case(x)))) {
             self.import_isf(path);
         }
+        // another show, or a scene someone shared: its scenes, after these
+        for path in dropped.iter().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(files::EXTENSION))) {
+            self.import_scenes(path, false);
+        }
         // pictures, GIFs and folders of frames as Image nodes; several files at once, an array
         let media: Vec<PathBuf> = dropped.iter().filter(|p| p.is_dir() || p.extension().is_some_and(|e| velo_engine::media::EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))).cloned().collect();
         let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = media.into_iter().partition(|p| p.is_dir());
@@ -5440,6 +5486,8 @@ impl App {
             Workspace::Timeline => self.timeline_ui(ui, &t),
         }
         self.output_setup(&ctx);
+        self.lights_ui(&ctx);
+        self.layers_ui(&ctx);
         self.start_ui(&ctx);
         if self.workspace == Workspace::Studio {
             self.node_menu(&ctx);
@@ -5448,6 +5496,7 @@ impl App {
         self.code_editor(&ctx);
         self.mapping_editor(&ctx);
         self.shortcut_sheet(&ctx);
+        self.check_dialog(&ctx);
         self.rename_dialog(&ctx);
         self.palette_ui(&ctx);
         self.file_modals(&ctx);
@@ -5794,6 +5843,9 @@ impl eframe::App for App {
         self.watch_shaders(now);
         self.poll_agent(ctx, now);
         self.poll_osc(ctx, now);
+        self.poll_remote(ctx, now);
+        self.poll_shelf();
+        self.poll_lights();
         self.chat_poll();
         self.poll_generations(ctx);
         self.poll_updates(ctx);

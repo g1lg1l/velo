@@ -202,6 +202,32 @@ fn read() -> Option<(f64, Option<u64>)> {
     }
 }
 
+/// Whether this computer runs on its battery; no answer where it can't be told.
+#[cfg(windows)]
+pub fn on_battery() -> Option<bool> {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: an out-parameter
+    unsafe { GetSystemPowerStatus(&mut status) }.ok()?;
+    // (255: it doesn't know)
+    (status.ACLineStatus < 2).then_some(status.ACLineStatus == 0)
+}
+
+#[cfg(target_os = "macos")]
+pub fn on_battery() -> Option<bool> {
+    let said = std::process::Command::new("/usr/bin/pmset").args(["-g", "ps"]).output().ok()?;
+    let said = String::from_utf8_lossy(&said.stdout).into_owned();
+    said.contains("drawing from").then(|| said.contains("'Battery Power'"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn on_battery() -> Option<bool> {
+    let read = |dir: &std::path::Path, file: &str| std::fs::read_to_string(dir.join(file)).ok();
+    let mains = std::fs::read_dir("/sys/class/power_supply").ok()?.flatten().map(|e| e.path());
+    let on: Vec<bool> = mains.filter(|p| read(p, "type").is_some_and(|t| t.trim() == "Mains")).filter_map(|p| Some(read(&p, "online")?.trim() == "0")).collect();
+    (!on.is_empty()).then(|| on.iter().all(|&off| off))
+}
+
 /// The machine's physical memory, bytes.
 #[cfg(windows)]
 fn total_memory() -> Option<u64> {

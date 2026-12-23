@@ -1045,7 +1045,7 @@ mod tests {
     #[test]
     fn velos_tools_are_offered_as_functions() {
         let f = functions();
-        assert_eq!(f.len(), 15);
+        assert_eq!(f.len(), 16);
         assert!(f.iter().all(|t| t["type"] == "function" && t["function"]["parameters"]["type"] == "object"));
     }
 }

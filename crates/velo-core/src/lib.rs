@@ -4,11 +4,13 @@
 //! Pure data: no GPU, no audio, no UI. Every edit goes through an [`Operator`], so the
 //! UI, keymaps, the command palette and (later) MIDI, scripts and agents share one undoable API.
 
+mod lights;
 mod ops;
 mod sequence;
 #[cfg(test)]
 mod tests;
 
+pub use lights::{Channel, LAST_UNIVERSE, LIGHTS, Light, UNIVERSE, channels};
 pub use ops::{OPERATORS, Operator, find};
 pub use sequence::{REPEATS, Repeat, STEP_BARS, STEPS, Sequence, Soundtrack, Step};
 
@@ -112,7 +114,7 @@ pub const CANVAS: [ParamInfo; 3] = [canvas_param("Width", (16.0, 8192.0, 1920.0)
 // ---------------------------------------------------------------------------
 
 /// The project file format: bumped, with a migration, whenever saved files change shape.
-pub const FORMAT: u32 = 8;
+pub const FORMAT: u32 = 9;
 
 /// The shared signal graph's id (docs/graph.md §3): what operators name in `scene` to edit it, and
 /// what a mapping's source starts with when it reads one of its outputs ("shared:n_ab12/0").
@@ -140,21 +142,30 @@ pub struct Project {
     /// The scenes as blocks played in order (docs/scenes.md §4), shared between copies as they are.
     #[serde(skip_serializing_if = "is_default")]
     pub sequence: Arc<Sequence>,
+    /// The show's other timelines in their order, and the place `sequence` has among them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub timelines: Vec<Arc<Sequence>>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub timeline: usize,
+    /// The lights played with the pictures (docs/control.md §8).
+    #[serde(skip_serializing_if = "is_default")]
+    pub lights: Arc<Vec<Light>>,
 }
 
 impl PartialEq for Project {
     fn eq(&self, other: &Self) -> bool {
         // every field (a new one fails to compile here until it's compared)
-        let Project { format, name, canvas, scenes, bindings, shared, sequence } = self;
+        let Project { format, name, canvas, scenes, bindings, shared, sequence, timelines, timeline, lights } = self;
         let same = |(a, b): (&Arc<Scene>, &Arc<Scene>)| Arc::ptr_eq(a, b) || a == b;
         let scenes_same = scenes.len() == other.scenes.len() && scenes.iter().zip(&other.scenes).all(same);
-        *format == other.format && *name == other.name && *canvas == other.canvas && scenes_same && *bindings == other.bindings && *shared == other.shared && *sequence == other.sequence
+        let show_same = *sequence == other.sequence && *timelines == other.timelines && *timeline == other.timeline && *lights == other.lights;
+        *format == other.format && *name == other.name && *canvas == other.canvas && scenes_same && *bindings == other.bindings && *shared == other.shared && show_same
     }
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Self { format: FORMAT, name: "Untitled".into(), canvas: Canvas::default(), scenes: Vec::new(), bindings: Vec::new(), shared: shared_graph(), sequence: Arc::default() }
+        Self { format: FORMAT, name: "Untitled".into(), canvas: Canvas::default(), scenes: Vec::new(), bindings: Vec::new(), shared: shared_graph(), sequence: Arc::default(), timelines: Vec::new(), timeline: 0, lights: Arc::default() }
     }
 }
 
@@ -163,7 +174,23 @@ fn shared_graph() -> Scene {
     Scene { id: SHARED.into(), name: "Shared signals".into(), ..Default::default() }
 }
 
+/// Timelines a show holds at most.
+pub const TIMELINES: usize = 64;
+
 impl Project {
+    /// The show's timelines in their order, the one open among them.
+    pub fn all_timelines(&self) -> impl Iterator<Item = &Arc<Sequence>> {
+        let (before, after) = self.timelines.split_at(self.timeline.min(self.timelines.len()));
+        before.iter().chain([&self.sequence]).chain(after)
+    }
+
+    /// The timelines in their order as given, `open` the one open.
+    fn set_timelines(&mut self, mut all: Vec<Arc<Sequence>>, open: usize) {
+        self.timeline = open.min(all.len().saturating_sub(1));
+        self.sequence = if all.is_empty() { Arc::default() } else { all.remove(self.timeline) };
+        self.timelines = all;
+    }
+
     /// A file of an older format brought to this one. 1 → 2: a mapping of a shared source
     /// ("kick") comes from the scene's Audio In or Beat node, added where there's none. 2 → 3:
     /// a Grid isn't an output any more, so where one went out it now feeds the Output node.
@@ -184,8 +211,15 @@ impl Project {
             *field = info.clamp(*field as f32).round() as u32;
         }
         (c.width, c.height) = fit_canvas(c.width, c.height);
-        if *self.sequence != Sequence::default() {
-            self.sequence = Arc::new((*self.sequence).clone().mended(&self.scenes));
+        for q in self.timelines.iter_mut().chain([&mut self.sequence]) {
+            if **q != Sequence::default() {
+                *q = Arc::new((**q).clone().mended(&self.scenes));
+            }
+        }
+        self.timelines.truncate(TIMELINES - 1);
+        self.timeline = self.timeline.min(self.timelines.len());
+        if !self.lights.is_empty() {
+            self.lights = Arc::new(self.lights.iter().cloned().filter_map(|l| l.check().ok()).take(LIGHTS).collect());
         }
         if self.format < 2 {
             for c in 0..self.scenes.len() {
@@ -287,6 +321,9 @@ pub struct Scene {
     pub layer: Layer,
     #[serde(default, skip_serializing_if = "is_default")]
     pub blend: LayerBlend,
+    /// How much of a layer shows, 0 to 1; none, all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
     /// Left out of the autopilot's turns (a layer always is).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manual: bool,
@@ -463,6 +500,8 @@ pub enum Target {
     /// The master speed: how fast every look's time runs, 0 (still) to [`MAX_SPEED`], 1 as
     /// made. The beat clock and the music keep theirs.
     Speed,
+    /// How much of a layer shows ([`Scene::opacity`]), by its scene's id.
+    Layer(String),
 }
 
 /// The fastest the master speed ([`Target::Speed`]) runs the looks' time.

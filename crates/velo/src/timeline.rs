@@ -10,9 +10,10 @@ use crate::{
     widgets,
 };
 use egui::{Key, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui, epaint::Mesh, pos2, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
-use velo_core::{Layer, REPEATS, Repeat, STEP_BARS, STEPS, Scene, Sequence, Step};
+use velo_audio::parts::{Kind, Part};
+use velo_core::{Layer, REPEATS, Repeat, STEP_BARS, STEPS, Scene, Sequence, Step, TIMELINES};
 
 /// Beats in a bar.
 const BAR: f64 = 4.0;
@@ -30,7 +31,9 @@ const TITLE_H: f32 = 18.0;
 /// How near a clip's end takes it.
 const EDGE: f32 = 5.0;
 /// The tracks' panel at least, and what's left above it.
-const SHORT: f32 = 190.0;
+const SHORT: f32 = 190.0 + TABS_H;
+/// The timelines' tabs over the tracks.
+pub const TABS_H: f32 = 34.0;
 const ABOVE: f32 = 180.0;
 /// Points a beat is wide at most.
 const CLOSEST: f32 = 160.0;
@@ -43,6 +46,8 @@ pub struct View {
     scroll: f32,
     /// The block picked.
     pub picked: Option<usize>,
+    /// What a timeline's tab asked for, done once this frame's edits are in.
+    ask: Option<(&'static str, Value)>,
     /// The playhead was in sight last frame: it's followed out of it.
     followed: bool,
     /// The lanes' width last frame.
@@ -52,13 +57,13 @@ pub struct View {
 /// What this frame's edits come to: a number or an edge being dragged is one undo step, closed
 /// when it's let go.
 #[derive(Default)]
-struct Edit {
-    dragged: bool,
-    done: bool,
+pub struct Edit {
+    pub dragged: bool,
+    pub done: bool,
 }
 
 impl Edit {
-    fn hear(&mut self, r: &Response) {
+    pub fn hear(&mut self, r: &Response) {
         self.dragged |= r.dragged() || r.changed();
         self.done |= r.drag_stopped() || r.lost_focus();
     }
@@ -85,6 +90,70 @@ fn zone_head(ui: &mut Ui, t: &Theme, icon: &str, title: &str, which: Option<&str
         }
     });
     ui.painter().hline(ui.max_rect().x_range(), foot - 0.5, Stroke::new(1.0, t.line));
+}
+
+fn part_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Intro => tr!("Intro"),
+        Kind::Build => tr!("Build"),
+        Kind::Drop => tr!("Drop"),
+        Kind::Groove => tr!("Groove"),
+        Kind::Break => tr!("Break"),
+        Kind::Outro => tr!("Outro"),
+    }
+}
+
+/// The scenes a timeline can lay out by itself: those the autopilot would take in turn.
+fn turns(scenes: &[Arc<Scene>]) -> Vec<String> {
+    scenes.iter().filter(|s| s.layer == Layer::Scene && !s.manual && !s.silence).map(|s| s.id.clone()).collect()
+}
+
+/// `scenes` on a track's parts: each kind of part begins with a scene of its own, so the drops
+/// look like the drop, and a long one goes on to the others every 16 bars. Never the same twice
+/// in a row, while there are others.
+fn laid_out(parts: &[Part], scenes: &[String]) -> Vec<Step> {
+    const TURN: usize = 16;
+    let mut kinds: Vec<Kind> = Vec::new();
+    let mut steps: Vec<Step> = Vec::new();
+    for part in parts {
+        let own = kinds.iter().position(|k| *k == part.kind).unwrap_or_else(|| {
+            kinds.push(part.kind);
+            kinds.len() - 1
+        });
+        // (what is left of a part under half a turn stays with the block before it)
+        let blocks = ((part.bars + TURN / 2) / TURN).max(1);
+        for b in 0..blocks {
+            let bars = if b + 1 == blocks { part.bars - b * TURN } else { TURN };
+            let mut at = (own + b) % scenes.len();
+            if steps.last().is_some_and(|s| s.scene == scenes[at]) {
+                at = (at + 1) % scenes.len();
+            }
+            let room = steps.len() < STEPS;
+            match steps.last_mut().filter(|s| s.scene == scenes[at] && s.bars + bars as u32 <= STEP_BARS) {
+                Some(last) => last.bars += bars as u32,
+                None if room => steps.push(Step { scene: scenes[at].clone(), bars: bars as u32, ..Step::default() }),
+                None => return steps,
+            }
+        }
+    }
+    steps
+}
+
+/// What Chat is asked for a show on a track: its parts, and what to do with them.
+fn show_request(audio: &velo_core::Soundtrack, parts: &[Part]) -> String {
+    let name = std::path::Path::new(&audio.path).file_stem().unwrap_or_default().to_string_lossy();
+    let mut text = tr!("Make a show on “{}”, {} BPM, the music under the open timeline. Its parts:", name, audio.bpm);
+    for p in parts {
+        text.push_str(&format!("\n- {}", tr!("bars {}–{}: {}", p.bar + 1, p.bar + p.bars, part_name(p.kind))));
+    }
+    text.push_str("\n\n");
+    text.push_str(tr!("Use my scenes, and make new ones where a part needs its own. Then lay them on the timeline with sequence.set, a block a part or more, keeping its music, with macros that glide over the builds. The mood: "));
+    text
+}
+
+/// A timeline as it's called: its name, or its place in the show.
+fn timeline_name(q: &Sequence, place: usize) -> String {
+    if q.name.is_empty() { tr!("Timeline {}", place + 1) } else { q.name.clone() }
 }
 
 /// Seconds as minutes and seconds.
@@ -146,6 +215,65 @@ impl App {
         if edit.done || self.timeline.picked != picked {
             self.session.close_merge();
         }
+        if let Some((op, props)) = self.timeline.ask.take() {
+            self.run(op, props);
+        }
+    }
+
+    /// The show's timelines, a tab each: a click opens one, a right-click has the rest.
+    fn timeline_tabs(&mut self, ui: &mut Ui, t: &Theme) {
+        let all: Vec<String> = self.session.project.all_timelines().enumerate().map(|(i, q)| timeline_name(q, i)).collect();
+        let open = self.session.project.timeline;
+        let playing = self.settings.autopilot.on && self.sequence_leads();
+        let busy = self.export.is_some() || self.sequence.take.is_some();
+        kit::strip(ui, t, TABS_H, t.bg_panel, |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                kit::hscroll(ui, "timeline tabs", |ui| {
+                    for (i, name) in all.iter().enumerate() {
+                        let r = kit::button(ui, t, (playing && i == open).then_some(icons::PLAY), name, i == open).on_hover_text(tr!("Click to open it · right-click to rename, copy, move or delete it"));
+                        if r.clicked() && i != open {
+                            self.timeline.ask = Some(("sequence.open", json!({ "timeline": i })));
+                        }
+                        kit::context_menu(t, &r).show(|ui| {
+                            let line = |icon, label| egui::Button::new(format!("{icon}  {label}"));
+                            if ui.add(line(icons::PENCIL_SIMPLE, tr!("Rename…"))).clicked() {
+                                self.rename = Some(crate::shell::Renaming::timeline(i, name));
+                            }
+                            if ui.add_enabled(i == open && all.len() < TIMELINES, line(icons::COPY, tr!("Double"))).clicked() {
+                                self.timeline.ask = Some(("sequence.add", json!({ "copy": true, "name": tr!("{} copy", name) })));
+                            }
+                            for (icon, label, to, on) in [(icons::CARET_LEFT, tr!("Move left"), i.wrapping_sub(1), i > 0), (icons::CARET_RIGHT, tr!("Move right"), i + 1, i + 1 < all.len())] {
+                                if ui.add_enabled(on, line(icon, label)).clicked() {
+                                    self.timeline.ask = Some(("sequence.move", json!({ "timeline": i, "to": to })));
+                                }
+                            }
+                            ui.separator();
+                            if ui.add(line(icons::TRASH, tr!("Delete"))).clicked() {
+                                self.timeline.ask = Some(("sequence.remove", json!({ "timeline": i })));
+                            }
+                        });
+                    }
+                    if ui.add_enabled_ui(all.len() < TIMELINES, |ui| kit::icon_button(ui, t, icons::PLUS, tr!("Another timeline: the next song, another act"), false)).inner.clicked() {
+                        self.timeline.ask = Some(("sequence.add", json!({})));
+                    }
+                });
+            });
+        });
+    }
+
+    /// What happens after the last block.
+    fn end_key(&mut self, ui: &mut Ui, t: &Theme, q: &mut Arc<Sequence>) {
+        let ways = [(icons::REPEAT, tr!("Start over at the end"), (true, false)), (icons::ARROW_RIGHT, tr!("Go on to the next timeline"), (false, true)), (icons::X, tr!("Stop at the end"), (false, false))];
+        let now = ways.iter().position(|w| w.2 == (q.again, !q.again && q.goes_on)).unwrap_or(0);
+        let r = kit::icon_button(ui, t, if now == 2 { icons::REPEAT } else { ways[now].0 }, ways[now].1, now < 2);
+        kit::menu(t, &r).show(|ui| {
+            for (i, way) in ways.iter().enumerate() {
+                if kit::menu_tick(ui, t, i == now, way.1).clicked() {
+                    let q = Arc::make_mut(q);
+                    (q.again, q.goes_on) = way.2;
+                }
+            }
+        });
     }
 
     /// The scenes to drag onto the tracks.
@@ -191,8 +319,9 @@ impl App {
     fn timeline_panel(&mut self, ui: &mut Ui, t: &Theme, was: &Sequence, q: &mut Arc<Sequence>, edit: &mut Edit) {
         let full = ui.max_rect();
         kit::region(ui);
+        self.timeline_tabs(ui, t);
         kit::bar(ui, t, |ui| self.timeline_keys(ui, t, q));
-        self.timeline_tracks(ui, t, full.with_min_y(full.top() + t.bar_h), was, q, edit);
+        self.timeline_tracks(ui, t, full.with_min_y(full.top() + TABS_H + t.bar_h), was, q, edit);
         // its top edge pulls it taller
         let grip = ui.interact(Rect::from_min_size(full.min, vec2(full.width(), 5.0)), ui.scope_id().with("grip"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeVertical);
         if let Some(p) = grip.interact_pointer_pos().filter(|_| grip.dragged()) {
@@ -255,9 +384,7 @@ impl App {
                 self.command("stage.hold");
             }
         });
-        if kit::icon_button(ui, t, icons::REPEAT, tr!("Start over at the end"), q.again).clicked() {
-            Arc::make_mut(q).again ^= true;
-        }
+        self.end_key(ui, t, q);
         ui.add_enabled_ui(self.live.is_some() && !exporting, |ui| self.take_key(ui, t));
         let bpm = self.timeline_bpm();
         let seconds = |bars: f64| bars * BAR * 60.0 / bpm;
@@ -739,6 +866,32 @@ impl App {
             }
         }
         painter.add(egui::Shape::mesh(mesh));
+        // its parts: a line where each begins, and what it is
+        let parts = self.track_parts();
+        let part_at = |x: f32| {
+            let bar = ((audio.second(beat_at(x)) - audio.at) * f64::from(audio.bpm) / 240.0 + 1e-3).floor();
+            parts.iter().position(|p| bar >= p.bar as f64 && bar < (p.bar + p.bars) as f64)
+        };
+        let (mut was_in, mut free) = (None, f32::NEG_INFINITY);
+        for column in seen.left().floor() as i32..seen.right().ceil() as i32 {
+            let x = column as f32;
+            let now = part_at(x);
+            if now == was_in {
+                continue;
+            }
+            was_in = now;
+            let (Some(part), true) = (now.map(|i| parts[i]), x >= lane.left() + INSET) else { continue };
+            let color = if part.kind == Kind::Drop { t.accent } else { t.fg_text.gamma_multiply(0.75) };
+            painter.vline(x, lane.y_range(), Stroke::new(1.0, color.gamma_multiply(0.6)));
+            let label = painter.layout_no_wrap(part_name(part.kind).into(), t.small(), color);
+            // (no room before the last one's end: its line alone)
+            if x > free {
+                let at = pos2(x + 4.0, lane.bottom() - label.size().y - 2.0);
+                painter.rect_filled(Rect::from_min_size(at - vec2(2.0, 0.0), label.size() + vec2(4.0, 1.0)), t.radius_sm, t.bg_base.gamma_multiply(0.8));
+                free = at.x + label.size().x + 4.0;
+                painter.galley(at, label, color);
+            }
+        }
         // (its name, over the wave)
         let name = painter.layout_no_wrap(song.track.name.clone(), t.small(), t.fg_text);
         let chip = Rect::from_min_size(pos2(seen.left() + INSET + 4.0, lane.top() + 3.0), name.size() + vec2(8.0, 2.0));
@@ -779,6 +932,7 @@ impl App {
     /// The music under the blocks: its tempo and where its bar 1 is, or a file to pick.
     fn music_settings(&mut self, ui: &mut Ui, t: &Theme, q: &mut Arc<Sequence>, edit: &mut Edit) {
         let reading = self.reading_music();
+        let busy = self.export.is_some() || self.sequence.take.is_some();
         let Some(audio) = q.audio.clone() else {
             kit::hint(ui, t, tr!("Put a track under the scenes: the timeline plays it and stays on its beat"));
             let add = ui.add_enabled_ui(!reading, |ui| kit::actions(ui, t, &[(kit::Variant::Secondary, Some(icons::FOLDER_OPEN), tr!("Pick a track…"))]).remove(0));
@@ -815,6 +969,32 @@ impl App {
         if remove || new != audio {
             Arc::make_mut(q).audio = (!remove).then_some(new);
         }
+        let parts = self.track_parts();
+        if parts.is_empty() || busy {
+            return;
+        }
+        kit::section(ui, t, icons::SPARKLE, tr!("SHOW FROM THE MUSIC"), false, |ui| {
+            let mut found: Vec<(Kind, usize)> = Vec::new();
+            for p in parts.iter() {
+                match found.iter_mut().find(|f| f.0 == p.kind) {
+                    Some(f) => f.1 += 1,
+                    None => found.push((p.kind, 1)),
+                }
+            }
+            kit::hint(ui, t, &found.iter().map(|(kind, n)| if *n > 1 { format!("{} × {n}", part_name(*kind)) } else { part_name(*kind).to_string() }).collect::<Vec<_>>().join(" · "));
+            let scenes = turns(&self.session.project.scenes);
+            let lay = ui.add_enabled_ui(!scenes.is_empty(), |ui| kit::actions(ui, t, &[(kit::Variant::Secondary, Some(icons::STACK), tr!("Lay out my scenes"))]).remove(0)).inner;
+            if lay.on_hover_text(tr!("Your scenes on the track's parts, in place of the blocks there are: the same one at every drop, the others in turn")).clicked() {
+                let q = Arc::make_mut(q);
+                (q.steps, q.repeat) = (laid_out(&parts, &scenes), None);
+                self.timeline.picked = None;
+            }
+            let ask = kit::actions(ui, t, &[(kit::Variant::Secondary, Some(icons::SPARKLE), tr!("Ask the AI for a show"))]).remove(0);
+            if ask.on_hover_text(tr!("Opens Chat with the track's parts written down: say what it should look like, and send")).clicked() {
+                self.chat.draft = show_request(&audio, &parts);
+                (self.workspace, self.chat.focus) = (Workspace::Chat, true);
+            }
+        });
     }
 
     /// What a block is set to.
@@ -939,6 +1119,21 @@ impl Clip<'_> {
 #[cfg(test)]
 mod tests {
     use super::grid;
+    use super::*;
+
+    #[test]
+    fn scenes_are_laid_on_a_tracks_parts() {
+        let part = |bar, bars, kind| Part { bar, bars, kind };
+        let parts = [part(0, 16, Kind::Intro), part(16, 40, Kind::Drop), part(56, 8, Kind::Break), part(64, 20, Kind::Drop), part(84, 4, Kind::Outro)];
+        let scenes = ["a", "b", "c"].map(String::from);
+        let laid = |scenes: &[String]| laid_out(&parts, scenes).iter().map(|s| (s.scene.clone(), s.bars)).collect::<Vec<_>>();
+        let is = |v: &[(&str, u32)]| v.iter().map(|(s, b)| (s.to_string(), *b)).collect::<Vec<_>>();
+        // the drops on b; 40 bars turn after 16 and 32
+        assert_eq!(laid(&scenes), is(&[("a", 16), ("b", 16), ("c", 16), ("a", 8), ("c", 8), ("b", 20), ("a", 4)]));
+        assert_eq!(laid(&scenes[..1]), is(&[("a", 64), ("a", 24)]), "one scene: blocks as long as they can be");
+        // as long as the track, however it's cut
+        assert_eq!(laid(&scenes[..2]).iter().map(|s| s.1).sum::<u32>(), 88);
+    }
 
     #[test]
     fn the_rulers_numbers_and_lines_keep_their_distance_at_any_zoom() {

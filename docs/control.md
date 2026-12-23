@@ -145,6 +145,8 @@ The port listens on every interface, so a phone on the same Wi-Fi reaches it, an
 
 An address with nothing there (no engine, a node that's gone) sends nothing. The UI thread reads the values once a frame after OSC in (and, at a fixed rate, wakes for each tick), encodes them with `osc::message` and queues the packets for a `velo osc out` thread, which looks the host up and sends them from a socket of its own; whatever comes into OSC in from that socket's port is Velo's own and dropped, so sending to Velo's own port doesn't loop. A host that can't be found turns sending off and says so.
 
+`/velo/layer/<number or name>` (0 to 1) is how much of a layer shows; `/velo/timeline/play`, `/velo/timeline/hold` and `/velo/drop` are the keys `Q`, `K` and `D`.
+
 `/velo/op` makes OSC the plugin path for outside tools in any language (plugins.md). Not yet: an OSC address as a mapping source of its own (without a binding), OSCQuery, OSC out over IPv6.
 
 ## 7. Gesture looper
@@ -161,3 +163,27 @@ A macro can loop a move of its own, hands free, for as long as a set needs it. T
 - Every scene's macros can loop at once, the live scene's and the others', each on its own.
 
 Not yet: a key for "loop the last touched macro", saving loops in the project, overdub.
+
+## 8. Lights
+
+DMX fixtures lit by the show, over Art-Net (`crates/velo/src/lights.rs`; the model is `velo_core::Light`). **Output → Lights…** (Cmd+Alt+L) opens the panel.
+
+- **A light** has a universe and an address, its channels in order as letters (`D R G B W`, a number for one that stays there), and where its colour comes from: a zone of the picture going out, dragged on it, or one colour of its own. Its brightness follows that colour, times a level (0 to 200 %), times a source if it has one: a hit, a band, the beat, an output of the shared signals. The project keeps up to 256; the operator is `lights.set`, all of them at once.
+- **The picture** is a small copy of what goes out (`Status::glance`), read back by the engine. Black in a blackout, still in a freeze, and so are the lights.
+- **Sending** is this computer's setting, not the project's, and off to start with: whether, and to which node (broadcast to start with). A thread of its own sends every universe used 40 times a second, whatever the UI does, and sends zeros when it is switched off or Velo quits.
+- **White** takes what red, green and blue have in common. A fixture with no dimmer is dimmed by its colours.
+
+Not yet: sACN, reading a desk's DMX in, moving heads, a fixture library.
+
+## 9. The show check
+
+**Output → Check the show…** (Cmd+Alt+C, `show_check` for an agent) looks at what would go wrong tonight and says it worst first, each with the button that mends it: files that are gone, the timeline's music, shaders that don't build, scenes never tried on this computer or too heavy for it, sound that doesn't arrive, no output open, blackout or freeze left on, controllers the bindings wait for, OSC off while bindings use it, lights that aren't reached, no ffmpeg, work not saved, a computer on its battery. It changes nothing, and looks again while it is open.
+
+## 10. The phone remote
+
+The show in the browser of a phone or a tablet (`crates/velo/src/remote.rs`, the page `remote.html`): scenes with their pictures, the macros and variations of the one on air, the layers, the timeline's keys, tap, Drop, Freeze and Blackout. Off until **Preferences → Control → Play from a phone** turns it on; a QR code there opens it.
+
+- **The key.** The code carries 128 random bits after the `#`, which a browser never sends in an address. The page sends them in a header with each request; without them the server gives out the page, which says nothing about the show, and answers 403 to the rest. **New code** makes another key and drops everyone who has the old one.
+- **What it can do.** Its messages go through the OSC actions, but only the ones that play the show: never `/velo/op`, even when OSC may run it. A phone can't change the project's making, open files or save.
+- **Limits.** Plain HTTP on every interface (port 7320), so someone who can listen to the network's traffic can read the key: use a network of your own for a show that matters. 24 connections at most, 8 KB of headers and 4 KB of body, 5 seconds for a request to arrive whole, 256 messages waiting for a frame; what is over is refused or dropped.
+- **Pace.** The page asks for the state about six times a second; the UI thread writes it at most ten times a second, and only while a phone is there. Faders move from where they are, never to where the finger lands.

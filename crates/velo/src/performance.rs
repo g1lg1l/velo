@@ -284,7 +284,12 @@ impl App {
                 rule(ui, t);
                 head(ui, t, |ui| {
                     kit::heading(ui, t, icons::STACK, tr!("Layers"));
-                    kit::right(ui, |ui| ui.label(RichText::new(tr!("Click to toggle")).font(t.small()).color(t.fg_muted)));
+                    kit::right(ui, |ui| {
+                        if kit::icon_button(ui, t, icons::SLIDERS_HORIZONTAL, &self.tip(tr!("Their order, opacity and blend"), "stage.layers"), self.layers_open).clicked() {
+                            self.command("stage.layers");
+                        }
+                        ui.label(RichText::new(tr!("Click to toggle")).font(t.small()).color(t.fg_muted));
+                    });
                 });
                 rule(ui, t);
             }

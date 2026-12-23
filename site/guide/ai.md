@@ -87,7 +87,7 @@ Through `velo-mcp` an agent sees what you see and works the way you do:
 - **list_nodes** tells it every node kind in a line, the recipes built from them, the shader and effect presets and the audio sources, and **describe_node** the parameters of the kinds it picks;
 - **use_recipe** starts it from a recipe (a look made of Velo's own nodes, already moving with the music), and **run_operator** adds a preset by its name: it writes its own shader only when nothing in Velo does the job;
 - **query_project** reads the project, **search_operators** and **run_operator** find and run any command;
-- **snapshot** shows it the picture, **video_frames** the frames of a reference video, and **shader_errors** what a shader got wrong;
+- **snapshot** shows it the picture, **video_frames** the frames of a reference video, **shader_errors** what a shader got wrong, and **show_check** what would go wrong tonight;
 - **checkpoint** closes its work as one step, and **undo** takes a step back.
 
 Everything an agent changes until its checkpoint is one undo step for you: <kbd>Ctrl</kbd> <kbd>Z</kbd> takes it all back.
